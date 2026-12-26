@@ -1,6 +1,18 @@
 #!/usr/bin/env bash
 # Proof only: direct upstream Rust distribution + verified x86 SDK sysroot.
 # Not equivalent to patched SDK rust/host until native comparison qualifies it.
+# A pristine official SDK may not have .config after feeds install. Always
+# initialize through the SDK's normal Kconfig target before editing symbols.
+configure_sdk_openssl() {
+  make defconfig || return
+  [ -f .config ] || { echo 'SDK defconfig did not create .config' >&2; return 1; }
+  sed -i '/^CONFIG_PACKAGE_libopenssl=/d;/^# CONFIG_PACKAGE_libopenssl is not set$/d' .config || return
+  printf 'CONFIG_PACKAGE_libopenssl=m\n' >> .config || return
+  make defconfig || return
+  grep -Eq '^CONFIG_PACKAGE_libopenssl=[my]$' .config || { echo 'SDK Kconfig rejected required libopenssl' >&2; return 1; }
+}
+# Sourcing this file exposes only the configuration helper for offline tests.
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return; fi
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 work=${RUNNER_TEMP:?}/sponsor-core-sdk-trial
@@ -31,10 +43,7 @@ cd "$sdk"
 ./scripts/feeds update -a
 ./scripts/feeds install -p packages openssl
 # Select only the required target OpenSSL package using normal Kconfig.
-sed -i '/^CONFIG_PACKAGE_libopenssl=/d;/^# CONFIG_PACKAGE_libopenssl is not set$/d' .config
-printf 'CONFIG_PACKAGE_libopenssl=m\n' >> .config
-make defconfig
-grep -Eq '^CONFIG_PACKAGE_libopenssl=[my]$' .config
+configure_sdk_openssl
 make package/feeds/base/openssl/compile -j4 V=sc
 shopt -s nullglob
 gccs=("$sdk"/staging_dir/toolchain-*/bin/x86_64-openwrt-linux-musl-gcc)

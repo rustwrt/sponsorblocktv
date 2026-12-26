@@ -27,6 +27,7 @@ jobs:
         run: |
           python3 ci/trial_manifest.py --check-source
           PYTHONDONTWRITEBYTECODE=1 python3 ci/test_release_gate.py
+          bash ci/test-sdk-config.sh
       - name: Rust host toolchain
         run: |
           rustup toolchain install 1.96.0 --profile minimal
