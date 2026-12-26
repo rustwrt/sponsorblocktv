@@ -1,0 +1,122 @@
+{
+  "schema": 1,
+  "repository": "https://github.com/rustwrt/packages",
+  "commit": "d6ca272e6922ce120b95a296d02c4853e5d394e3",
+  "rust_tree": "80f2dc13f6c56cedbc88a959af9be2c5a4c4b7cb",
+  "files": [
+    {
+      "path": ".gitignore",
+      "upstream_path": "utils/sponsorblocktv/rust/.gitignore",
+      "sha256": "306fd52e74fca6746e12acc750f232de15e71da917756a1270d74c91f5eb7368",
+      "size": 9
+    },
+    {
+      "path": "Cargo.lock",
+      "upstream_path": "utils/sponsorblocktv/rust/Cargo.lock",
+      "sha256": "b1ac04065ec70769b84fd0ebc2fde5a438773dc54253fd1879357ae11251e895",
+      "size": 10237
+    },
+    {
+      "path": "Cargo.toml",
+      "upstream_path": "utils/sponsorblocktv/rust/Cargo.toml",
+      "sha256": "638d13dbc3d96f36dd3c0edc5f26e1b634e123fd48ef76aaf2a5a47d57902cad",
+      "size": 644
+    },
+    {
+      "path": "LICENSE",
+      "upstream_path": "utils/sponsorblocktv/rust/LICENSE",
+      "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
+      "size": 35149
+    },
+    {
+      "path": "README.md",
+      "upstream_path": "utils/sponsorblocktv/rust/README.md",
+      "sha256": "5df082ba5c41ce0d30b101f0e08d2d5ee0ceb62e03e66c2f32e7a7430f220db1",
+      "size": 5909
+    },
+    {
+      "path": "SOURCES.md",
+      "upstream_path": "utils/sponsorblocktv/rust/SOURCES.md",
+      "sha256": "273f489b236df3662eba5c4832c50892f7954d4c596575c5e244e60a53f80244",
+      "size": 1789
+    },
+    {
+      "path": "src/bridge.rs",
+      "upstream_path": "utils/sponsorblocktv/rust/src/bridge.rs",
+      "sha256": "6c2b88faee57e9b1c0e5152b2fde2d16a4c233fd2d8d327a8dcae373dc654716",
+      "size": 14431
+    },
+    {
+      "path": "src/discovery.rs",
+      "upstream_path": "utils/sponsorblocktv/rust/src/discovery.rs",
+      "sha256": "7b81cbbe2f574f5d0384c23eaf8a32a39cf54c3b2f75b51f4cb4d0d68f9b4d86",
+      "size": 3025
+    },
+    {
+      "path": "src/engine/lounge.rs",
+      "upstream_path": "utils/sponsorblocktv/rust/src/engine/lounge.rs",
+      "sha256": "4b242a34d70623c8a43c11f8261790868ae5838fa07ad0ea034cf28b683372c0",
+      "size": 27107
+    },
+    {
+      "path": "src/engine/main.rs",
+      "upstream_path": "utils/sponsorblocktv/rust/src/engine/main.rs",
+      "sha256": "3c1b659a13ab381ae415527b9de3ce048e3b34b1a20405429ea4e2016ac7c846",
+      "size": 13102
+    },
+    {
+      "path": "src/engine/net.rs",
+      "upstream_path": "utils/sponsorblocktv/rust/src/engine/net.rs",
+      "sha256": "fbd0539f690841ce6e48d55730055090c5c19052724968ba99e61348fe8313db",
+      "size": 15972
+    },
+    {
+      "path": "src/engine/player.rs",
+      "upstream_path": "utils/sponsorblocktv/rust/src/engine/player.rs",
+      "sha256": "9de3cdb1da96824e92129b109b4034f94ffe5bdf2f0fef3d1d026b282c87cd88",
+      "size": 55638
+    },
+    {
+      "path": "src/lan.rs",
+      "upstream_path": "utils/sponsorblocktv/rust/src/lan.rs",
+      "sha256": "4bf81db67622c94ed00b80137282562da59471872c4219b31ee3330e283b7a59",
+      "size": 12207
+    },
+    {
+      "path": "src/lib.rs",
+      "upstream_path": "utils/sponsorblocktv/rust/src/lib.rs",
+      "sha256": "e2cb3e3a935d215a6140288adfe8268343f4a329552596e3ab0314ea41549eaa",
+      "size": 13374
+    },
+    {
+      "path": "src/main.rs",
+      "upstream_path": "utils/sponsorblocktv/rust/src/main.rs",
+      "sha256": "1016d8ab009dd563071c8596bd90674e1b3f453016af1e6177e023558f3ba6dd",
+      "size": 1724
+    },
+    {
+      "path": "src/mock_tls.rs",
+      "upstream_path": "utils/sponsorblocktv/rust/src/mock_tls.rs",
+      "sha256": "ee88653b221039ce0d64d02d2580c84fbdbaa8c04974b1cf8b8a209e6602cbf5",
+      "size": 18759
+    },
+    {
+      "path": "src/scan.rs",
+      "upstream_path": "utils/sponsorblocktv/rust/src/scan.rs",
+      "sha256": "282cd827aeaa9ba4c0244bb7938d2dd5900a354e2d5524b0642fa999dc1f4f22",
+      "size": 17098
+    },
+    {
+      "path": "tests/mdns_loopback.rs",
+      "upstream_path": "utils/sponsorblocktv/rust/tests/mdns_loopback.rs",
+      "sha256": "3415133144d60483f3617e802776f1968281fe942151d162f151dbeb8a50651c",
+      "size": 3258
+    },
+    {
+      "path": "NOTICE.md",
+      "upstream_path": "utils/sponsorblocktv/NOTICE.md",
+      "sha256": "67e0a7be90b7a61500968146229b2cf781d1bb9e4d6b7b1377d3318321341f42",
+      "size": 1692
+    }
+  ]
+}

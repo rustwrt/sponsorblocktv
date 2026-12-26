@@ -1,0 +1,91 @@
+name: SponsorBlockTV core trial
+on:
+  push:
+    branches: [main]
+    paths: ['Cargo.toml', 'Cargo.lock', 'src/**', 'tests/**', 'ci/**', '.github/workflows/core-ci.yml']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sponsor-core-trial-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  host:
+    name: Trial Linux x86_64 (2 binaries)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify extracted source and 35 SDK inventory
+        run: |
+          python3 ci/trial_manifest.py --check-source
+          PYTHONDONTWRITEBYTECODE=1 python3 ci/test_release_gate.py
+      - name: Rust host toolchain
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal
+          rustc +1.96.0 -Vv
+          pkg-config --modversion openssl
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: sponsor-core-cargo-v1-${{ runner.os }}-rust1.96.0-${{ hashFiles('Cargo.lock') }}
+      - name: Locked Rust tests and host binary compilation
+        run: |
+          set -euo pipefail
+          cargo +1.96.0 fetch --locked
+          cargo +1.96.0 test --locked --offline --features discovery --all-targets
+          cargo +1.96.0 build --locked --offline --release --features discovery --bins
+          out="$RUNNER_TEMP/sponsor-core-host-trial"
+          mkdir "$out"
+          for bin in sponsorblocktv-cast-bridge sponsorblocktv-engine; do
+            install -m0755 "target/release/$bin" "$out/$bin"
+            timeout 30 "$out/$bin" self-test | tee "$out/$bin.self-test.json"
+            python3 -c 'import json,sys;assert json.load(open(sys.argv[1])).get("ok") is True' "$out/$bin.self-test.json"
+          done
+          python3 ci/trial_manifest.py --mode linux-host --output "$out" --source-sha "$GITHUB_SHA" --rustc "$(rustc +1.96.0 -Vv)"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sponsor-core-TRIAL-linux-x86_64-${{ github.sha }}
+          path: ${{ runner.temp }}/sponsor-core-host-trial/
+          if-no-files-found: error
+          retention-days: 7
+
+  openwrt-x86:
+    name: Trial OpenWrt x86_64 musl (2 binaries)
+    needs: host
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install host SDK prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang flex bison g++ gawk gcc-multilib gettext git libncurses-dev libssl-dev python3-setuptools rsync swig unzip zlib1g-dev file zstd
+          rustup toolchain install 1.96.0 --profile minimal
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ${{ runner.temp }}/sponsor-core-sdk-cache
+          key: sponsor-core-sdk-x86-v1-${{ runner.os }}-rust1.96.0-${{ hashFiles('Cargo.lock','ci/openwrt-matrix.json','ci/build-openwrt-x86-trial.sh') }}
+      - name: Verified x86 SDK + target OpenSSL trial
+        run: bash ci/build-openwrt-x86-trial.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sponsor-core-TRIAL-openwrt-x86_64-${{ github.sha }}
+          path: ${{ runner.temp }}/sponsor-core-openwrt-trial/
+          if-no-files-found: error
+          retention-days: 7
