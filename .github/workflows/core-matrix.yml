@@ -1,0 +1,77 @@
+name: SponsorBlockTV all-CPU native trial
+on:
+  push:
+    branches: [main]
+    paths: ['Cargo.toml', 'Cargo.lock', 'build.rs', 'src/**', 'ci/native_matrix_trial.py', 'ci/openwrt-matrix.json', 'ci/test_native_matrix_trial.py', '.github/workflows/core-matrix.yml', '.github/workflows/core-native-job.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: core-native-trial-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      gate: ${{ steps.plan.outputs.gate }}
+      rest: ${{ steps.plan.outputs.rest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: python3 ci/test_native_matrix_trial.py
+      - name: Locked host API and CLI tests before native fanout
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.96.0 --profile minimal
+          cargo +1.96.0 fetch --locked
+          cargo +1.96.0 test --locked --offline --features discovery --all-targets
+      - id: plan
+        run: |
+          set -euo pipefail
+          gate=$(python3 ci/native_matrix_trial.py --plan --subset gate)
+          rest=$(python3 ci/native_matrix_trial.py --plan --subset rest)
+          printf 'gate=%s\nrest=%s\n' "$gate" "$rest" >> "$GITHUB_OUTPUT"
+  native-gate:
+    needs: plan
+    strategy:
+      max-parallel: 2
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.gate) }}
+    uses: ./.github/workflows/core-native-job.yml
+    with:
+      architecture: ${{ matrix.architecture }}
+      format: ${{ matrix.format }}
+      sdk_sha256: ${{ matrix.sdk_sha256 }}
+  native:
+    needs: [plan, native-gate]
+    strategy:
+      max-parallel: 19
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.rest) }}
+    uses: ./.github/workflows/core-native-job.yml
+    with:
+      architecture: ${{ matrix.architecture }}
+      format: ${{ matrix.format }}
+      sdk_sha256: ${{ matrix.sdk_sha256 }}
+  verify-trials:
+    needs: [plan, native-gate, native]
+    if: always() && needs.plan.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: sponsor-core-TRIAL-*-${{ github.sha }}
+          path: ${{ runner.temp }}/core-trial-verification
+      - name: Verify full 35 × 2 native binary evidence
+        run: |
+          set -euo pipefail
+          python3 ci/native_matrix_trial.py --aggregate "$RUNNER_TEMP/core-trial-verification" --source "$GITHUB_SHA"
