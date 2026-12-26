@@ -153,6 +153,8 @@ pub(crate) fn execute(args: &[String], backend: &impl Backend) -> Result<Reply> 
     let Some(action) = args.first().map(String::as_str) else { return Ok(Reply::json(json!({"error": "usage"}), 2)); };
     match action {
         "self-test" => Ok(Reply::json(backend.self_test()?, 0)),
+        "core-info" if args.len() == 1 => Ok(Reply::json(rustwrt_cast_core::identity::bridge_info(), 0)),
+        "core-info" => Ok(Reply::json(json!({"error":"usage"}), 2)),
         "interfaces" => Ok(Reply::json(json!({"ipv4": backend.interfaces()?.into_iter().take(8).map(|ip| ip.to_string()).collect::<Vec<_>>()}), 0)),
         "discover" => {
             let path = args.get(1).map(Path::new);

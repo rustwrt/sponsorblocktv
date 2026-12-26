@@ -1,3 +1,5 @@
+mod ipc_v1;
+mod ipc_socket;
 mod lounge;
 mod net;
 mod player;
@@ -8,7 +10,7 @@ use std::{
     io::{Read, Write},
     os::unix::{
         fs::{OpenOptionsExt, PermissionsExt},
-        net::{UnixListener, UnixStream},
+        net::UnixStream,
     },
     path::{Path, PathBuf},
     sync::{mpsc, Arc, Mutex},
@@ -110,10 +112,10 @@ struct Device {
     tx: mpsc::SyncSender<Value>,
     policy: PathBuf,
 }
-fn rpc(devices: &[Device], req: Value) -> Result<Value> {
+fn rpc(devices: &[Device], mut req: Value, server: &mut ipc_v1::Server) -> Result<Value> {
     if req["method"] == "status" {
         return Ok(
-            json!({"devices":devices.iter().map(|d|d.state.lock().unwrap().clone()).collect::<Vec<_>>() }),
+            json!({"devices":devices.iter().map(|d|{let mut snapshot=d.state.lock().unwrap().clone();if let Some(o)=snapshot.as_object_mut(){o.remove("_command_ticket");}snapshot}).collect::<Vec<_>>() }),
         );
     }
     for d in devices {
@@ -141,25 +143,64 @@ fn rpc(devices: &[Device], req: Value) -> Result<Value> {
             return Err("TV unavailable or busy".into());
         }
         player::command(&s, &req)?;
-        s["command_action"] = req["action"].clone();
+        let action=req["action"].clone();
+        let ticket=server.next_ticket().ok_or("command sequence exhausted")?;
+        req["_command_ticket"]=json!(ticket);
         d.tx.try_send(req).map_err(|_| "busy")?;
+        server.clear_active(&s);
+        s["_command_ticket"]=json!(ticket);
+        s["command_action"] = action;
         s["command_status"] = json!("pending");
         s["command_pending"] = json!(true);
         return Ok(json!({"accepted":true}));
     }
     Err("Unknown device".into())
 }
-fn serve(mut socket: UnixStream, devices: &[Device]) -> Result<()> {
-    socket.set_read_timeout(Some(Duration::from_secs(1)))?;
-    socket.set_write_timeout(Some(Duration::from_secs(1)))?;
-    let req = serde_json::from_reader(Read::by_ref(&mut socket).take(8192))?;
-    let reply = rpc(devices, req).unwrap_or_else(|e| json!({"error":e.to_string()}));
-    serde_json::to_writer(socket, &reply)?;
+fn serve(mut socket: UnixStream, devices: &[Device], server: &mut ipc_v1::Server) -> Result<()> {
+    if !ipc_socket::same_peer(&socket) {
+        let body=serde_json::to_vec(&ipc_v1::failure(Value::Null,"PERMISSION_DENIED","Unauthorized local peer",false))?;
+        ipc_socket::write_reply(&mut socket,&body,true)?;
+        return Ok(());
+    }
+    let req=match ipc_socket::read_request(&mut socket){
+        Ok(bytes)=>match ipc_v1::parse(&bytes){
+            Ok(v)=>v,
+            Err(_)=>{
+                let body=serde_json::to_vec(&ipc_v1::failure(Value::Null,"INVALID_ARGUMENT","Malformed JSON request",false))?;
+                ipc_socket::write_reply(&mut socket,&body,true)?;return Ok(())
+            }
+        },
+        Err(e)=>{
+            let (code,message)=if e.kind()==std::io::ErrorKind::InvalidData{("INVALID_ARGUMENT","Request exceeds limit")}else{("TIMEOUT","Request deadline or I/O failure")};
+            let body=serde_json::to_vec(&ipc_v1::failure(Value::Null,code,message,false))?;
+            ipc_socket::write_reply(&mut socket,&body,true)?;return Ok(())
+        }
+    };
+    let v1=req.get("v").is_some();
+    let reply=if v1 {server.dispatch(devices,req)}else{rpc(devices,req,server).unwrap_or_else(|e|json!({"error":e.to_string()}))};
+    let body=if v1 {
+        struct Bounded(Vec<u8>);
+        impl Write for Bounded {
+            fn write(&mut self,part:&[u8])->std::io::Result<usize>{
+                if self.0.len()+part.len()>ipc_v1::MAX_RESPONSE{return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"response limit"));}
+                self.0.extend_from_slice(part);Ok(part.len())
+            }
+            fn flush(&mut self)->std::io::Result<()>{Ok(())}
+        }
+        let mut out=Bounded(Vec::new());
+        if serde_json::to_writer(&mut out,&reply).is_ok(){out.0}
+        else{serde_json::to_vec(&ipc_v1::failure(reply["id"].clone(),"RESPONSE_TOO_LARGE","Response exceeds API limit",false))?}
+    }else{serde_json::to_vec(&reply)?};
+    ipc_socket::write_reply(&mut socket,&body,v1)?;
     Ok(())
 }
 fn run() -> Result<()> {
     let args: Vec<_> = env::args().collect();
     let socket = socket_path();
+    if args.get(1).is_some_and(|a| a == "core-info") {
+        if args.len()!=2 {println!("{{\"error\":\"usage\"}}");std::process::exit(2);}
+        println!("{}",rustwrt_cast_core::identity::engine_info());return Ok(());
+    }
     if args.get(1).is_some_and(|a| a == "verify") {
         let screen = args.get(2).ok_or("screen")?;
         let token = lounge::auth(screen)?;
@@ -199,7 +240,7 @@ fn run() -> Result<()> {
                 let obj = req.as_object_mut().ok_or("object")?;
                 obj.retain(|k, _| matches!(k.as_str(), "id" | "action" | "text" | "key" | "value"));
                 obj.insert("method".to_string(), json!(method));
-                let Ok(mut s) = UnixStream::connect(&socket) else {
+                let Ok(mut s) = rustwrt_cast_core::ipc_peer::connect(&socket,Duration::from_secs(3)).and_then(|s|if ipc_socket::same_peer(&s){Ok(s)}else{Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied,"untrusted engine peer"))}) else {
                     println!(
                         "{}",
                         if method == "status" {
@@ -220,7 +261,8 @@ fn run() -> Result<()> {
         }
     }
     if args.get(1).is_some_and(|a| a == "rpc") {
-        let mut s = UnixStream::connect(&socket)?;
+        let mut s = rustwrt_cast_core::ipc_peer::connect(&socket,Duration::from_secs(3))?;
+        if !ipc_socket::same_peer(&s){return Err("untrusted engine peer".into())}
         s.set_read_timeout(Some(Duration::from_secs(3)))?;
         s.write_all(args.get(2).ok_or("request")?.as_bytes())?;
         s.shutdown(std::net::Shutdown::Write)?;
@@ -228,10 +270,12 @@ fn run() -> Result<()> {
         return Ok(());
     }
     if args.get(1).is_some_and(|a| a == "self-test") {
-        println!("{{\"ok\":true,\"version\":\"0.2.0-r3\"}}");
+        println!("{}",json!({"ok":true,"version":rustwrt_cast_core::identity::CORE_VERSION}));
         return Ok(());
     }
     let dir = PathBuf::from(args.get(1).ok_or("data directory")?);
+    let (listener,_daemon_lock)=ipc_socket::bind(&socket)?;
+    let mut server=ipc_v1::Server::new()?;
     let cfg = read(&dir.join("config.json"))?;
     let seedpath = dir.join("controller-id");
     if !seedpath.exists() {
@@ -250,14 +294,6 @@ fn run() -> Result<()> {
     if seed.len() != 32 || !seed.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("controller seed".into());
     }
-    let folder = socket.parent().unwrap();
-    fs::create_dir_all(folder)?;
-    fs::set_permissions(folder, fs::Permissions::from_mode(0o700))?;
-    if UnixStream::connect(&socket).is_ok() {
-        return Err("already running".into());
-    }
-    let _ = fs::remove_file(&socket);
-    let listener = UnixListener::bind(&socket)?;
     let mut devices = vec![];
     for d in cfg["devices"].as_array().ok_or("devices")? {
         let screen = d["screen_id"].as_str().ok_or("screen")?.to_owned();
@@ -286,7 +322,7 @@ fn run() -> Result<()> {
             .spawn(move || lounge::run(&mut player, rx, screen, controller))?;
     }
     for stream in listener.incoming().flatten() {
-        let _ = serve(stream, &devices);
+        let _ = serve(stream, &devices, &mut server);
     }
     Ok(())
 }
@@ -304,7 +340,7 @@ mod api_tests {
         let (mut client, server) = UnixStream::pair()?;
         serde_json::to_writer(&mut client, &req)?;
         client.shutdown(std::net::Shutdown::Write)?;
-        serve(server, devices)?;
+        serve(server, devices, &mut ipc_v1::Server::new()?)?;
         Ok(serde_json::from_reader(client)?)
     }
     #[test]

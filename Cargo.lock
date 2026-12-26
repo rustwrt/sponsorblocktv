@@ -244,9 +244,11 @@ dependencies = [
 name = "rustwrt-cast-core"
 version = "0.2.0"
 dependencies = [
+ "libc",
  "mdns-sd",
  "openssl",
  "prost",
+ "serde",
  "serde_json",
 ]
 

@@ -1,0 +1,329 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Additive, one-request local API. Legacy RPC retains its existing shape.
+use super::{valid, save, player, Device};
+use rustwrt_cast_core::identity;
+use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde_json::{json, Map, Value};
+use std::{collections::{HashMap, VecDeque}, fmt, time::{Duration, Instant}};
+pub const MAX_REQUEST: usize = 8192;
+pub const MAX_RESPONSE: usize = 262144;
+const MAX_HISTORY: usize = 256;
+const RETENTION: Duration = Duration::from_secs(300);
+
+#[derive(Debug)]
+pub struct ApiError {
+    code: &'static str,
+    message: &'static str,
+    retryable: bool,
+}
+impl ApiError {
+    fn new(code: &'static str, message: &'static str, retryable: bool) -> Self { Self{code,message,retryable} }
+    fn invalid() -> Self { Self::new("INVALID_ARGUMENT","Invalid request argument",false) }
+    fn not_found() -> Self { Self::new("NOT_FOUND","Device or command not found",false) }
+    fn internal() -> Self { Self::new("INTERNAL","Local operation failed",false) }
+    fn limit() -> Self { Self::new("RESOURCE_LIMIT","Bounded command history is full",true) }
+}
+type ApiResult = std::result::Result<Value,ApiError>;
+pub fn failure(id: Value, code: &'static str, message: &'static str, retryable: bool) -> Value {
+    json!({"v":1,"id":id,"ok":false,"error":{"code":code,"message":message,"retryable":retryable}})
+}
+fn reply(id:&str,r:ApiResult)->Value {
+    match r { Ok(result)=>json!({"v":1,"id":id,"ok":true,"result":result}),
+        Err(e)=>failure(json!(id),e.code,e.message,e.retryable) }
+}
+fn safe_id(s:&str,n:usize)->bool {
+    !s.is_empty() && s.len()<=n && s.bytes().all(|b|b.is_ascii_alphanumeric()||b"_.:-".contains(&b))
+}
+
+// Reject duplicate fields recursively; do not let different parsers interpret
+// the same id/method/params differently. Serde's normal nesting limit applies.
+struct Strict(Value);
+impl<'de> Deserialize<'de> for Strict {
+    fn deserialize<D:Deserializer<'de>>(d:D)->Result<Self,D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value=Strict;
+            fn expecting(&self,f:&mut fmt::Formatter<'_>)->fmt::Result { f.write_str("JSON value without duplicate keys") }
+            fn visit_bool<E:de::Error>(self,v:bool)->Result<Strict,E>{Ok(Strict(json!(v)))}
+            fn visit_i64<E:de::Error>(self,v:i64)->Result<Strict,E>{Ok(Strict(json!(v)))}
+            fn visit_u64<E:de::Error>(self,v:u64)->Result<Strict,E>{Ok(Strict(json!(v)))}
+            fn visit_f64<E:de::Error>(self,v:f64)->Result<Strict,E>{Ok(Strict(json!(v)))}
+            fn visit_str<E:de::Error>(self,v:&str)->Result<Strict,E>{Ok(Strict(json!(v)))}
+            fn visit_string<E:de::Error>(self,v:String)->Result<Strict,E>{Ok(Strict(json!(v)))}
+            fn visit_none<E:de::Error>(self)->Result<Strict,E>{Ok(Strict(Value::Null))}
+            fn visit_unit<E:de::Error>(self)->Result<Strict,E>{Ok(Strict(Value::Null))}
+            fn visit_seq<A:SeqAccess<'de>>(self,mut a:A)->Result<Strict,A::Error>{
+                let mut out=Vec::new();while let Some(Strict(v))=a.next_element()?{out.push(v);}Ok(Strict(Value::Array(out)))
+            }
+            fn visit_map<A:MapAccess<'de>>(self,mut a:A)->Result<Strict,A::Error>{
+                let mut out=Map::new();while let Some((k,Strict(v)))=a.next_entry::<String,Strict>()? {
+                    if out.insert(k,v).is_some(){return Err(de::Error::custom("duplicate JSON field"));}
+                }Ok(Strict(Value::Object(out)))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+pub fn parse(bytes:&[u8])->Result<Value,serde_json::Error>{
+    serde_json::from_slice::<Strict>(bytes).map(|v|v.0)
+}
+fn state_name(s:&Value)->&'static str {
+    match s["command_status"].as_str(){Some("pending")=>if s["command_pending"]==true{"pending"}else{"unconfirmed"},Some("sent")=>"sent",
+        Some("delivered")=>"delivered",Some("unconfirmed")=>"unconfirmed",Some("failed")=>"failed",
+        _=>if s["command_pending"]==true{"pending"}else{"unconfirmed"}}
+}
+struct CommandRecord {id:String,device:String,state:&'static str,updated:Instant}
+struct Replay {id:String,method:String,params:Value,response:Value,at:Instant}
+pub struct Server {
+    epoch:String,
+    sequence:u64,
+    active:HashMap<String,String>,
+    commands:VecDeque<CommandRecord>,
+    replay:VecDeque<Replay>,
+}
+impl Server {
+    pub fn new()->super::Result<Self> {
+        let mut bytes=[0u8;16];openssl::rand::rand_bytes(&mut bytes)?;
+        Ok(Self::with_epoch(bytes.iter().map(|b|format!("{b:02x}")).collect()))
+    }
+    fn with_epoch(epoch:String)->Self {
+        Self{epoch,sequence:0,active:HashMap::new(),commands:VecDeque::new(),replay:VecDeque::new()}
+    }
+    fn prune(&mut self) {
+        let now=Instant::now();
+        self.replay.retain(|r|now.duration_since(r.at)<RETENTION);
+        self.commands.retain(|r|r.state=="pending"||now.duration_since(r.updated)<RETENTION);
+        self.active.retain(|_,id|self.commands.iter().any(|r|r.id==*id));
+    }
+    pub fn observe(&mut self,s:&Value) {
+        let Some(device)=s["id"].as_str() else{return};
+        let Some(id)=self.active.get(device) else{return};
+        if let Some(r)=self.commands.iter_mut().find(|r|r.id==*id) {
+            let state=state_name(s);
+            if state!=r.state && r.state=="pending" {r.state=state;r.updated=Instant::now();}
+        }
+    }
+    // Called under the same state mutex before accepting a legacy command;
+    // an old terminal v1 command cannot be mistaken for the next v0 result.
+    pub fn clear_active(&mut self,s:&Value) {
+        self.observe(s);
+        if let Some(device)=s["id"].as_str(){self.active.remove(device);}
+    }
+    pub fn next_ticket(&mut self)->Option<String>{
+        self.sequence=self.sequence.checked_add(1)?;
+        Some(format!("{}:{}",self.epoch,self.sequence))
+    }
+    fn enabled(&self,method:&str)->bool {identity::ENGINE_METHODS.contains(&method)}
+    pub fn dispatch(&mut self,devices:&[Device],req:Value)->Value {
+        self.prune();
+        let fallback=req["id"].as_str().filter(|s|safe_id(s,64)).map(str::to_owned);
+        if req["v"]!=1 {
+            return failure(json!(fallback),"VERSION","Unsupported protocol version",false);
+        }
+        let Some(id)=fallback else{return failure(Value::Null,"INVALID_ARGUMENT","Invalid request id",false)};
+        let Some(obj)=req.as_object() else{return reply(&id,Err(ApiError::invalid()))};
+        if obj.len()!=4 || !["v","id","method","params"].iter().all(|k|obj.contains_key(*k)) {
+            return reply(&id,Err(ApiError::invalid()));
+        }
+        let Some(method)=req["method"].as_str() else{return reply(&id,Err(ApiError::invalid()))};
+        let Some(params)=req["params"].as_object() else{return reply(&id,Err(ApiError::invalid()))};
+        if !self.enabled(method){return reply(&id,Err(ApiError::new("UNSUPPORTED","Method not implemented",false)))}
+        // Only mutating requests need replay retention. Never evict live
+        // mutation records to make room; reject new ones when the window is full.
+        // Read-only requests use unique IDs but need not cache changing state.
+        if let Some(old)=self.replay.iter().find(|r|r.id==id) {
+            return if old.method==method && old.params==req["params"] {old.response.clone()}
+                else {reply(&id,Err(ApiError::new("CONFLICT","Request id already used",false)))};
+        }
+        let mutation=matches!(method,"policy.set"|"playback.control");
+        if mutation && self.replay.len()>=MAX_HISTORY {return reply(&id,Err(ApiError::limit()))}
+        let response=reply(&id,self.call(devices,method,params));
+        if mutation {self.replay.push_back(Replay{id,method:method.into(),params:req["params"].clone(),response:response.clone(),at:Instant::now()});}
+        response
+    }
+    fn call(&mut self,devices:&[Device],method:&str,p:&Map<String,Value>)->ApiResult {
+        if matches!(method,"health"|"status"|"device.list") {
+            if !p.is_empty(){return Err(ApiError::invalid())}
+            if method=="health" {return Ok(json!({"service":"running","epoch":self.epoch,"core":identity::engine_info(),"limits":{"request_bytes":MAX_REQUEST,"response_bytes":MAX_RESPONSE,"replay_seconds":RETENTION.as_secs()}}))}
+            let mut snapshots=Vec::new();
+            for d in devices {let s=d.state.lock().map_err(|_|ApiError::internal())?;self.observe(&s);snapshots.push(self.snapshot(&s));}
+            return Ok(json!({"devices":snapshots}));
+        }
+        let device=p.get("id").and_then(Value::as_str).filter(|s|safe_id(s,128)).ok_or_else(ApiError::invalid)?;
+        let mut found=None;
+        for d in devices {
+            let s=d.state.lock().map_err(|_|ApiError::internal())?;
+            if s["id"]==device {found=Some((d,s));break;}
+        }
+        let (d,mut s)=found.ok_or_else(ApiError::not_found)?;
+        self.observe(&s);
+        match method {
+            "device.show"=>{keys(p,&["id"])?;Ok(json!({"device":self.snapshot(&s)}))}
+            "policy.get"=>{keys(p,&["id"])?;Ok(json!({"policies":policies(&s)}))}
+            "policy.set"=>{
+                keys(p,&["id","key","value"])?;
+                let key=p.get("key").and_then(Value::as_str).ok_or_else(ApiError::invalid)?;
+                let val=policy_value(key,p.get("value").ok_or_else(ApiError::invalid)?)?;
+                let mut next=s["policy_overrides"].clone();
+                if !next.is_object(){return Err(ApiError::internal())}
+                next[key]=json!(val);
+                save(&d.policy,&next).map_err(|_|ApiError::internal())?;
+                s["policy_overrides"]=next;
+                Ok(json!({"saved":true,"policies":policies(&s)}))
+            }
+            "playback.control"=>{
+                if !p.contains_key("action")||p.keys().any(|k|!["id","action","value","text"].contains(&k.as_str())){return Err(ApiError::invalid())}
+                let action=p["action"].as_str().filter(|a|safe_id(a,32)).ok_or_else(ApiError::invalid)?;
+                validate_action(action,p)?;
+                if s["connection"]!="connected"{return Err(ApiError::new("OFFLINE","Device not connected",true))}
+                if s["policy_overrides"]["controller_mode"]=="passive"{return Err(ApiError::new("PERMISSION_DENIED","Controller is passive",false))}
+                if s["command_pending"]==true{return Err(ApiError::new("BUSY","Device command pending",true))}
+                if self.commands.len()>=MAX_HISTORY{return Err(ApiError::limit())}
+                let mut request=json!({"method":"control","id":device,"action":action});
+                if let Some(v)=p.get("value"){request["value"]=v.clone();}
+                if let Some(t)=p.get("text"){request["text"]=t.clone();}
+                // Existing command validation/semantics stay authoritative.
+                player::command(&s,&request).map_err(|_|ApiError::new("CONFLICT","Playback command unavailable in current device state",false))?;
+                let command_id=self.next_ticket().ok_or_else(ApiError::limit)?;
+                request["_command_ticket"]=json!(command_id);
+                d.tx.try_send(request).map_err(|_|ApiError::new("BUSY","Device command unavailable",true))?;
+                self.clear_active(&s);
+                s["_command_ticket"]=json!(command_id);
+                self.active.insert(device.into(),command_id.clone());
+                self.commands.push_back(CommandRecord{id:command_id.clone(),device:device.into(),state:"pending",updated:Instant::now()});
+                s["command_action"]=json!(action);s["command_status"]=json!("pending");s["command_pending"]=json!(true);
+                Ok(json!({"accepted":true,"command_id":command_id}))
+            }
+            "command.status"=>{
+                keys(p,&["id","command_id"])?;
+                let id=p["command_id"].as_str().filter(|s|safe_id(s,80)).ok_or_else(ApiError::invalid)?;
+                let r=self.commands.iter().find(|r|r.device==device&&r.id==id).ok_or_else(ApiError::not_found)?;
+                Ok(json!({"command_id":r.id,"state":r.state}))
+            }
+            _=>Err(ApiError::new("UNSUPPORTED","Method not implemented",false))
+        }
+    }
+    fn snapshot(&self,s:&Value)->Value {
+        // Never return arbitrary future/internal state fields (e.g. a credential).
+        const PUBLIC:&[&str]=&["id","name","config_section","connection","playback","position","duration",
+            "position_known","seek_start","seek_end","video_id","title","author","volume","muted","mute_known",
+            "has_next","has_previous","queue","queue_complete","up_next","autoplay","quality","speed",
+            "ad_active","ad_can_skip","ad_skip_pending","ad_position","ad_duration","ad_skip_at","ad_skip_in",
+            "ad_skip_estimated","ad_skippable","auto_seek_pending","command_pending","command_status",
+            "command_action","controller_count","policy_ready"];
+        let mut out=Map::new();
+        for k in PUBLIC {if let Some(v)=s.get(*k){out.insert((*k).into(),v.clone());}}
+        out.insert("policy_overrides".into(),policies(s));
+        for key in ["segment_stats","lifetime_stats"]{
+            if let Some(v)=s.get(key){
+                if v.is_null(){out.insert(key.into(),Value::Null);}else{
+                    let mut stats=Map::new();for k in ["skips","ad_skips","ad_mutes","seconds","ad_seconds","total_seconds"]{
+                        if let Some(n)=v.get(k).filter(|n|n.is_number()){stats.insert(k.into(),n.clone());}
+                    }out.insert(key.into(),Value::Object(stats));
+                }
+            }
+        }
+        if let Some(a)=s["segments"].as_array(){
+            out.insert("segments".into(),json!(a.iter().take(1024).map(|seg|json!({"start":seg["start"],"end":seg["end"]})).collect::<Vec<_>>()));
+        }
+        out.insert("command_id".into(),s["id"].as_str().and_then(|id|self.active.get(id)).map(|id|json!(id)).unwrap_or(Value::Null));
+        Value::Object(out)
+    }
+}
+fn validate_action(action:&str,p:&Map<String,Value>)->Result<(),ApiError>{
+    let v=p.get("value");let t=p.get("text");
+    let n=v.and_then(Value::as_i64);
+    let video=t.and_then(Value::as_str).is_some_and(|s|s.len()==11&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b"-_".contains(&b)));
+    let ok=match action{
+        "play"|"pause"|"next"|"previous"|"back10"|"forward10"|"skip_ad"=>v.is_none()&&t.is_none(),
+        "volume"=>t.is_none()&&n.is_some_and(|n|(0..=100).contains(&n)),
+        "mute"=>t.is_none()&&matches!(n,Some(0|1)),
+        "seek"=>t.is_none()&&n.is_some_and(|n|(0..=604800).contains(&n)),
+        "skip_segment"=>t.is_none()&&n.is_some_and(|n|(0..=1023).contains(&n)),
+        "dpad"=>v.is_none()&&t.and_then(Value::as_str).is_some_and(|s|matches!(s,"LEFT"|"RIGHT"|"ENTER"|"UP"|"DOWN"|"BACK")),
+        "play_video"|"queue_add"|"queue_next"|"queue_remove"=>v.is_none()&&video,
+        "queue_move"=>matches!(n,Some(-1|1))&&video,
+        _=>false,
+    };
+    if ok{Ok(())}else{Err(ApiError::invalid())}
+}
+fn keys(p:&Map<String,Value>,required:&[&str])->Result<(),ApiError>{
+    if p.len()!=required.len()||!required.iter().all(|k|p.contains_key(*k)){Err(ApiError::invalid())}else{Ok(())}
+}
+fn policies(s:&Value)->Value {
+    let mut out=Map::new();
+    if let Some(p)=s["policy_overrides"].as_object(){for (k,v) in p {if let Some(t)=v.as_str(){if valid(k,t){out.insert(k.clone(),v.clone());}}}}
+    Value::Object(out)
+}
+fn policy_value(k:&str,v:&Value)->Result<String,ApiError>{
+    let value=match k{
+        "statistics"|"auto_play"|"mute_ads"|"skip_ads"|"skip_sponsorblock"=>v.as_bool().map(|b|if b{"1".into()}else{"0".into()}),
+        "minimum_skip_length"=>v.as_u64().map(|n|n.to_string()),
+        "controller_mode"=>v.as_str().map(str::to_owned),
+        "skip_categories"=>if v=="none"{Some("none".into())}else{
+            v.as_array().filter(|a|a.len()<=16).and_then(|a|a.iter().map(Value::as_str).collect::<Option<Vec<_>>>())
+                .filter(|a|a.iter().enumerate().all(|(i,c)|!a[..i].contains(c) && !c.contains(',') && *c!="none")).map(|a|if a.is_empty(){"none".into()}else{a.join(",")})},
+        _=>None,
+    }.ok_or_else(ApiError::invalid)?;
+    if !valid(k,&value){return Err(ApiError::invalid())}Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{path::PathBuf,sync::{Arc,Mutex,mpsc}};
+    fn fixture()->(Device,mpsc::Receiver<Value>){
+        let (tx,rx)=mpsc::sync_channel(1);
+        let d=Device{state:Arc::new(Mutex::new(json!({"id":"dev","connection":"connected","has_next":true,"policy_overrides":{"controller_mode":"standard","skip_ads":"1"},"access_token":"secret","screen_id":"hidden"}))),tx,policy:PathBuf::new()};
+        (d,rx)
+    }
+    fn request(id:&str,method:&str,params:Value)->Value{json!({"v":1,"id":id,"method":method,"params":params})}
+    #[test]
+    fn strict_envelope_errors_and_private_snapshot(){
+        assert!(parse(br#"{"v":1,"id":"a","id":"b","method":"status","params":{}}"#).is_err());
+        assert!(parse(br#"{"v":1,"id":"a","method":"status","params":{"x":1,"x":2}}"#).is_err());
+        let(d,_)=fixture();let devices=[d];let mut srv=Server::with_epoch("epoch".into());
+        let status=srv.dispatch(&devices,request("a","status",json!({})));
+        assert_eq!(status["ok"],true);let device=&status["result"]["devices"][0];
+        assert_eq!(device["connection"],"connected");
+        assert!(device.get("access_token").is_none());assert!(device.get("screen_id").is_none());
+        assert_eq!(srv.dispatch(&devices,request("b","pair.code",json!({})))["error"]["code"],"UNSUPPORTED");
+        assert_eq!(srv.dispatch(&devices,json!({"v":2,"id":"c","method":"health","params":{}}))["error"]["code"],"VERSION");
+        assert_eq!(srv.dispatch(&devices,request("bad id","health",json!({})))["error"]["code"],"INVALID_ARGUMENT");
+        assert_eq!(srv.dispatch(&devices,request("d","device.show",json!({"id":"unknown"})))["error"]["code"],"NOT_FOUND");
+        let h=srv.dispatch(&devices,request("h","health",json!({})));assert_eq!(h["result"]["core"]["protocol_api"],1);
+    }
+    #[test]
+    fn replay_conflict_command_history_and_v0_transition(){
+        let(d,rx)=fixture();let devices=[d];let mut srv=Server::with_epoch("epoch".into());
+        let q=request("m1","playback.control",json!({"id":"dev","action":"next"}));
+        let accepted=srv.dispatch(&devices,q.clone());
+        assert_eq!(accepted["ok"],true);let command=accepted["result"]["command_id"].as_str().unwrap().to_owned();
+        let raw=rx.try_recv().unwrap();assert_eq!(raw["action"],"next");assert_eq!(raw["_command_ticket"],command);
+        assert_eq!(srv.dispatch(&devices,q),accepted);assert!(rx.try_recv().is_err());
+        assert_eq!(srv.dispatch(&devices,request("m1","playback.control",json!({"id":"dev","action":"pause"})))["error"]["code"],"CONFLICT");
+        assert_eq!(srv.dispatch(&devices,request("busy","playback.control",json!({"id":"dev","action":"pause"})))["error"]["code"],"BUSY");
+        {let mut s=devices[0].state.lock().unwrap();s["command_pending"]=json!(false);s["command_status"]=json!("sent");}
+        let legacy=super::super::rpc(&devices,json!({"method":"control","id":"dev","action":"pause"}),&mut srv).unwrap();
+        assert_eq!(legacy,json!({"accepted":true}));assert_eq!(rx.try_recv().unwrap()["action"],"pause");
+        let prior=srv.dispatch(&devices,request("poll","command.status",json!({"id":"dev","command_id":command})));
+        assert_eq!(prior["result"]["state"],"sent");
+        assert_eq!(srv.dispatch(&devices,request("wrong","command.status",json!({"id":"dev","command_id":"other"})))["error"]["code"],"NOT_FOUND");
+        let legacy_status=super::super::rpc(&devices,json!({"method":"status"}),&mut srv).unwrap();
+        assert!(legacy_status["devices"][0].get("_command_ticket").is_none());
+    }
+    #[test]
+    fn typed_policy_validation_and_bounded_replay(){
+        assert_eq!(policy_value("skip_ads",&json!(true)).unwrap(),"1");
+        assert!(policy_value("skip_ads",&json!("1")).is_err());
+        assert_eq!(policy_value("minimum_skip_length",&json!(604800)).unwrap(),"604800");
+        assert!(policy_value("minimum_skip_length",&json!(604801)).is_err());
+        assert!(policy_value("skip_categories",&json!(["sponsor","sponsor"])).is_err());
+        let(d,_)=fixture();let devices=[d];let mut srv=Server::with_epoch("epoch".into());
+        for i in 0..MAX_HISTORY {
+            let r=srv.dispatch(&devices,request(&format!("id{i}"),"playback.control",json!({"id":"dev","action":"invalid"})));
+            assert_eq!(r["error"]["code"],"INVALID_ARGUMENT");
+        }
+        assert_eq!(srv.dispatch(&devices,request("limit","playback.control",json!({"id":"dev","action":"next"})))["error"]["code"],"RESOURCE_LIMIT");
+    }
+}

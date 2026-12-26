@@ -9,6 +9,9 @@ use std::{error::Error, io::{self, Read, Write}, net::{SocketAddr, TcpStream}, t
 #[cfg(feature = "discovery")]
 pub mod discovery;
 
+pub mod identity;
+pub mod ipc_peer;
+
 pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 const PLATFORM: &str = "receiver-0";
 const CONNECTION: &str = "urn:x-cast:com.google.cast.tp.connection";

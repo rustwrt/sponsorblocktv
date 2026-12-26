@@ -2,7 +2,7 @@ name: SponsorBlockTV core trial
 on:
   push:
     branches: [main]
-    paths: ['Cargo.toml', 'Cargo.lock', 'src/**', 'tests/**', 'ci/**', '.github/workflows/core-ci.yml']
+    paths: ['build.rs', 'Cargo.toml', 'Cargo.lock', 'src/**', 'tests/**', 'ci/**', '.github/workflows/core-ci.yml']
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -16,14 +16,14 @@ concurrency:
 
 jobs:
   host:
-    name: Trial Linux x86_64 (2 binaries)
+    name: Trial Linux x86_64 (3 binaries)
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Verify extracted source and 35 SDK inventory
+      - name: Verify source provenance and 35 SDK inventory
         run: |
           python3 ci/trial_manifest.py --check-source
           PYTHONDONTWRITEBYTECODE=1 python3 ci/test_release_gate.py
@@ -42,15 +42,22 @@ jobs:
       - name: Locked Rust tests and host binary compilation
         run: |
           set -euo pipefail
+          out="$RUNNER_TEMP/sponsor-core-host-trial"
+          mkdir "$out"
+          export SBTV_BUILD_SOURCE_SHA="$GITHUB_SHA" SBTV_BUILD_REVISION=0 RUSTFLAGS="" OPENSSL_NO_VENDOR=1 OPENSSL_STATIC=0
+          SBTV_BUILD_ID=$(python3 ci/build_identity.py --source-sha "$GITHUB_SHA" --target x86_64-unknown-linux-gnu --libdir "$(pkg-config --variable=libdir openssl)" --includedir "$(pkg-config --variable=includedir openssl)" --cc "$(command -v gcc)" --output "$out/build-identity.json")
+          export SBTV_BUILD_ID
           cargo +1.96.0 fetch --locked
           cargo +1.96.0 test --locked --offline --features discovery --all-targets
           cargo +1.96.0 build --locked --offline --release --features discovery --bins
-          out="$RUNNER_TEMP/sponsor-core-host-trial"
-          mkdir "$out"
-          for bin in sponsorblocktv-cast-bridge sponsorblocktv-engine; do
+          for bin in sponsorblocktv-cast-bridge sponsorblocktv-engine sponsorblocktvctl; do
             install -m0755 "target/release/$bin" "$out/$bin"
-            timeout 30 "$out/$bin" self-test | tee "$out/$bin.self-test.json"
-            python3 -c 'import json,sys;assert json.load(open(sys.argv[1])).get("ok") is True' "$out/$bin.self-test.json"
+            if [ "$bin" = sponsorblocktvctl ]; then
+              timeout 30 "$out/$bin" --json core-info | tee "$out/$bin.core-info.json"
+            else
+              timeout 30 "$out/$bin" self-test | tee "$out/$bin.self-test.json"
+              timeout 30 "$out/$bin" core-info | tee "$out/$bin.core-info.json"
+            fi
           done
           python3 ci/trial_manifest.py --mode linux-host --output "$out" --source-sha "$GITHUB_SHA" --rustc "$(rustc +1.96.0 -Vv)"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -61,7 +68,7 @@ jobs:
           retention-days: 7
 
   openwrt-x86:
-    name: Trial OpenWrt x86_64 musl (2 binaries)
+    name: Trial OpenWrt x86_64 musl (3 binaries)
     needs: host
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04

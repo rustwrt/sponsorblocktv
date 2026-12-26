@@ -10,16 +10,15 @@ package repository, stable packages, and site feed remain untouched.
 ## Current trial only
 
 An ordinary main push starts Linux x86_64 host tests and release-mode builds of
-both existing CLI binaries. A separate x86_64 musl experiment downloads the exact
+the two existing runtime binaries and native CLI. A separate x86_64 musl experiment downloads the exact
 official 25.12.6 SDK archive from the pinned inventory, builds target OpenSSL,
 uses SDK GCC and a locked upstream Rust 1.96.0 distribution, and checks ELF and
 both local self-tests via the SDK's dynamic musl loader. Neither is a production
 release. The latter is not yet proven equivalent to OpenWrt's patched rust/host.
-Both workflows upload short-lived **TRIAL** artifacts with per-file size/SHA256
+Both jobs upload short-lived **TRIAL** artifacts with per-file size/SHA256
 and source/build metadata; contents permission is read-only, no GitHub Release,
-no production signing key or token. The exact-source check is deliberately a
-first-extraction check; future independent development should replace that check
-with current commit/tree provenance, never rewrite the historic origin record.
+no production signing key or token. Historical origin bytes are verified unchanged; current build identity binds the
+clean committed source SHA/tree and resolved inputs. See API-V1.md.
 
 The current core retains its crate name, Cargo.lock, two executable names and
 existing JSON/CLI contracts. Standalone Linux builds prove the local codec/TLS
@@ -91,7 +90,7 @@ and it does not publish. All build/qualification evidence must be independently
 verified before signing. No existing site/package signing secrets are reused.
 
 The future release is named `core-v<semver>-r<revision>` with immutable binary
-assets (two per qualified ABI variant), `core-manifest.json`, and detached
+assets (three per qualified ABI variant), `core-manifest.json`, and detached
 Ed25519 `core-manifest.sig` signing the exact UTF-8 manifest bytes. The manifest
 has schema=1, repository, channel=stable, source SHA, core version/revision,
 protocol_api (explicit integer contract, not the current hardcoded self-test
@@ -99,7 +98,7 @@ version), matrix SHA256, signing_key_id (SHA256 of pinned public-key DER), tag
 and variants. Each variant has exact architecture/target/subtarget, firmware SDK
 version, ABI family, SDK digest, musl, qualified formats, ABI ID and qualification
 evidence digest, plus ABI details (ELF class/endian/machine/e_flags/interpreter,
-NEEDED, OpenSSL ABI hash, config/toolchain/Rust input digests) and a map of both
+NEEDED, OpenSSL ABI hash, config/toolchain/Rust input digests) and a map of all three
 binary roles to exact asset name, size and SHA256. Never alias a mutable latest
 release or select only by CPU family.
 
@@ -112,8 +111,8 @@ compatible ABI/format mapping; download manifest/signature with TLS verification
 verify signature before interpreting any untrusted URLs/paths, and derive exact
 GitHub asset URLs from the pinned repository/tag/safe filenames. Enforce size
 and SHA256, architecture/ELF loader/SONAME, required API, and no executable
-symlink/owned writable directories. Stage both binaries in a private persistent
-root-owned slot, verify pair together and self-test before atomic active-slot
+symlink/owned writable directories. Stage all three binaries in a private persistent
+root-owned slot, verify bundle together and self-test before atomic active-slot
 switch; transport/signature/hash/ABI failure leaves the last working pair,
 never deletes it, never falls back to arbitrary newer or reversed-downgrade
 versions. Retain prior verified compatible pair for explicit rollback, use
@@ -131,3 +130,5 @@ The safer alternative is downloading this same immutable signed release at
 package build time (preserves offline installs and package-manager trust), but
 runtime download is the selected design and is deferred until the stable core
 release and updater verification are ready.
+
+API v1 and native CLI are additive trial functionality; see [API-V1.md](API-V1.md). Stable release gate requires explicit proof for every architecture/format slot. Only if both formats qualify as equivalent for all35 does the triple count become105; separate ABI variants may require up to210 binaries.

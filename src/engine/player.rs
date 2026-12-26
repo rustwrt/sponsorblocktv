@@ -677,6 +677,10 @@ impl Player {
     }
     pub fn manual(&mut self, r: Value) -> Option<(String, Value)> {
         let mut s = self.state.lock().unwrap();
+        // A stale queued request from an earlier connection must not execute
+        // as (or clear the pending flag of) a newly accepted device command.
+        if (r.get("_command_ticket").is_some() || s.get("_command_ticket").is_some())
+            && r["_command_ticket"] != s["_command_ticket"] { return None; }
         if s["command_pending"] == true
             && s["connection"] == "connected"
             && s["policy_overrides"]["controller_mode"] != "passive"
@@ -1138,6 +1142,19 @@ mod tests {
         p.event("onVolumeChanged", &json!({"volume":33,"muted":true}));
         p.event("nowPlaying", &json!({"state":1}));
         assert!(p.tick().is_none());
+    }
+    #[test]
+    fn stale_command_ticket_cannot_execute_or_clear_new_pending() {
+        let mut p=player();
+        {
+            let mut s=p.state.lock().unwrap();
+            s["command_pending"]=json!(true);
+            s["command_status"]=json!("pending");
+            s["_command_ticket"]=json!("new");
+        }
+        assert!(p.manual(json!({"action":"play","_command_ticket":"old"})).is_none());
+        assert_eq!(p.state.lock().unwrap()["command_pending"],true);
+        assert_eq!(p.state.lock().unwrap()["command_status"],"pending");
     }
     #[test]
     fn delayed_volume_does_not_cancel_restore() {

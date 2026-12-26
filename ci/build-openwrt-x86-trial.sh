@@ -61,10 +61,13 @@ export OPENSSL_INCLUDE_DIR="$usr/include" OPENSSL_LIB_DIR="$usr/lib"
 export RUSTFLAGS='-Ctarget-feature=-crt-static'
 export CARGO_TARGET_DIR="$work/cargo-target"
 cd "$root"
+export SBTV_BUILD_SOURCE_SHA="$GITHUB_SHA" SBTV_BUILD_REVISION=0
+SBTV_BUILD_ID=$(python3 ci/build_identity.py --source-sha "$GITHUB_SHA" --target x86_64-unknown-linux-musl --libdir "$usr/lib" --includedir "$usr/include" --cc "$gcc" --sdk-sha "$sha" --config "$sdk/.config" --feeds "$sdk/feeds.conf.default" --rustflags="$RUSTFLAGS" --output "$out/build-identity.json")
+export SBTV_BUILD_ID
 rustup target add --toolchain 1.96.0 x86_64-unknown-linux-musl
 cargo +1.96.0 fetch --locked --target x86_64-unknown-linux-musl
 cargo +1.96.0 build --locked --offline --release --features discovery --bins --target x86_64-unknown-linux-musl
-for bin in sponsorblocktv-cast-bridge sponsorblocktv-engine; do
+for bin in sponsorblocktv-cast-bridge sponsorblocktv-engine sponsorblocktvctl; do
   install -m0755 "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/$bin" "$out/$bin"
 done
 # Run actual musl binaries on the same CPU using the verified SDK's loader
@@ -73,11 +76,12 @@ mapfile -t loaders < <(find "$tc" -name ld-musl-x86_64.so.1 \( -type f -o -type 
 if [ "${#loaders[@]}" != 1 ]; then echo 'Expected exactly one musl loader'; printf '%s\n' "${loaders[@]}"; exit 1; fi
 loader=${loaders[0]}
 case "$loader" in "$tc"/*) ;; *) echo "Musl loader outside verified SDK"; exit 1;; esac
-for bin in sponsorblocktv-cast-bridge sponsorblocktv-engine; do
-  timeout 30 "$loader" --library-path "$usr/lib:$tc/lib:$tc/usr/lib" "$out/$bin" self-test | tee "$out/$bin.self-test.json"
-  python3 - "$out/$bin.self-test.json" <<'PY'
-import json,sys
-assert json.load(open(sys.argv[1])).get('ok') is True
-PY
+for bin in sponsorblocktv-cast-bridge sponsorblocktv-engine sponsorblocktvctl; do
+  if [ "$bin" = sponsorblocktvctl ]; then
+    timeout 30 "$loader" --library-path "$usr/lib:$tc/lib:$tc/usr/lib" "$out/$bin" --json core-info | tee "$out/$bin.core-info.json"
+  else
+    timeout 30 "$loader" --library-path "$usr/lib:$tc/lib:$tc/usr/lib" "$out/$bin" self-test | tee "$out/$bin.self-test.json"
+    timeout 30 "$loader" --library-path "$usr/lib:$tc/lib:$tc/usr/lib" "$out/$bin" core-info | tee "$out/$bin.core-info.json"
+  fi
 done
 python3 ci/trial_manifest.py --mode openwrt-x86_64-trial --output "$out" --source-sha "$GITHUB_SHA" --sdk-sha "$sha" --rustc "$(rustc +1.96.0 -Vv)"

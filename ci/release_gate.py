@@ -38,6 +38,10 @@ def verify_manifest(manifest,matrix,assetdir):
         variants.add((arch,r['abi_id']))
         formats=r['formats']
         if not isinstance(formats,list) or not formats or len(formats)!=len(set(formats)) or set(formats)-{'apk','ipk'}:raise ValueError('invalid qualified formats')
+        exact(r.get('build_id'),SHA,'compiled bundle identity')
+        proofs=r.get('format_proofs')
+        if not isinstance(proofs,dict) or set(proofs)!=set(formats):raise ValueError('missing per-format qualification proof')
+        for proof in proofs.values():exact(proof,SHA,'format qualification proof')
         for f in formats:
             if (arch,f) in covered:raise ValueError('ambiguous compatible variant')
             covered.add((arch,f))
@@ -50,7 +54,7 @@ def verify_manifest(manifest,matrix,assetdir):
         identity=hashlib.sha256(json.dumps({'architecture':arch,'sdk_sha256':r['sdk_sha256'],'abi':abi},sort_keys=True,separators=(',',':')).encode()).hexdigest()
         if r['abi_id']!=identity:raise ValueError('ABI identity digest mismatch')
         pair=r['binaries']
-        if set(pair)!= {'sponsorblocktv-cast-bridge','sponsorblocktv-engine'}:raise ValueError('incomplete binary pair')
+        if set(pair)!= {'sponsorblocktv-cast-bridge','sponsorblocktv-engine','sponsorblocktvctl'}:raise ValueError('incomplete binary bundle')
         for role,entry in pair.items():
             name=entry['name'];exact(name,SAFE,'asset name');exact(entry['sha256'],SHA,'asset digest')
             if name in names or not name.startswith(role+'-') or type(entry['size']) is not int or not 0<entry['size']<=32*1024*1024:raise ValueError('unsafe/duplicate asset')

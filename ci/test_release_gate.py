@@ -13,12 +13,12 @@ class GateTests(unittest.TestCase):
             arch=e['architecture']
             abi={'elf_class':64,'endian':'little','elf_machine':'fixture','elf_flags':'0x0','interpreter':'/lib/ld-musl-fixture.so.1','libc':'musl','needed':['libssl.so.3'],'config_sha256':'a'*64,'toolchain_sha256':'b'*64,'openssl_abi_sha256':'c'*64,'rust_inputs_sha256':'d'*64}
             r={k:e[k] for k in ('architecture','sdk_sha256','firmware','target','subtarget','abi_family','libc','formats')}
-            r.update(qualification='qualified',qualification_sha256='3'*64,abi=abi,abi_id=hashlib.sha256(json.dumps({'architecture':arch,'sdk_sha256':e['sdk_sha256'],'abi':abi},sort_keys=True,separators=(',',':')).encode()).hexdigest(),binaries={})
+            r.update(qualification='qualified',qualification_sha256='3'*64,build_id='4'*64,format_proofs={'apk':'5'*64,'ipk':'6'*64},abi=abi,abi_id=hashlib.sha256(json.dumps({'architecture':arch,'sdk_sha256':e['sdk_sha256'],'abi':abi},sort_keys=True,separators=(',',':')).encode()).hexdigest(),binaries={})
             for role in trial.NAMES:
                 name=role+'-'+arch;f=self.assets/name;f.write_bytes(b'fixture '+name.encode());r['binaries'][role]={'name':name,'sha256':g.digest(f),'size':f.stat().st_size}
             self.manifest['variants'].append(r)
     def test_complete_metadata_fixture_and_partial_rejected(self):
-        self.assertEqual(g.verify_manifest(self.manifest,self.matrix,self.assets),(35,70))
+        self.assertEqual(g.verify_manifest(self.manifest,self.matrix,self.assets),(35,105))
         data=copy.deepcopy(self.manifest);data['variants'].pop()
         with self.assertRaisesRegex(ValueError,'incomplete qualified'):g.verify_manifest(data,self.matrix,self.assets)
         data=copy.deepcopy(self.manifest);data['channel']='trial'
@@ -26,10 +26,12 @@ class GateTests(unittest.TestCase):
     def test_changed_payload_wrong_qualification_duplicate_and_abi(self):
         data=copy.deepcopy(self.manifest);data['variants'][0]['qualification']='trial'
         with self.assertRaisesRegex(ValueError,'unqualified'):g.verify_manifest(data,self.matrix,self.assets)
+        data=copy.deepcopy(self.manifest);data['variants'][0]['format_proofs'].pop('ipk')
+        with self.assertRaisesRegex(ValueError,'per-format qualification'):g.verify_manifest(data,self.matrix,self.assets)
         data=copy.deepcopy(self.manifest);data['variants'][0]['abi']['endian']='big'
         with self.assertRaisesRegex(ValueError,'ABI identity'):g.verify_manifest(data,self.matrix,self.assets)
         data=copy.deepcopy(self.manifest);data['variants'][0]['binaries'].pop('sponsorblocktv-engine')
-        with self.assertRaisesRegex(ValueError,'incomplete binary pair'):g.verify_manifest(data,self.matrix,self.assets)
+        with self.assertRaisesRegex(ValueError,'incomplete binary bundle'):g.verify_manifest(data,self.matrix,self.assets)
         data=copy.deepcopy(self.manifest);data['variants'].append(data['variants'][0])
         with self.assertRaisesRegex(ValueError,'duplicate ABI'):g.verify_manifest(data,self.matrix,self.assets)
         (self.assets/self.manifest['variants'][0]['binaries']['sponsorblocktv-engine']['name']).write_bytes(b'corrupt')
