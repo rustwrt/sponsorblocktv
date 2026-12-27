@@ -900,11 +900,14 @@
       "arch": "riscv64_generic",
       "gate": false,
       "target": "riscv64gc-unknown-linux-musl",
-      "llvm_target": "riscv64gc-unknown-linux-musl",
+      "llvm_target": "riscv64-unknown-linux-musl",
       "gnu_tuple": "riscv64-linux-musl",
       "cpu": "generic-rv64",
       "rust_features": "+m,+a,+f,+d,+c",
-      "clang_flags": [],
+      "clang_flags": [
+        "-march=rv64gc",
+        "-mabi=lp64d"
+      ],
       "openssl_target": "linux64-riscv64",
       "openssl_no_asm": false,
       "openssl_cflags": [],
