@@ -516,6 +516,7 @@ def smoke(entry, out_dir):
     """qemu-user smoke for gate/canary arches. Smoke only: it does not
     prove a real router, and the qemu cpu is the nearest model."""
     checks = [("sponsorblocktvctl", ["--json", "core-info"]),
+              ("sponsorblocktv-cast-bridge", ["core-info"]),
               ("sponsorblocktv-cast-bridge", ["self-test"]),
               ("sponsorblocktv-engine", ["core-info"])]
     qemu = entry.get("qemu")
@@ -536,6 +537,13 @@ def smoke(entry, out_dir):
         print(f"smoke {entry['arch']} {name} {' '.join(args)}: "
               f"rc={proc.returncode} out={proc.stdout.strip()[:200]} err={proc.stderr.strip()[:200]}")
         if proc.returncode != 0:
+            if qemu and entry["arch"] != "x86_64":
+                trace = subprocess.run(
+                    [qemu["bin"], "-strace", "-cpu", qemu["cpu"], str(binary), *args],
+                    capture_output=True, text=True, timeout=30,
+                    env={**os.environ, "OPENSSL_CONF": "/dev/null"})
+                tail = trace.stderr.strip().splitlines()[-40:]
+                print("strace tail:\n" + "\n".join(tail))
             fail(f"smoke failed {entry['arch']} {name}: rc={proc.returncode} {proc.stderr[:300]}")
         if name != "sponsorblocktv-cast-bridge":
             try:
