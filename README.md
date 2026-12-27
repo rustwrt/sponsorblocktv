@@ -71,7 +71,7 @@ cleared on disconnect/reader replacement/expiry. Survey/Premium
 overlays are recorded shape-only; there is no automatic dismissal
 until receiver controls are verified.
 
-## Build: static, no SDK, 35 architectures
+## Build: static 35 architectures (33 no-SDK + 2 OpenWrt SDK)
 
 CI (`.github/workflows/core.yml`) builds all 35 OpenWrt 25.12 architectures
 × 3 binaries = 105 static musl binaries without the OpenWrt SDK:
@@ -142,3 +142,14 @@ The implementation is informed by Cast V2 / MDX protocol references
 (cast-sender, oxicast, PyChromecast) and originated from iSponsorBlockTV by
 dmunozv04. GPL-3.0-or-later; see `LICENSE`. Cargo dependencies retain their
 own licenses, pinned in `Cargo.lock`.
+
+
+## MT7621 canary (test-only)
+
+`workflow_dispatch` with `scope=mt7621-canary` and `publish=true`
+builds only `mipsel_24kc` (MT7621), QEMU-smokes it, signs a
+test-only `manifest-canary.json` (`channel: canary`, `stable: false`)
+with the usign Ed25519 key and publishes a `canary-*` GitHub
+prerelease. It is separate from stable: no schema 2 manifest, no
+sequence, never activatable as stable, and not verified on a real
+MT7621 router/TV yet.

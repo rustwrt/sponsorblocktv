@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""No-SDK static musl build for rustwrt/sponsorblocktv-core.
+"""Static musl build for rustwrt/sponsorblocktv-core: 33 arches
+no-SDK, armeb_xscale + arm_fa526 via pinned OpenWrt 25.12.7 SDK
+sysroot (Khai approved 2026-12-27; clang-built musl/libatomic
+threading crashes on ARMv4/v5, SDK gcc crt/libgcc/libatomic fix
+the ABI). All 35 still static ELF, no PT_INTERP/DT_NEEDED.
 
 35 OpenWrt architectures x 3 binaries, pinned nightly + build-std,
 self-built musl 1.2.5 sysroot and static OpenSSL 3.5.10
@@ -131,6 +135,11 @@ def validate(quiet=False):
         fail(f"matrix must hold exactly the 35 OpenWrt arches, got {sorted(arches)}")
     if doc.get("binaries") != BINARIES:
         fail("matrix binaries mismatch")
+    sdk = {t["arch"] for t in targets if t.get("builder") == "openwrt-sdk"}
+    if sdk != {"armeb_xscale", "arm_fa526"}:
+        fail(f"SDK builder must be exactly armeb_xscale+arm_fa526, got {sorted(sdk)}")
+    if any(t.get("builder") not in ("static", "openwrt-sdk") for t in targets):
+        fail("every target builder must be static or openwrt-sdk")
     gate = {t["arch"] for t in targets if t["gate"]}
     if gate != GATE_ARCHES:
         fail(f"gate must be the 13 canary/hard arches (incl. MT7621 mipsel_24kc + x86_64), got {sorted(gate)}")
@@ -152,26 +161,30 @@ def validate(quiet=False):
         if spec.get("llvm-target") != t["llvm_target"]:
             fail(f"{t['target']}: llvm-target {spec.get('llvm-target')} != matrix {t['llvm_target']}")
     lk = lock()
-    for section in ("rust", "llvm", "musl", "openssl"):
+    for section in ("rust", "llvm", "musl", "openssl", "openwrt_sdk"):
         if section not in lk:
             fail(f"toolchain.lock.json missing {section}")
     hashes = [lk["rust"]["channel_manifest"]["sha256"],
               lk["llvm"]["sha256"], lk["musl"]["sha256"], lk["openssl"]["sha256"]]
     hashes += [c["sha256"] for c in lk["rust"]["components"]]
+    hashes += [lk["openwrt_sdk"][a]["sha256"] for a in ("arm_fa526", "armeb_xscale")]
     for h in hashes:
         if len(h) != 64 or any(c not in "0123456789abcdef" for c in h):
             fail(f"bad sha256 in toolchain.lock.json: {h}")
     if lk["openssl"].get("openssldir") != "/etc/ssl":
         fail("openssl openssldir must be /etc/ssl")
     if not quiet:
-        print(f"validate ok: 35 arch, 17 llvm triples, 7 custom JSON, "
+        print(f"validate ok: 35 arch (33 static + 2 SDK), 17 llvm triples, 7 custom JSON, "
               f"gate {len(gate)}, rest {35 - len(gate)}, lock {lock_hash()[:12]}")
     return doc
 
 
 def plan(subset):
     doc = validate(quiet=True)
-    rows = [t for t in doc["targets"] if t["gate"] == (subset == "gate")]
+    if subset == "canary":
+        rows = [t for t in doc["targets"] if t["arch"] == "mipsel_24kc"]
+    else:
+        rows = [t for t in doc["targets"] if t["gate"] == (subset == "gate")]
     print(json.dumps({"include": [{"arch": t["arch"]} for t in rows]}))
 
 
@@ -344,6 +357,57 @@ exec "{llvm_prefix}/bin/clang" --target={entry['llvm_target']} {flags} \\
     return dest
 
 
+
+def build_sysroot_sdk(entry, llvm_prefix, src_dir, sysroot, work, env, wrapper):
+    """armeb/fa526: musl/crt/libgcc/libatomic from the pinned OpenWrt
+    SDK sysroot instead of clang-built musl. OpenSSL still built
+    static here; final ELF stays static with no PT_INTERP/DT_NEEDED."""
+    lk = lock()
+    sdk = lk["openwrt_sdk"][entry["arch"]]
+    archive = download(sdk["url"], sdk["sha256"],
+                       cache_dir() / "downloads" / Path(sdk["url"]).name)
+    extract = work / "sdk"
+    extract.mkdir(parents=True, exist_ok=True)
+    run(["tar", "--zstd", "-xf", str(archive), "-C", str(extract),
+         "--wildcards", "*/staging_dir/*", "--strip-components=1"], env=env)
+    staging = extract / "staging_dir"
+    target_usr = find_one(staging, "target-*/usr")
+    if target_usr is None:
+        fail(f"SDK staging target usr not found under {staging}")
+    print(f"SDK {entry['arch']}: target_usr={target_usr}")
+    shutil.copytree(target_usr / "include", sysroot / "usr/include",
+                    dirs_exist_ok=True)
+    for name in ("libc.a", "libm.a", "libpthread.a", "librt.a", "libdl.a",
+                 "libutil.a", "crt1.o", "Scrt1.o", "rcrt1.o", "crti.o",
+                 "crtn.o"):
+        src = target_usr / "lib" / name
+        if src.is_file():
+            shutil.copy2(src, sysroot / "usr/lib" / name)
+            print(f"SDK copy {name}")
+    if not (sysroot / "usr/lib/libc.a").is_file():
+        fail("SDK sysroot did not provide usr/lib/libc.a")
+    # gcc crt + libgcc_eh (unwind) + libatomic from the SDK toolchain.
+    found = {}
+    for path in staging.rglob("*"):
+        if path.is_file() and path.name in (
+                "crtbegin.o", "crtend.o", "crtbeginS.o", "crtendS.o",
+                "libgcc.a", "libgcc_eh.a", "libatomic.a"):
+            found.setdefault(path.name, path)
+    print("SDK toolchain libs:", {k: str(v) for k, v in sorted(found.items())})
+    for crt in ("crtbegin.o", "crtend.o", "crtbeginS.o", "crtendS.o"):
+        if crt in found:
+            shutil.copy2(found[crt], sysroot / "usr/lib" / crt)
+    if "libgcc_eh.a" in found:
+        shutil.copy2(found["libgcc_eh.a"], sysroot / "usr/lib/libunwind.a")
+    if "libatomic.a" in found:
+        shutil.copy2(found["libatomic.a"], sysroot / "usr/lib/libatomic.a")
+    if "libgcc.a" in found:
+        shutil.copy2(found["libgcc.a"], sysroot / "usr/lib/libgcc.a")
+    for lib in ("libunwind.a", "libatomic.a"):
+        if not (sysroot / "usr/lib" / lib).is_file():
+            fail(f"SDK toolchain did not provide {lib}")
+
+
 def build_sysroot(entry, llvm_prefix, src_dir, sysroot):
     lk = lock()
     marker = sysroot / ".sysroot-ok"
@@ -367,6 +431,38 @@ def build_sysroot(entry, llvm_prefix, src_dir, sysroot):
         "PATH": f"{llvm_prefix}/bin:{os.environ['PATH']}",
     }
     jobs = str(os.cpu_count() or 4)
+    if entry.get("builder") == "openwrt-sdk":
+        build_sysroot_sdk(entry, llvm_prefix, src_dir, sysroot, work, env,
+                          wrapper)
+    else:
+        build_sysroot_musl(entry, llvm_prefix, src_dir, sysroot, work, env,
+                           wrapper, jobs)
+    # OpenSSL 3.5.10 static, built-in providers only, openssldir /etc/ssl.
+    ossl_archive = src_dir / Path(lk["openssl"]["url"]).name
+    extract_tar(ossl_archive, work)
+    ossl_src = find_one(work, "openssl-*")
+    configure = ["perl", "./Configure", entry["openssl_target"], *OPENSSL_NO,
+                 "--prefix=/usr", "--openssldir=/etc/ssl", "--libdir=lib",
+                 "-Os", "-fPIE", "-ffunction-sections", "-fdata-sections",
+                 "-fno-asynchronous-unwind-tables", "-fno-unwind-tables",
+                 *entry["openssl_cflags"]]
+    if entry["openssl_no_asm"]:
+        configure.append("no-asm")
+    print("openssl configure:", " ".join(configure))
+    run(configure, env=env, cwd=ossl_src)
+    run(["make", f"-j{jobs}", "build_libs"], env=env, cwd=ossl_src)
+    run(["make", f"DESTDIR={sysroot}", "install_dev"], env=env, cwd=ossl_src)
+    for lib in ("libssl.a", "libcrypto.a"):
+        if not (sysroot / "usr/lib" / lib).is_file():
+            fail(f"openssl install did not produce usr/lib/{lib}")
+    shutil.rmtree(work, ignore_errors=True)
+    marker.write_text(stamp + "\n")
+    print(f"sysroot ready for {entry['arch']}: {sysroot}")
+
+
+def build_sysroot_musl(entry, llvm_prefix, src_dir, sysroot, work, env,
+                       wrapper, jobs):
+    lk = lock()
     # musl 1.2.5 static only.
     musl_archive = src_dir / Path(lk["musl"]["url"]).name
     extract_tar(musl_archive, work)
@@ -408,27 +504,7 @@ def build_sysroot(entry, llvm_prefix, src_dir, sysroot):
     for crt in ("crtbegin.o", "crtend.o", "crtbeginS.o", "crtendS.o"):
         run([str(wrapper), "-c", str(empty_c), "-o",
              str(sysroot / "usr/lib" / crt)], env=env)
-    # OpenSSL 3.5.10 static, built-in providers only, openssldir /etc/ssl.
-    ossl_archive = src_dir / Path(lk["openssl"]["url"]).name
-    extract_tar(ossl_archive, work)
-    ossl_src = find_one(work, "openssl-*")
-    configure = ["perl", "./Configure", entry["openssl_target"], *OPENSSL_NO,
-                 "--prefix=/usr", "--openssldir=/etc/ssl", "--libdir=lib",
-                 "-Os", "-fPIE", "-ffunction-sections", "-fdata-sections",
-                 "-fno-asynchronous-unwind-tables", "-fno-unwind-tables",
-                 *entry["openssl_cflags"]]
-    if entry["openssl_no_asm"]:
-        configure.append("no-asm")
-    print("openssl configure:", " ".join(configure))
-    run(configure, env=env, cwd=ossl_src)
-    run(["make", f"-j{jobs}", "build_libs"], env=env, cwd=ossl_src)
-    run(["make", f"DESTDIR={sysroot}", "install_dev"], env=env, cwd=ossl_src)
-    for lib in ("libssl.a", "libcrypto.a"):
-        if not (sysroot / "usr/lib" / lib).is_file():
-            fail(f"openssl install did not produce usr/lib/{lib}")
-    shutil.rmtree(work, ignore_errors=True)
-    marker.write_text(stamp + "\n")
-    print(f"sysroot ready for {entry['arch']}: {sysroot}")
+
 
 
 def elf_info(path):
@@ -642,7 +718,8 @@ def build(arch, output, do_smoke):
         "toolchain_lock_sha256": lock_hash(),
         "musl": lock()["musl"]["version"],
         "openssl": lock()["openssl"]["version"],
-        "static": True, "binaries": {},
+        "static": True, "builder": entry.get("builder", "static"),
+        "binaries": {},
     }
     for name in BINARIES:
         src = built / name
@@ -847,7 +924,7 @@ def check_release(directory, release_tag, sequence, now=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--validate", action="store_true")
-    parser.add_argument("--plan", choices=["gate", "rest"])
+    parser.add_argument("--plan", choices=["gate", "rest", "canary"])
     parser.add_argument("--setup-toolchain", action="store_true")
     parser.add_argument("--build", metavar="ARCH")
     parser.add_argument("--aggregate", metavar="DIR")

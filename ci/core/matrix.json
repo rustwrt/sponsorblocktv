@@ -33,7 +33,8 @@
       "qemu": {
         "bin": "qemu-aarch64-static",
         "cpu": "cortex-a53"
-      }
+      },
+      "builder": "static"
     },
     {
       "arch": "aarch64_cortex-a72",
@@ -57,7 +58,8 @@
         "flags_mask": 0,
         "flags_value": 0
       },
-      "qemu": null
+      "qemu": null,
+      "builder": "static"
     },
     {
       "arch": "aarch64_cortex-a76",
@@ -80,7 +82,8 @@
         "flags_mask": 0,
         "flags_value": 0
       },
-      "qemu": null
+      "qemu": null,
+      "builder": "static"
     },
     {
       "arch": "aarch64_generic",
@@ -104,7 +107,8 @@
         "flags_mask": 0,
         "flags_value": 0
       },
-      "qemu": null
+      "qemu": null,
+      "builder": "static"
     },
     {
       "arch": "arm_arm1176jzf-s_vfp",
@@ -129,7 +133,8 @@
         "flags_mask": 83887104,
         "flags_value": 83887104
       },
-      "qemu": null
+      "qemu": null,
+      "builder": "static"
     },
     {
       "arch": "arm_arm926ej-s",
@@ -153,7 +158,8 @@
         "flags_mask": 83887104,
         "flags_value": 83886080
       },
-      "qemu": null
+      "qemu": null,
+      "builder": "static"
     },
     {
       "arch": "arm_cortex-a15_neon-vfpv4",
@@ -178,7 +184,8 @@
         "flags_mask": 83887104,
         "flags_value": 83887104
       },
-      "qemu": null
+      "qemu": null,
+      "builder": "static"
     },
     {
       "arch": "arm_cortex-a5_vfpv4",
@@ -203,7 +210,8 @@
         "flags_mask": 83887104,
         "flags_value": 83887104
       },
-      "qemu": null
+      "qemu": null,
+      "builder": "static"
     },
     {
       "arch": "arm_cortex-a7",
@@ -227,7 +235,8 @@
         "flags_mask": 83887104,
         "flags_value": 83886080
       },
-      "qemu": null
+      "qemu": null,
+      "builder": "static"
     },
     {
       "arch": "arm_cortex-a7_neon-vfpv4",
@@ -252,7 +261,8 @@
         "flags_mask": 83887104,
         "flags_value": 83887104
       },
-      "qemu": null
+      "qemu": null,
+      "builder": "static"
     },
     {
       "arch": "arm_cortex-a7_vfpv4",
@@ -277,7 +287,8 @@
         "flags_mask": 83887104,
         "flags_value": 83887104
       },
-      "qemu": null
+      "qemu": null,
+      "builder": "static"
     },
     {
       "arch": "arm_cortex-a8_vfpv3",
@@ -302,7 +313,8 @@
         "flags_mask": 83887104,
         "flags_value": 83887104
       },
-      "qemu": null
+      "qemu": null,
+      "builder": "static"
     },
     {
       "arch": "arm_cortex-a9",
@@ -326,7 +338,8 @@
         "flags_mask": 83887104,
         "flags_value": 83886080
       },
-      "qemu": null
+      "qemu": null,
+      "builder": "static"
     },
     {
       "arch": "arm_cortex-a9_neon",
@@ -351,7 +364,8 @@
         "flags_mask": 83887104,
         "flags_value": 83887104
       },
-      "qemu": null
+      "qemu": null,
+      "builder": "static"
     },
     {
       "arch": "arm_cortex-a9_vfpv3-d16",
@@ -376,7 +390,8 @@
         "flags_mask": 83887104,
         "flags_value": 83887104
       },
-      "qemu": null
+      "qemu": null,
+      "builder": "static"
     },
     {
       "arch": "arm_fa526",
@@ -404,7 +419,8 @@
       "qemu": {
         "bin": "qemu-arm-static",
         "cpu": "arm926"
-      }
+      },
+      "builder": "openwrt-sdk"
     },
     {
       "arch": "arm_xscale",
@@ -428,7 +444,8 @@
         "flags_mask": 83887104,
         "flags_value": 83886080
       },
-      "qemu": null
+      "qemu": null,
+      "builder": "static"
     },
     {
       "arch": "armeb_xscale",
@@ -458,7 +475,8 @@
       "qemu": {
         "bin": "qemu-armeb-static",
         "cpu": "arm926"
-      }
+      },
+      "builder": "openwrt-sdk"
     },
     {
       "arch": "i386_pentium-mmx",
@@ -484,7 +502,8 @@
       "qemu": {
         "bin": "qemu-i386-static",
         "cpu": "pentium"
-      }
+      },
+      "builder": "static"
     },
     {
       "arch": "i386_pentium4",
@@ -507,7 +526,8 @@
         "flags_mask": 0,
         "flags_value": 0
       },
-      "qemu": null
+      "qemu": null,
+      "builder": "static"
     },
     {
       "arch": "loongarch64_generic",
@@ -535,7 +555,8 @@
       "qemu": {
         "bin": "qemu-loongarch64-static",
         "cpu": "la464"
-      }
+      },
+      "builder": "static"
     },
     {
       "arch": "mips64_mips64r2",
@@ -560,7 +581,8 @@
         "flags_mask": 4026531840,
         "flags_value": 2147483648
       },
-      "qemu": null
+      "qemu": null,
+      "builder": "static"
     },
     {
       "arch": "mips64_octeonplus",
@@ -585,7 +607,8 @@
         "flags_mask": 4026531840,
         "flags_value": 2147483648
       },
-      "qemu": null
+      "qemu": null,
+      "builder": "static"
     },
     {
       "arch": "mips64el_mips64r2",
@@ -616,7 +639,8 @@
       "qemu": {
         "bin": "qemu-mips64el-static",
         "cpu": "MIPS64R2-generic"
-      }
+      },
+      "builder": "static"
     },
     {
       "arch": "mips_24kc",
@@ -640,7 +664,8 @@
         "flags_mask": 4026535936,
         "flags_value": 1879052288
       },
-      "qemu": null
+      "qemu": null,
+      "builder": "static"
     },
     {
       "arch": "mips_mips32",
@@ -667,7 +692,8 @@
       "qemu": {
         "bin": "qemu-mips-static",
         "cpu": "4Kc"
-      }
+      },
+      "builder": "static"
     },
     {
       "arch": "mipsel_24kc",
@@ -697,7 +723,8 @@
       "qemu": {
         "bin": "qemu-mipsel-static",
         "cpu": "24Kc"
-      }
+      },
+      "builder": "static"
     },
     {
       "arch": "mipsel_24kc_24kf",
@@ -724,7 +751,8 @@
         "flags_mask": 4026535936,
         "flags_value": 1879052288
       },
-      "qemu": null
+      "qemu": null,
+      "builder": "static"
     },
     {
       "arch": "mipsel_74kc",
@@ -751,7 +779,8 @@
         "flags_mask": 4026535936,
         "flags_value": 1879052288
       },
-      "qemu": null
+      "qemu": null,
+      "builder": "static"
     },
     {
       "arch": "mipsel_mips32",
@@ -781,7 +810,8 @@
       "qemu": {
         "bin": "qemu-mipsel-static",
         "cpu": "4Kc"
-      }
+      },
+      "builder": "static"
     },
     {
       "arch": "powerpc64_e5500",
@@ -809,7 +839,8 @@
       "qemu": {
         "bin": "qemu-ppc64-static",
         "cpu": "e5500"
-      }
+      },
+      "builder": "static"
     },
     {
       "arch": "powerpc_464fp",
@@ -835,7 +866,8 @@
       "qemu": {
         "bin": "qemu-ppc-static",
         "cpu": "750"
-      }
+      },
+      "builder": "static"
     },
     {
       "arch": "powerpc_8548",
@@ -861,7 +893,8 @@
       "qemu": {
         "bin": "qemu-ppc-static",
         "cpu": "e500v2"
-      }
+      },
+      "builder": "static"
     },
     {
       "arch": "riscv64_generic",
@@ -885,7 +918,8 @@
         "flags_mask": 7,
         "flags_value": 5
       },
-      "qemu": null
+      "qemu": null,
+      "builder": "static"
     },
     {
       "arch": "x86_64",
@@ -908,7 +942,8 @@
         "flags_mask": 0,
         "flags_value": 0
       },
-      "qemu": null
+      "qemu": null,
+      "builder": "static"
     }
   ]
 }
