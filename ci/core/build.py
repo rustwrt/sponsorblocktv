@@ -51,7 +51,7 @@ OPENSSL_NO = [
     "no-shared", "no-module", "no-engine", "no-dso", "no-tests",
     "no-ssl3", "no-tls1", "no-tls1_1", "no-dtls", "no-psk", "no-srp",
     "no-comp", "no-ocsp", "no-cms", "no-ts", "no-ct", "no-legacy",
-    "no-deprecated", "no-secure-memory",
+    "no-deprecated", "no-secure-memory", "no-seed", "no-idea", "no-camellia", "no-rc5", "no-md2", "no-weak-ssl-ciphers", "no-zlib", "no-ui", "no-apps",
 ]
 
 
@@ -333,15 +333,16 @@ def build_sysroot(entry, llvm_prefix, src_dir, sysroot):
     musl_src = find_one(work, "musl-*")
     if entry["arch"] == "arm_fa526":
         # FA526 is ARMv4 without Thumb/BX; musl arm asm returns via bx.
-        for asm in musl_src.rglob("*.s"):
+        for asm in list(musl_src.rglob("*.s")) + list(musl_src.rglob("*.S")):
             text = asm.read_text()
             fixed = re.sub(r"\bbx\s+(r\d+|lr)\b", r"mov pc, \1", text)
+            fixed = re.sub(r"\bblx\s+(r\d+)\b", r"mov lr, pc\n\tmov pc, \1", fixed)
             if fixed != text:
                 asm.write_text(fixed)
                 print(f"fa526 bx fix: {asm.relative_to(musl_src)}")
     run(["./configure", f"--target={entry['gnu_tuple']}",
          f"--prefix={sysroot}/usr", "--disable-shared"],
-        env={**env, "CFLAGS": "-Os -ffunction-sections -fdata-sections"},
+        env={**env, "CFLAGS": "-Os -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-unwind-tables"},
         cwd=musl_src)
     run(["make", f"-j{jobs}"], env=env, cwd=musl_src)
     run(["make", "install"], env=env, cwd=musl_src)
@@ -354,6 +355,7 @@ def build_sysroot(entry, llvm_prefix, src_dir, sysroot):
     configure = ["perl", "./Configure", entry["openssl_target"], *OPENSSL_NO,
                  "--prefix=/usr", "--openssldir=/etc/ssl", "--libdir=lib",
                  "-Os", "-fPIE", "-ffunction-sections", "-fdata-sections",
+                 "-fno-asynchronous-unwind-tables", "-fno-unwind-tables",
                  *entry["openssl_cflags"]]
     if entry["openssl_no_asm"]:
         configure.append("no-asm")
@@ -512,7 +514,9 @@ def build(arch, output, do_smoke):
     rustflags = [f"-Ctarget-cpu={entry['cpu']}", "-Ctarget-feature=+crt-static"]
     if entry["rust_features"]:
         rustflags.append(f"-Ctarget-feature={entry['rust_features']}")
-    rustflags += ["-Clink-arg=-Wl,--gc-sections", "-Clink-arg=-s"]
+    rustflags += ["-Crelocation-model=static", "-Cforce-unwind-tables=no",
+                  "-Clink-arg=-no-pie", "-Clink-arg=-Wl,--gc-sections",
+                  "-Clink-arg=-Wl,--icf=all", "-Clink-arg=-s"]
     env = {
         "PATH": f"{rust_prefix}/bin:{llvm_prefix}/bin:{os.environ['PATH']}",
         "RUSTC": str(rust_prefix / "bin/rustc"),
@@ -537,7 +541,7 @@ def build(arch, output, do_smoke):
     cargo = str(rust_prefix / "bin/cargo")
     run([cargo, "fetch", "--locked"], env=env, cwd=ROOT)
     target_dir = Path(os.environ.get("SBTV_TARGET_DIR", ROOT / "target"))
-    run([cargo, "build", "--release", "--locked", "--offline",
+    run([cargo, "build", "--release", "--locked",
          "--features", "discovery", "--bins",
          "-Z", "build-std=std,panic_abort", "-Z", "json-target-spec",
          "--target", target_arg, "--target-dir", str(target_dir)],

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use serde_json::{json, Value};
-use std::{env, io::{self, Read, Write}, net::Shutdown, os::unix::net::UnixStream, path::{Path, PathBuf}, sync::atomic::{AtomicU64, Ordering}, thread, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
+use std::{env, io::{self, Read, Write}, net::Shutdown, os::unix::net::UnixStream, path::{Path, PathBuf}, sync::atomic::{AtomicU32, Ordering}, thread, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 const MAX_REQ: usize = 8192;
 const MAX_RESP: usize = 262144;
 const TIMEOUT: Duration = Duration::from_secs(4);
-static SEQ: AtomicU64 = AtomicU64::new(0);
+static SEQ: AtomicU32 = AtomicU32::new(0);
 #[derive(Debug)]
 struct Failure { code: String, message: String, retryable: bool, id: Option<String> }
 type Result<T> = std::result::Result<T, Failure>;
