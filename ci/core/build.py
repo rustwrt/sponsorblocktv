@@ -49,7 +49,7 @@ GATE_ARCHES = {
 }
 OPENSSL_NO = [
     "no-shared", "no-module", "no-engine", "no-dso", "no-tests",
-    "no-ssl3", "no-tls1", "no-tls1_1", "no-dtls", "no-psk", "no-srp",
+    "no-ssl3", "no-dtls", "no-psk", "no-srp",
     "no-comp", "no-ocsp", "no-cms", "no-ts", "no-ct", "no-legacy",
     "no-deprecated", "no-secure-memory", "no-seed", "no-idea", "no-camellia", "no-rc5", "no-md2", "no-weak-ssl-ciphers", "no-zlib", "no-ui", "no-apps",
 ]
@@ -290,6 +290,7 @@ def clang_wrapper(entry, llvm_prefix, sysroot, dest):
 args=""
 for a in "$@"; do
   case "$a" in
+    --target=*) : ;;
     -m32|-m64) {m_branch} ;;
     *) args="$args $a" ;;
   esac
@@ -340,6 +341,12 @@ def build_sysroot(entry, llvm_prefix, src_dir, sysroot):
             if fixed != text:
                 asm.write_text(fixed)
                 print(f"fa526 bx fix: {asm.relative_to(musl_src)}")
+        for hdr in musl_src.rglob("*.h"):
+            text = hdr.read_text(errors="ignore")
+            if "mov lr,pc" in text and "bx" in text:
+                hdr.write_text(text.replace(
+                    '"mov lr,pc\\n\\tbx"', '"mov lr,pc\\n\\tmov pc,"'))
+                print(f"fa526 BLX fix: {hdr.relative_to(musl_src)}")
     run(["./configure", f"--target={entry['gnu_tuple']}",
          f"--prefix={sysroot}/usr", "--disable-shared"],
         env={**env, "CFLAGS": "-Os -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-unwind-tables"},
