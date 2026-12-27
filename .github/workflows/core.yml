@@ -2,10 +2,10 @@ name: sponsorblocktv-core
 
 # Static musl + static OpenSSL for 33/35 OpenWrt 25.12 architectures;
 # armeb_xscale + arm_fa526 are deferred/known-failing, retained in
-# matrix history and excluded from gate/aggregate/stable. Gate (11 arches: x86_64 + MT7621
-# mipsel_24kc canaries and hard i586/loongarch/
-# mips32/mips64el/powerpc/powerpc64 targets, qemu-user smoke) must
-# pass before the remaining 22 fan out; aggregate requires exactly
+# matrix history and excluded from build/aggregate/stable. One build
+# matrix covers all 33 CPUs; the 11 hard/gate CPUs (incl. MT7621
+# mipsel_24kc) run qemu-user smoke inside their own build job.
+# Aggregate requires exactly
 # 33 x 3 = 99 static binaries. Aggregate emits the schema 2 manifest
 # (33 tarballs, arch_count 33 + unsupported_arches). Stable-only:
 # fixed tag "stable", fixed manifest URL releases/download/stable/
@@ -45,11 +45,6 @@ on:
       - '.github/workflows/core.yml'
   workflow_dispatch:
     inputs:
-      scope:
-        description: 'full (33/35+aggregate+stable), gate-only (11)'
-        type: choice
-        options: [full, gate-only]
-        default: full
       publish:
         description: 'Publish a GitHub release from the aggregate'
         type: boolean
@@ -78,8 +73,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:
-      gate: ${{ steps.plan.outputs.gate }}
-      rest: ${{ steps.plan.outputs.rest }}
+      build: ${{ steps.plan.outputs.build }}
       revision: ${{ steps.plan.outputs.revision }}
       publish: ${{ steps.plan.outputs.publish }}
       release_tag: ${{ steps.plan.outputs.release_tag }}
@@ -124,17 +118,15 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           REF: ${{ github.ref }}
-          SCOPE: ${{ github.event.inputs.scope }}
           PUBLISH_INPUT: ${{ github.event.inputs.publish }}
           RELEASE_TAG_INPUT: ${{ github.event.inputs.release_tag }}
           SEQUENCE_INPUT: ${{ github.event.inputs.sequence }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gate=$(python3 ci/core/build.py --plan gate)
-          rest=$(python3 ci/core/build.py --plan rest)
+          build=$(python3 ci/core/build.py --plan all)
           revision=0; publish=false; release_tag=""; sequence=0
-          if { [ "$EVENT" = "push" ] && [ "$REF" = "refs/heads/main" ]; } || { [ "$PUBLISH_INPUT" = "true" ] && [ "$SCOPE" = "full" ]; }; then
+          if { [ "$EVENT" = "push" ] && [ "$REF" = "refs/heads/main" ]; } || [ "$PUBLISH_INPUT" = "true" ]; then
             cfg=$(python3 ci/core/build.py --release-config)
             revision=$(printf '%s' "$cfg" | python3 -c 'import json,sys; print(json.load(sys.stdin)["revision"])')
             version=$(printf '%s' "$cfg" | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')
@@ -162,17 +154,17 @@ jobs:
               echo "no current stable manifest; create stable v$version-r$revision sequence $sequence after 33/35 PASS"
             fi
           fi
-          printf 'gate=%s\nrest=%s\nrevision=%s\npublish=%s\nrelease_tag=%s\nsequence=%s\n' "$gate" "$rest" "$revision" "$publish" "$release_tag" "$sequence" >> "$GITHUB_OUTPUT"
+          printf 'build=%s\nrevision=%s\npublish=%s\nrelease_tag=%s\nsequence=%s\n' "$build" "$revision" "$publish" "$release_tag" "$sequence" >> "$GITHUB_OUTPUT"
 
-  gate:
-    name: Gate ${{ matrix.arch }}
+  build:
+    name: Build ${{ matrix.arch }}
     needs: plan
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
       fail-fast: false
-      max-parallel: 10
-      matrix: ${{ fromJSON(needs.plan.outputs.gate) }}
+      max-parallel: 19
+      matrix: ${{ fromJSON(needs.plan.outputs.build) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -200,7 +192,7 @@ jobs:
           path: ${{ runner.temp }}/sbtv-target
           key: sbtv-target-${{ matrix.arch }}-${{ hashFiles('ci/core/toolchain.lock.json', 'Cargo.lock', 'ci/core/matrix.json', 'ci/core/build.py', 'ci/core/targets/*.json') }}
           restore-keys: sbtv-target-${{ matrix.arch }}-
-      - name: Build static ${{ matrix.arch }} (musl + OpenSSL, qemu smoke)
+      - name: Build static ${{ matrix.arch }} (musl + OpenSSL${{ matrix.smoke && ', qemu smoke' || '' }})
         env:
           SBTV_CACHE_DIR: ${{ runner.temp }}/sbtv-cache
           SBTV_SYSROOT_DIR: ${{ runner.temp }}/sbtv-sysroot
@@ -208,78 +200,9 @@ jobs:
           SBTV_BUILD_REVISION: ${{ needs.plan.outputs.revision }}
         run: |
           set -euo pipefail
+          smoke=(); if [ "${{ matrix.smoke }}" = "true" ]; then smoke=(--smoke); fi
           python3 ci/core/build.py --build "${{ matrix.arch }}" \
-            --output "$RUNNER_TEMP/sbtv-out" --smoke
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: sponsorblocktv-core-${{ matrix.arch }}-${{ github.sha }}
-          path: ${{ runner.temp }}/sbtv-out/
-          if-no-files-found: error
-          retention-days: 14
-      - name: Save caches (main push only)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: ${{ runner.temp }}/sbtv-cache
-          key: sbtv-rustup-${{ hashFiles('ci/core/toolchain.lock.json', 'ci/core/build.py') }}
-      - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: ${{ runner.temp }}/sbtv-sysroot
-          key: sbtv-sysroot-${{ matrix.arch }}-${{ hashFiles('ci/core/toolchain.lock.json', 'ci/core/matrix.json', 'ci/core/build.py', 'ci/core/targets/*.json') }}
-      - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: ${{ runner.temp }}/sbtv-target
-          key: sbtv-target-${{ matrix.arch }}-${{ hashFiles('ci/core/toolchain.lock.json', 'Cargo.lock', 'ci/core/matrix.json', 'ci/core/build.py', 'ci/core/targets/*.json') }}
-
-  build:
-    name: Build ${{ matrix.arch }}
-    needs: [plan, gate]
-    if: github.event_name != 'workflow_dispatch' || github.event.inputs.scope == 'full'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      max-parallel: 19
-      matrix: ${{ fromJSON(needs.plan.outputs.rest) }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - name: Install zstd
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y zstd
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: ${{ runner.temp }}/sbtv-cache
-          key: sbtv-rustup-${{ hashFiles('ci/core/toolchain.lock.json', 'ci/core/build.py') }}
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: ~/.cargo/registry
-          key: sbtv-cargo-${{ hashFiles('Cargo.lock') }}
-          restore-keys: sbtv-cargo-
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: ${{ runner.temp }}/sbtv-sysroot
-          key: sbtv-sysroot-${{ matrix.arch }}-${{ hashFiles('ci/core/toolchain.lock.json', 'ci/core/matrix.json', 'ci/core/build.py', 'ci/core/targets/*.json') }}
-          restore-keys: sbtv-sysroot-${{ matrix.arch }}-
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: ${{ runner.temp }}/sbtv-target
-          key: sbtv-target-${{ matrix.arch }}-${{ hashFiles('ci/core/toolchain.lock.json', 'Cargo.lock', 'ci/core/matrix.json', 'ci/core/build.py', 'ci/core/targets/*.json') }}
-          restore-keys: sbtv-target-${{ matrix.arch }}-
-      - name: Build static ${{ matrix.arch }} (musl + OpenSSL)
-        env:
-          SBTV_CACHE_DIR: ${{ runner.temp }}/sbtv-cache
-          SBTV_SYSROOT_DIR: ${{ runner.temp }}/sbtv-sysroot
-          SBTV_TARGET_DIR: ${{ runner.temp }}/sbtv-target
-          SBTV_BUILD_REVISION: ${{ needs.plan.outputs.revision }}
-        run: |
-          set -euo pipefail
-          python3 ci/core/build.py --build "${{ matrix.arch }}" \
-            --output "$RUNNER_TEMP/sbtv-out"
+            --output "$RUNNER_TEMP/sbtv-out" "${smoke[@]}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: sponsorblocktv-core-${{ matrix.arch }}-${{ github.sha }}
@@ -304,8 +227,7 @@ jobs:
           key: sbtv-target-${{ matrix.arch }}-${{ hashFiles('ci/core/toolchain.lock.json', 'Cargo.lock', 'ci/core/matrix.json', 'ci/core/build.py', 'ci/core/targets/*.json') }}
 
   aggregate:
-    needs: [plan, gate, build]
-    if: github.event_name != 'workflow_dispatch' || github.event.inputs.scope == 'full'
+    needs: [plan, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:

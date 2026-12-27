@@ -84,7 +84,7 @@ until receiver controls are verified.
 CI (`.github/workflows/core.yml`) builds 33 of 35 OpenWrt 25.12 architectures
 × 3 binaries = 99 static musl binaries without the OpenWrt SDK.
 `armeb_xscale` and `arm_fa526` are deferred/known-failing, retained in
-matrix history, and excluded from gate/aggregate/stable; the signed
+matrix history, and excluded from build/aggregate/stable; the signed
 manifest records ``arch_count: 33` and `unsupported_arches: ["arm_fa526", "armeb_xscale"]`:
 
 - pinned Rust `nightly-2026-12-16` with `build-std` (hash-verified in
@@ -92,11 +92,10 @@ manifest records ``arch_count: 33` and `unsupported_arches: ["arm_fa526", "armeb
 - self-built musl 1.2.5 sysroot and static OpenSSL 3.5.10
   (`--openssldir=/etc/ssl`, built-in providers only) per architecture,
 - 17 LLVM triples and 7 custom target specs in `ci/core/targets/`,
-- an 11-architecture gate (x86_64 and aarch64_cortex-a53 canaries, the
-  hard i586/loongarch/mips32/mips64el/powerpc/powerpc64
-  targets and mipsel_24kc for MT7621-class routers, with qemu-user smoke
-  tests) must pass before the remaining 22
-  architectures fan out,
+- one 33-architecture build matrix (no separate gate/canary job);
+  the 11 hard CPUs (incl. mipsel_24kc for MT7621-class routers) run
+  qemu-user smoke inside their own build job, and all 33 must pass
+  before aggregate/stable,
 - the aggregate job requires exactly 99 binaries, verifies ELF
   class/endian/machine/flags, no `PT_INTERP` and no `DT_NEEDED`, packs 33
   deterministic per-arch tarballs and emits the schema 2 `manifest.json`

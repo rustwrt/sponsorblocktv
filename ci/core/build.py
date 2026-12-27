@@ -215,8 +215,12 @@ def unsupported_arches(doc):
 
 def plan(subset):
     doc = validate(quiet=True)
-    rows = [t for t in active_targets(doc) if t["gate"] == (subset == "gate")]
-    print(json.dumps({"include": [{"arch": t["arch"]} for t in rows]}))
+    if subset == "all":
+        rows = active_targets(doc)
+    else:
+        rows = [t for t in active_targets(doc) if t["gate"] == (subset == "gate")]
+    print(json.dumps({"include": [{"arch": t["arch"], "smoke": bool(t["gate"])}
+                                  for t in rows]}))
 
 
 def cache_dir():
@@ -1009,7 +1013,7 @@ def refresh_manifest(directory, output, sequence, issued_at=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--validate", action="store_true")
-    parser.add_argument("--plan", choices=["gate", "rest"])
+    parser.add_argument("--plan", choices=["all", "gate", "rest"])
     parser.add_argument("--setup-toolchain", action="store_true")
     parser.add_argument("--build", metavar="ARCH")
     parser.add_argument("--aggregate", metavar="DIR")
