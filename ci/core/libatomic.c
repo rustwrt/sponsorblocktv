@@ -64,9 +64,3 @@ ATOMIC_OPS(2, uint16_t)
 ATOMIC_OPS(4, uint32_t)
 ATOMIC_OPS(8, uint64_t)
 
-_Bool __atomic_is_lock_free(unsigned size, const volatile void *p) {
-  (void)p;
-  return size <= sizeof(void *);
-}
-void __atomic_thread_fence(int mo) { (void)mo; __sync_synchronize(); }
-void __atomic_signal_fence(int mo) { (void)mo; }
