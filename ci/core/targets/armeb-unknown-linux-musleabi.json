@@ -11,7 +11,7 @@
   "env": "musl",
   "features": "+v5te,+soft-float,+strict-align",
   "has-rpath": true,
-  "has-thread-local": true,
+  "has-thread-local": false,
   "has-thumb-interworking": true,
   "linker-flavor": "gnu-cc",
   "llvm-floatabi": "soft",
