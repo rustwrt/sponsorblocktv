@@ -1,107 +1,82 @@
-# SponsorBlockTV Rust engine and Cast bridge
+# sponsorblocktv-core
 
-> Naming: this repository is `rustwrt/sponsorblocktv-core` - the
-> **sponsorblock-core** Rust engine. `sponsorblocktv` is the OpenWrt backend
-> package (with `luci-app-sponsorblocktv` and i18n) in `rustwrt/packages`;
-> package and binary names are unchanged.
+Rust core for SponsorBlockTV on OpenWrt, published from
+[`rustwrt/sponsorblocktv-core`](https://github.com/rustwrt/sponsorblocktv-core).
+The OpenWrt backend package keeps the name `sponsorblocktv` (with
+`luci-app-sponsorblocktv` and its i18n packages) in
+[`rustwrt/packages`](https://github.com/rustwrt/packages); that repository
+consumes the release artifacts built here and does not rebuild the core.
+Package and binary names are unchanged.
 
-This crate supplies the compiled `/usr/sbin/sponsorblocktv-cast-bridge` used by
-SponsorBlockTV's existing ucode discovery and pairing paths. It keeps the six
-command shapes and JSON fields expected by ucode/LuCI. The crate also builds `sponsorblocktv-engine` for Lounge playback and ad handling.
-SSDP/DIAL, UCI storage, LuCI and procd remain in the existing integration.
+## Binaries
 
-The Cast bridge does not require Python. Since package release 0.2.0-r1, the
-independent `sponsorblocktv-watch-page` fallback also runs in ucode with a
-private native HTTP module. The installed SponsorBlockTV package therefore
-has no Python runtime dependency. Host development/tests still use Python.
-
-## Commands
-
-| Command | Output and operation |
+| Binary | Role |
 |---|---|
-| `self-test` | One JSON object with `ok`, `backend`, `version`, and `modules`; local codec/TLS checks without contacting a receiver |
-| `interfaces` | `{"ipv4":[...]}`, up to eight LAN IPv4 addresses |
-| `discover [path]` | `devices` and `unpaired`; passive, concurrent discovery. With a path, progress and final JSON are atomically written there and stdout is empty |
-| `query host [name]` | Explicit connection/YouTube launch; Screen ID/name/offset or error. Retains legacy hostname and explicitly chosen non-LAN receiver support |
-| `query-lan host` | Same launch operation, but only an IPv4 host on a currently active trusted LAN is permitted |
-| `probe-lan host uuid path` | Passive Cast capability/Screen ID check; atomic file output `{"cast":true,"screen_id":null}` or ID/error, no stdout |
+| `sponsorblocktv-cast-bridge` | Cast V2 / YouTube MDX bridge: `self-test`, `interfaces`, `discover [path]`, `query host [name]`, `query-lan host`, `probe-lan host uuid path` |
+| `sponsorblocktv-engine` | Lounge playback and ad handling daemon |
+| `sponsorblocktvctl` | Local API v1 CLI (`--json core-info`, `health`, `status`, `devices`, `policy`, `playback`, `watch`) |
 
-Ordinary query failures use an `error` JSON field and exit zero, as before.
-Invalid command shapes exit two. A `query-lan` rejected by LAN policy exits two.
-File or setup errors can exit one. The outer process watchdog exits 124 after
-30 seconds, or 15 seconds for `probe-lan`. `modules` in `self-test` identifies
-Rust components instead of Python filesystem paths. Detailed query error text
-can differ from the Python bridge; callers should use the `error` field.
+All three report a common identity via `core-info`: schema, binary role,
+core version, build revision, source SHA, build ID, protocol API and
+capabilities. The build ID is compiled in, not runtime environment data.
 
-`query` is an explicit operator operation, not an automatic scan. DNS resolution
-has a three-second response budget and at most one resolver thread per short-lived
-process. Numeric targets need no resolver. At most two connection attempts are
-made under a shared query deadline. The LAN-only commands never resolve an
-untrusted hostname or accept a supplied URL.
+## Local API v1
 
-## Discovery and resource bounds
+One UTF-8 JSON request on a private Unix socket; the client half-closes its
+write side, the server sends one JSON reply and closes. No HTTP/TCP/public
+listener. Same effective UID on both ends, `0700` owner directory, `0600`
+socket, request limit 8192 bytes, response limit 262144 bytes, malformed
+input fails closed.
 
-LAN selection comes from fixed absolute `/sbin/uci` and `/bin/ubus` commands,
-with bounded time and output size. Eligible interfaces are `lan` and networks
-assigned to the firewall zone named `lan`; `wan`, `wan6` and down interfaces are
-excluded. Active Cast targets exclude interface addresses, network/broadcast,
-loopback, link-local, multicast and unspecified addresses.
+```json
+{"v":1,"id":"client-unique-request","method":"status","params":{}}
+```
 
-mDNS IPv4 sources are limited to the exact selected LAN addresses; IPv6
-multicast is limited to selected LAN device names. Other IPv4 aliases on the
-same device are not implicitly enabled. Receiver endpoints selected
-for automatic probing are trusted IPv4 addresses, matching the current LuCI Add
-validation; IPv6-only receivers are not supported by that flow.
+## Build: static, no SDK, 35 architectures
 
-Discovery has a 23-second budget including LAN setup, a maximum 15-second
-listening window, at most 128 receiver UUIDs, one probe per UUID, and a bounded
-worker queue. The pool is created only after a candidate appears. The worker cap
-is 1/2/4/8 according to available memory, matching the former Python policy.
-Probes are passive and use at most six seconds or the remaining scan budget.
-No receiver STOP command is sent. A Cast receiver remains a valid unpaired
-candidate when its YouTube MDX channel is unavailable or closes.
+CI (`.github/workflows/core.yml`) builds all 35 OpenWrt 25.12 architectures
+× 3 binaries = 105 static musl binaries without the OpenWrt SDK:
 
-Snapshots preserve UUID/id/host/port/source/name/model/manufacturer metadata,
-deduplicate ready devices by Screen ID, and use stable name sorting. The optional
-manufacturer field is populated from mDNS TXT when available and otherwise is
-empty. Text is normalized and bounded. Writes use a same-directory `.tmp` file,
-0600 permissions and rename; an existing temporary file or symlink is rejected
-rather than followed. JSON snapshots are limited to 256 KiB.
+- pinned Rust `nightly-2026-12-16` with `build-std` (hash-verified in
+  `ci/core/toolchain.lock.json`),
+- self-built musl 1.2.5 sysroot and static OpenSSL 3.5.10
+  (`--openssldir=/etc/ssl`, built-in providers only) per architecture,
+- 17 LLVM triples and 7 custom target specs in `ci/core/targets/`,
+- a 12-architecture gate (x86_64 and aarch64_cortex-a53 canaries plus the
+  hard armeb/fa526/i586/loongarch/mips32/mips64el/powerpc/powerpc64
+  targets, with qemu-user smoke tests) must pass before the remaining 23
+  architectures fan out,
+- the aggregate job requires exactly 105 binaries, verifies ELF
+  class/endian/machine/flags, no `PT_INTERP` and no `DT_NEEDED`, and emits
+  `manifest.json` + `SHA256SUMS`,
+- size profile: `opt-level = "z"`, fat LTO, stripped symbols.
 
-## Build and verify
+Static binaries run on OpenWrt 24.x and 25.x. The package init script must
+set `OPENSSL_CONF=/dev/null` so the static OpenSSL does not read the system
+`/etc/ssl/openssl.cnf`; CA certificates still come from
+`/etc/ssl/certs/ca-certificates.crt`. No `libopenssl`/`libgcc` dependency.
 
-For host tests, install Rust/Cargo, a C compiler, pkg-config, and OpenSSL development
-headers/libraries. Cargo.lock pins the dependencies.
+Local entry points:
 
 ```sh
+python3 ci/core/build.py --validate
+python3 ci/core/test_build.py
+python3 ci/core/build.py --build x86_64 --output /tmp/sponsorblocktv-core-x86_64 --smoke
 cargo test --locked --features discovery
-cargo build --locked --release --features discovery --bin sponsorblocktv-cast-bridge
-./target/release/sponsorblocktv-cast-bridge self-test
 ```
 
-After dependencies are cached or a vendor source replacement is configured,
-`--offline` can be added. The OpenWrt parent Makefile supplies the SDK target,
-compiler/linker, OpenSSL paths and Cargo build rules; a host glibc executable
-should not be copied into an OpenWrt image.
+## Notes
 
-The test suite covers real loopback TCP/TLS exchanges, independent CLI dispatch,
-LAN parsing and boundaries, atomic snapshots, candidate deduplication, and
-resource limits. The separate real multicast test is ignored by default because
-it requires interface enumeration and multicast loopback support:
+- Discovery uses fixed `/sbin/uci` and `/bin/ubus` commands with bounded
+  time/output; IPv6-only receivers are not supported by that flow.
+- Cast TLS accepts self-signed receiver certificates; Cast device
+  authentication is not implemented.
+- qemu-user smoke tests are not a substitute for a real-router test.
 
-```sh
-cargo test --locked --features discovery --test mdns_loopback -- --ignored
-```
+## Provenance and license
 
-The sandbox can compile that test but prohibits the required netlink/interface
-operations. Mock receiver tests do not establish compatibility with every real
-Chromecast/Google TV firmware. Hardware discovery, Screen ID pairing, and the
-full OpenWrt service flow still need a device test. Cast TLS accepts self-signed
-receiver certificates; Cast device authentication is not implemented.
-
-## Source
-
-This is a synchronous, purpose-limited implementation based on the previously
-built RustWRT Cast Core 0.1.1 and the existing bridge contract. The Lounge engine controls the paired YouTube app. See SOURCES.md for exact reference commits
-and LICENSE for GPL-3.0-or-later terms. Cargo dependencies retain their own
-licenses.
+Extracted from `rustwrt/packages@d6ca272e6922ce120b95a296d02c4853e5d394e3`.
+The implementation is informed by Cast V2 / MDX protocol references
+(cast-sender, oxicast, PyChromecast) and originated from iSponsorBlockTV by
+dmunozv04. GPL-3.0-or-later; see `LICENSE`. Cargo dependencies retain their
+own licenses, pinned in `Cargo.lock`.

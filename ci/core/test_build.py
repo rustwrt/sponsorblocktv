@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Unit tests for the no-SDK matrix/ELF/aggregate logic (no builds)."""
+"""Unit tests for the core matrix/ELF/aggregate logic (no builds)."""
 import importlib.util
 import json
 import struct
@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-spec = importlib.util.spec_from_file_location("build_arch", HERE / "build-arch.py")
+spec = importlib.util.spec_from_file_location("build_arch", HERE / "build.py")
 build_arch = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(build_arch)
 

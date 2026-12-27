@@ -8,7 +8,7 @@
     "llvm_version": "23.1.7",
     "channel_manifest": {
       "url": "https://static.rust-lang.org/dist/2026-12-16/channel-rust-nightly.toml",
-      "sha256": "46ccf891181e8e0c8c53c28bcc4d0f47185b3f6cc4aeed624ee727479c76a3cf"
+      "sha256": "5f61c552c54b00b0576dd52fae2315e879bcc5e71a7a2d4a9d9b74d0a3486829"
     },
     "components": [
       {

@@ -381,7 +381,7 @@
     {
       "arch": "arm_fa526",
       "gate": true,
-      "target": "ci/rust-targets/armv4-unknown-linux-musleabi.json",
+      "target": "ci/core/targets/armv4-unknown-linux-musleabi.json",
       "llvm_target": "arm-unknown-linux-musleabi",
       "gnu_tuple": "arm-linux-musleabi",
       "cpu": "arm7tdmi",
@@ -433,7 +433,7 @@
     {
       "arch": "armeb_xscale",
       "gate": true,
-      "target": "ci/rust-targets/armeb-unknown-linux-musleabi.json",
+      "target": "ci/core/targets/armeb-unknown-linux-musleabi.json",
       "llvm_target": "armeb-unknown-linux-musleabi",
       "gnu_tuple": "armeb-linux-musleabi",
       "cpu": "xscale",
@@ -590,7 +590,7 @@
     {
       "arch": "mips64el_mips64r2",
       "gate": true,
-      "target": "ci/rust-targets/mips64el-openwrt-linux-musl.json",
+      "target": "ci/core/targets/mips64el-openwrt-linux-musl.json",
       "llvm_target": "mips64el-unknown-linux-musl",
       "gnu_tuple": "mips64el-linux-musl",
       "cpu": "mips64r2",
@@ -645,7 +645,7 @@
     {
       "arch": "mips_mips32",
       "gate": true,
-      "target": "ci/rust-targets/mips32r1-unknown-linux-musl.json",
+      "target": "ci/core/targets/mips32r1-unknown-linux-musl.json",
       "llvm_target": "mips-unknown-linux-musl",
       "gnu_tuple": "mips-linux-musl",
       "cpu": "mips32",
@@ -753,7 +753,7 @@
     {
       "arch": "mipsel_mips32",
       "gate": true,
-      "target": "ci/rust-targets/mips32r1el-unknown-linux-musl.json",
+      "target": "ci/core/targets/mips32r1el-unknown-linux-musl.json",
       "llvm_target": "mipsel-unknown-linux-musl",
       "gnu_tuple": "mipsel-linux-musl",
       "cpu": "mips32",
@@ -783,7 +783,7 @@
     {
       "arch": "powerpc64_e5500",
       "gate": true,
-      "target": "ci/rust-targets/powerpc64-e5500-unknown-linux-musl.json",
+      "target": "ci/core/targets/powerpc64-e5500-unknown-linux-musl.json",
       "llvm_target": "powerpc64-unknown-linux-musl",
       "gnu_tuple": "powerpc64-linux-musl",
       "cpu": "e5500",
@@ -811,7 +811,7 @@
     {
       "arch": "powerpc_464fp",
       "gate": true,
-      "target": "ci/rust-targets/powerpc-464fp-unknown-linux-musl.json",
+      "target": "ci/core/targets/powerpc-464fp-unknown-linux-musl.json",
       "llvm_target": "powerpc-unknown-linux-musl",
       "gnu_tuple": "powerpc-linux-musl",
       "cpu": "440",

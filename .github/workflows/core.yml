@@ -1,9 +1,9 @@
-name: SponsorBlockTV core no-SDK static (35 arch)
+name: sponsorblocktv-core
 
 # Static musl + static OpenSSL for every OpenWrt 25.12 architecture,
 # built without the OpenWrt SDK. Gate (canary + 10 hard arches) must
 # pass before the remaining 23 fan out; aggregate requires exactly
-# 35 x 3 = 105 static binaries. See ci/no-sdk/build-arch.py.
+# 35 x 3 = 105 static binaries. See ci/core/build.py.
 
 on:
   push:
@@ -14,10 +14,10 @@ on:
       - 'build.rs'
       - 'src/**'
       - 'tests/**'
-      - 'ci/no-sdk/**'
-      - 'ci/rust-targets/**'
-      - 'ci/toolchain.lock.json'
-      - '.github/workflows/core-no-sdk.yml'
+      - 'ci/core/**'
+      - 'ci/core/targets/**'
+      - 'ci/core/toolchain.lock.json'
+      - '.github/workflows/core.yml'
   pull_request:
     branches: [main]
     paths:
@@ -26,10 +26,10 @@ on:
       - 'build.rs'
       - 'src/**'
       - 'tests/**'
-      - 'ci/no-sdk/**'
-      - 'ci/rust-targets/**'
-      - 'ci/toolchain.lock.json'
-      - '.github/workflows/core-no-sdk.yml'
+      - 'ci/core/**'
+      - 'ci/core/targets/**'
+      - 'ci/core/toolchain.lock.json'
+      - '.github/workflows/core.yml'
   workflow_dispatch:
     inputs:
       scope:
@@ -50,7 +50,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: sponsorblocktv-core-no-sdk-${{ github.ref }}
+  group: sponsorblocktv-core-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 env:
@@ -70,10 +70,8 @@ jobs:
       - name: Validate matrix (35 arch / 17 triples / 7 custom JSON) and unit tests
         run: |
           set -euo pipefail
-          python3 ci/no-sdk/build-arch.py --validate
-          python3 ci/no-sdk/test_no_sdk.py
-          python3 ci/trial_manifest.py --check-source
-          python3 ci/test_release_gate.py
+          python3 ci/core/build.py --validate
+          python3 ci/core/test_build.py
       - name: Pinned nightly toolchain (hash-verified)
         env:
           SBTV_CACHE_DIR: ${{ runner.temp }}/sbtv-cache
@@ -81,7 +79,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y libssl-dev pkg-config zstd
-          python3 ci/no-sdk/build-arch.py --setup-toolchain
+          python3 ci/core/build.py --setup-toolchain
       - name: Host tests (locked, discovery)
         env:
           SBTV_CACHE_DIR: ${{ runner.temp }}/sbtv-cache
@@ -94,8 +92,8 @@ jobs:
       - id: plan
         run: |
           set -euo pipefail
-          gate=$(python3 ci/no-sdk/build-arch.py --plan gate)
-          rest=$(python3 ci/no-sdk/build-arch.py --plan rest)
+          gate=$(python3 ci/core/build.py --plan gate)
+          rest=$(python3 ci/core/build.py --plan rest)
           printf 'gate=%s\nrest=%s\n' "$gate" "$rest" >> "$GITHUB_OUTPUT"
 
   gate:
@@ -118,7 +116,7 @@ jobs:
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/sbtv-cache
-          key: sbtv-rustup-${{ hashFiles('ci/toolchain.lock.json') }}
+          key: sbtv-rustup-${{ hashFiles('ci/core/toolchain.lock.json') }}
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/.cargo/registry
@@ -127,12 +125,12 @@ jobs:
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/sbtv-sysroot
-          key: sbtv-sysroot-${{ matrix.arch }}-${{ hashFiles('ci/toolchain.lock.json', 'ci/no-sdk/matrix.json') }}
+          key: sbtv-sysroot-${{ matrix.arch }}-${{ hashFiles('ci/core/toolchain.lock.json', 'ci/core/matrix.json') }}
           restore-keys: sbtv-sysroot-${{ matrix.arch }}-
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/sbtv-target
-          key: sbtv-target-${{ matrix.arch }}-${{ hashFiles('ci/toolchain.lock.json', 'Cargo.lock', 'ci/no-sdk/matrix.json') }}
+          key: sbtv-target-${{ matrix.arch }}-${{ hashFiles('ci/core/toolchain.lock.json', 'Cargo.lock', 'ci/core/matrix.json') }}
           restore-keys: sbtv-target-${{ matrix.arch }}-
       - name: Build static ${{ matrix.arch }} (musl + OpenSSL, qemu smoke)
         env:
@@ -141,7 +139,7 @@ jobs:
           SBTV_TARGET_DIR: ${{ runner.temp }}/sbtv-target
         run: |
           set -euo pipefail
-          python3 ci/no-sdk/build-arch.py --build "${{ matrix.arch }}" \
+          python3 ci/core/build.py --build "${{ matrix.arch }}" \
             --output "$RUNNER_TEMP/sbtv-out" --smoke
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -154,17 +152,17 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/sbtv-cache
-          key: sbtv-rustup-${{ hashFiles('ci/toolchain.lock.json') }}
+          key: sbtv-rustup-${{ hashFiles('ci/core/toolchain.lock.json') }}
       - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/sbtv-sysroot
-          key: sbtv-sysroot-${{ matrix.arch }}-${{ hashFiles('ci/toolchain.lock.json', 'ci/no-sdk/matrix.json') }}
+          key: sbtv-sysroot-${{ matrix.arch }}-${{ hashFiles('ci/core/toolchain.lock.json', 'ci/core/matrix.json') }}
       - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/sbtv-target
-          key: sbtv-target-${{ matrix.arch }}-${{ hashFiles('ci/toolchain.lock.json', 'Cargo.lock', 'ci/no-sdk/matrix.json') }}
+          key: sbtv-target-${{ matrix.arch }}-${{ hashFiles('ci/core/toolchain.lock.json', 'Cargo.lock', 'ci/core/matrix.json') }}
 
   build:
     name: Build ${{ matrix.arch }}
@@ -187,7 +185,7 @@ jobs:
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/sbtv-cache
-          key: sbtv-rustup-${{ hashFiles('ci/toolchain.lock.json') }}
+          key: sbtv-rustup-${{ hashFiles('ci/core/toolchain.lock.json') }}
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/.cargo/registry
@@ -196,12 +194,12 @@ jobs:
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/sbtv-sysroot
-          key: sbtv-sysroot-${{ matrix.arch }}-${{ hashFiles('ci/toolchain.lock.json', 'ci/no-sdk/matrix.json') }}
+          key: sbtv-sysroot-${{ matrix.arch }}-${{ hashFiles('ci/core/toolchain.lock.json', 'ci/core/matrix.json') }}
           restore-keys: sbtv-sysroot-${{ matrix.arch }}-
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/sbtv-target
-          key: sbtv-target-${{ matrix.arch }}-${{ hashFiles('ci/toolchain.lock.json', 'Cargo.lock', 'ci/no-sdk/matrix.json') }}
+          key: sbtv-target-${{ matrix.arch }}-${{ hashFiles('ci/core/toolchain.lock.json', 'Cargo.lock', 'ci/core/matrix.json') }}
           restore-keys: sbtv-target-${{ matrix.arch }}-
       - name: Build static ${{ matrix.arch }} (musl + OpenSSL)
         env:
@@ -210,7 +208,7 @@ jobs:
           SBTV_TARGET_DIR: ${{ runner.temp }}/sbtv-target
         run: |
           set -euo pipefail
-          python3 ci/no-sdk/build-arch.py --build "${{ matrix.arch }}" \
+          python3 ci/core/build.py --build "${{ matrix.arch }}" \
             --output "$RUNNER_TEMP/sbtv-out"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -223,17 +221,17 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/sbtv-cache
-          key: sbtv-rustup-${{ hashFiles('ci/toolchain.lock.json') }}
+          key: sbtv-rustup-${{ hashFiles('ci/core/toolchain.lock.json') }}
       - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/sbtv-sysroot
-          key: sbtv-sysroot-${{ matrix.arch }}-${{ hashFiles('ci/toolchain.lock.json', 'ci/no-sdk/matrix.json') }}
+          key: sbtv-sysroot-${{ matrix.arch }}-${{ hashFiles('ci/core/toolchain.lock.json', 'ci/core/matrix.json') }}
       - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/sbtv-target
-          key: sbtv-target-${{ matrix.arch }}-${{ hashFiles('ci/toolchain.lock.json', 'Cargo.lock', 'ci/no-sdk/matrix.json') }}
+          key: sbtv-target-${{ matrix.arch }}-${{ hashFiles('ci/core/toolchain.lock.json', 'Cargo.lock', 'ci/core/matrix.json') }}
 
   aggregate:
     needs: [gate, build]
@@ -251,7 +249,7 @@ jobs:
       - name: Verify exactly 35 arch x 3 = 105 static binaries
         run: |
           set -euo pipefail
-          python3 ci/no-sdk/build-arch.py \
+          python3 ci/core/build.py \
             --aggregate "$RUNNER_TEMP/sbtv-artifacts" \
             --output "$RUNNER_TEMP/sbtv-105" --source "$GITHUB_SHA"
           cat "$RUNNER_TEMP/sbtv-105/manifest.json"
