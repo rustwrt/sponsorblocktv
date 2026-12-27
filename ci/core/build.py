@@ -217,6 +217,11 @@ def setup_toolchain():
         shutil.rmtree(rust_prefix, ignore_errors=True)
         shutil.copytree(rustc_bin.parents[1], rust_prefix)
         shutil.copy2(cargo_bin, rust_prefix / "bin/cargo")
+        std_lib = find_one(stage, "*/rust-std-*/lib/rustlib/x86_64-unknown-linux-gnu")
+        if std_lib is None:
+            fail("rust-std tarball layout unexpected")
+        shutil.copytree(std_lib, rust_prefix / "lib/rustlib/x86_64-unknown-linux-gnu",
+                        dirs_exist_ok=True)
         src_dest = rust_prefix / "lib/rustlib/src/rust"
         src_dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(rust_src, src_dest)
