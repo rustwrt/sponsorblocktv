@@ -817,10 +817,9 @@
       "target": "ci/core/targets/powerpc-464fp-unknown-linux-musl.json",
       "llvm_target": "powerpc-unknown-linux-musl",
       "gnu_tuple": "powerpc-linux-musl",
-      "cpu": "440",
-      "rust_features": "+booke,+hard-float,+fpu",
+      "cpu": "ppc",
+      "rust_features": "+hard-float,+fpu",
       "clang_flags": [
-        "-mcpu=440",
         "-mhard-float"
       ],
       "openssl_target": "linux-ppc",
@@ -835,7 +834,7 @@
       },
       "qemu": {
         "bin": "qemu-ppc-static",
-        "cpu": "440ep"
+        "cpu": "750"
       }
     },
     {

@@ -164,3 +164,9 @@ SYNC_OPS(1, uint8_t)
 SYNC_OPS(2, uint16_t)
 SYNC_OPS(4, uint32_t)
 SYNC_OPS(8, uint64_t)
+
+void sbtv_sync_synchronize(void) __asm__("__sync_synchronize");
+void sbtv_sync_synchronize(void) {
+  pthread_mutex_lock(&lock);
+  pthread_mutex_unlock(&lock);
+}
