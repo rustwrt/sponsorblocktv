@@ -55,13 +55,14 @@ concurrency:
   cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 env:
-  SBTV_CACHE_DIR: ${{ runner.temp }}/sbtv-cache
   PYTHONDONTWRITEBYTECODE: '1'
 
 jobs:
   plan:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    env:
+      SBTV_CACHE_DIR: ${{ runner.temp }}/sbtv-cache
     outputs:
       gate: ${{ steps.plan.outputs.gate }}
       rest: ${{ steps.plan.outputs.rest }}
@@ -101,6 +102,8 @@ jobs:
     needs: plan
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    env:
+      SBTV_CACHE_DIR: ${{ runner.temp }}/sbtv-cache
     strategy:
       fail-fast: false
       max-parallel: 10
@@ -169,6 +172,8 @@ jobs:
     if: github.event_name != 'workflow_dispatch' || inputs.scope == 'full'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    env:
+      SBTV_CACHE_DIR: ${{ runner.temp }}/sbtv-cache
     strategy:
       fail-fast: false
       max-parallel: 19
