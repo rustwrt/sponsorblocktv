@@ -375,8 +375,13 @@ def build_sysroot_sdk(entry, llvm_prefix, src_dir, sysroot, work, env, wrapper):
     if target_usr is None:
         fail(f"SDK staging target usr not found under {staging}")
     print(f"SDK {entry['arch']}: target_usr={target_usr}")
-    shutil.copytree(target_usr / "include", sysroot / "usr/include",
-                    dirs_exist_ok=True)
+    if (target_usr / "include").is_dir():
+        shutil.copytree(target_usr / "include", sysroot / "usr/include",
+                        dirs_exist_ok=True)
+    # musl headers live in the toolchain dir.
+    for inc in staging.glob("toolchain-*/include"):
+        print(f"SDK headers from {inc}")
+        shutil.copytree(inc, sysroot / "usr/include", dirs_exist_ok=True)
     # Static musl lives in the toolchain sysroot, not target usr/lib
     # (shared only there). Search the whole staging tree.
     wanted = ("libc.a", "libm.a", "libpthread.a", "librt.a", "libdl.a",
