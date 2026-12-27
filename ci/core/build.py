@@ -355,6 +355,13 @@ def build_sysroot(entry, llvm_prefix, src_dir, sysroot):
     run(["make", "install"], env=env, cwd=musl_src)
     if not (sysroot / "usr/lib/libc.a").is_file():
         fail("musl install did not produce usr/lib/libc.a")
+    # clang/musl sysroot has no gcc crtbegin/crtend; musl crt1 handles
+    # .init_array, so empty objects satisfy the rust target spec.
+    empty_c = work / "empty.c"
+    empty_c.write_text("")
+    for crt in ("crtbegin.o", "crtend.o", "crtbeginS.o", "crtendS.o"):
+        run([str(wrapper), "-c", str(empty_c), "-o",
+             str(sysroot / "usr/lib" / crt)], env=env)
     # OpenSSL 3.5.10 static, built-in providers only, openssldir /etc/ssl.
     ossl_archive = src_dir / Path(lk["openssl"]["url"]).name
     extract_tar(ossl_archive, work)
