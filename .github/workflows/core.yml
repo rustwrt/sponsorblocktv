@@ -45,7 +45,7 @@ on:
       scope:
         description: 'full (35+aggregate), gate-only (13), mt7621-canary (mipsel_24kc test-only)'
         type: choice
-        options: [full, gate-only, mt7621-canary]
+        options: [full, gate-only, mt7621-canary, rest-only]
         default: full
       publish:
         description: 'Publish a GitHub release from the aggregate'
@@ -144,7 +144,7 @@ jobs:
     strategy:
       fail-fast: false
       max-parallel: 10
-      matrix: ${{ fromJSON(github.event.inputs.scope == 'mt7621-canary' && needs.plan.outputs.canary || needs.plan.outputs.gate) }}
+      matrix: ${{ fromJSON((github.event.inputs.scope == 'mt7621-canary' || github.event.inputs.scope == 'rest-only') && needs.plan.outputs.canary || needs.plan.outputs.gate) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
