@@ -75,6 +75,13 @@ jobs:
              "$RUNNER_TEMP/renewed/manifest.json" "$RUNNER_TEMP/renewed/manifest.sig" \
              "$RUNNER_TEMP/renewed/SHA256SUMS" "$RUNNER_TEMP/release/"
           [ "$(ls "$RUNNER_TEMP/release" | wc -l)" -eq 36 ]
+      - name: Upload renewed stable bundle
+        if: env.NEEDS_REFRESH == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: sponsorblocktv-core-stable-renewed-${{ github.run_id }}
+          path: ${{ runner.temp }}/release/*
+          if-no-files-found: error
       - name: Attest renewed manifest
         if: env.NEEDS_REFRESH == 'true'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
