@@ -107,12 +107,17 @@ manifest records ``arch_count: 33` and `unsupported_arches: ["arm_fa526", "armeb
 - cache keys cover `build.py`, `matrix.json`, target JSONs, toolchain
   lock and `Cargo.lock`, so a build-logic change cannot reuse a stale
   sysroot/target cache,
-- release is automatic on push to `main` when `ci/core/release.json`
-  carries a new version/revision (tag `core-vX.Y.Z-rN` + monotonic
-  `sequence`): all 33 active architectures must pass, then the manifest
-  is signed and published; any failure publishes nothing, and an
-  already-existing tag is an idempotent skip. Manual dispatch
-  `publish=true` remains an override. It compiles the tag revision into
+- release is stable-only and automatic on push to `main`: fixed tag
+  `stable`, fixed manifest URL
+  `https://github.com/rustwrt/sponsorblocktv-core/releases/download/stable/manifest.json`,
+  with `core_version`/`build_revision` from `ci/core/release.json` and a
+  monotonic `sequence`. All 33 active architectures must pass; assets
+  are verified in a pending draft before stable is deleted/recreated
+  at the new commit. Any failure keeps the old stable. Manual dispatch
+  `publish=true` remains an override. Freshness renewal
+  (`.github/workflows/refresh-stable.yml`, daily) re-signs the same
+  digests with `sequence+1` and a new <=7-day window without rebuilding
+  33 architectures. It compiles the revision into
   core-info, re-verifies the schema 2 manifest against the final
   tarballs, signs the exact `manifest.json` bytes with the dedicated
   Ed25519 usign key whose private half exists only as the
@@ -121,11 +126,11 @@ manifest records ``arch_count: 33` and `unsupported_arches: ["arm_fa526", "armeb
   `manifest.sig` against `ci/core/core-release.pub`
   (fingerprint `dd28862a9cffb53e`; the backend packages that public key
   at `/usr/share/sponsorblocktv/core-release.pub`), adds a Sigstore
-  build-provenance attestation as provenance only, creates a draft,
-  verifies the exact 36 assets, then publishes; any failure deletes the
-  draft and leaves the previous release untouched, and an existing tag
-  is never overwritten. A refreshed manifest needs a new sequence (and
-  a new tag once expired), never a replaced asset,
+  build-provenance attestation as provenance only, creates a pending draft,
+  verifies the exact 36 assets, then deletes/recreates only `stable`;
+  any failure before that leaves the previous stable untouched. Backend
+  retries the fixed URL during the brief replace window; running Core
+  is not interrupted,
 - size profile: `opt-level = "z"`, fat LTO, stripped symbols.
 
 Static binaries run on OpenWrt 24.x and 25.x. The package init script must

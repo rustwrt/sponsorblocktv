@@ -19,7 +19,8 @@ Modes: --validate | --plan gate|rest | --setup-toolchain |
 
 Aggregate always emits the schema 2 manifest (33 per-arch tarballs,
 archive + per-role size/sha256). A push to main with a new
-version/revision in ci/core/release.json automatically adds
+version/revision in ci/core/release.json automatically replaces
+the fixed stable tag/release (draft-verified first) and adds
 release_tag/sequence and signs the exact manifest.json bytes with the
 dedicated Ed25519 usign key (GitHub Actions secret, release job only);
 unsigned CI manifests (channel "ci", sequence 0) must not be activated.
@@ -46,7 +47,7 @@ LOCK_PATH = ROOT / "ci/core/toolchain.lock.json"
 RELEASE_PATH = ROOT / "ci/core/release.json"
 BINARIES = ["sponsorblocktv-cast-bridge", "sponsorblocktv-engine", "sponsorblocktvctl"]
 PROTOCOL_API = 1  # keep in sync with src/identity.rs PROTOCOL_API
-RELEASE_TAG_RE = re.compile(r"^core-v(\d+\.\d+\.\d+)-r([1-9]\d*)$")
+RELEASE_TAG = "stable"
 MANIFEST_MAX_AGE = 7 * 86400
 EXPECTED_ARCHES = {
     "aarch64_cortex-a53", "aarch64_cortex-a72", "aarch64_cortex-a76",
@@ -122,18 +123,15 @@ def release_config():
     for key in ("revision", "sequence"):
         if not isinstance(cfg[key], int) or isinstance(cfg[key], bool) or cfg[key] < 1:
             fail(f"release.json {key} must be a positive integer")
-    cfg["release_tag"] = f"core-v{cfg['version']}-r{cfg['revision']}"
+    cfg["release_tag"] = RELEASE_TAG
     return cfg
 
 
 def parse_release_tag(tag):
-    match = RELEASE_TAG_RE.match(tag or "")
-    if not match:
-        fail(f"release tag must be core-vX.Y.Z-rN, got {tag!r}")
-    version, revision = match.group(1), int(match.group(2))
-    if version != core_version():
-        fail(f"release tag version {version} != Cargo.toml {core_version()}")
-    return version, revision
+    if tag != RELEASE_TAG:
+        fail(f"release tag must be exactly {RELEASE_TAG!r}, got {tag!r}")
+    cfg = release_config()
+    return cfg["version"], cfg["revision"]
 
 
 def build_revision_env():
@@ -923,10 +921,11 @@ def aggregate(root, output, source_sha, release_tag="", sequence=0,
           f"33/35 arch x 3 = 99 binaries, unsupported {sorted(DEFERRED_ARCHES)}, total {total} bytes")
 
 
-def check_release(directory, release_tag, sequence, now=None):
+def check_release(directory, release_tag, sequence, now=None, allow_expired=False):
     """Re-verify a schema 2 release manifest against the tarballs in
     directory before signing/publishing. Fails closed on any drift."""
-    version, revision = parse_release_tag(release_tag)
+    if release_tag != RELEASE_TAG:
+        fail(f"release tag must be exactly {RELEASE_TAG!r}, got {release_tag!r}")
     if not isinstance(sequence, int) or sequence < 1:
         fail("check-release needs --sequence >= 1")
     directory = Path(directory)
@@ -940,8 +939,7 @@ def check_release(directory, release_tag, sequence, now=None):
     now = int(time.time()) if now is None else int(now)
     expected = {"schema": 2, "repository": "rustwrt/sponsorblocktv-core",
                 "channel": "stable", "sequence": sequence,
-                "release_tag": release_tag, "core_version": version,
-                "build_revision": revision, "protocol_api": PROTOCOL_API,
+                "release_tag": release_tag, "protocol_api": PROTOCOL_API,
                 "arch_count": 33, "binary_count": 99}
     for key, value in expected.items():
         if manifest.get(key) != value:
@@ -950,7 +948,11 @@ def check_release(directory, release_tag, sequence, now=None):
         fail("manifest source_sha is not a 40-hex commit")
     if not (0 < manifest["expires_at"] - manifest["issued_at"] <= MANIFEST_MAX_AGE):
         fail("manifest validity window must be within 7 days")
-    if manifest["issued_at"] > now + 300 or manifest["expires_at"] <= now:
+    if not re.fullmatch(r"\d+\.\d+\.\d+", str(manifest.get("core_version", ""))):
+        fail("manifest core_version is invalid")
+    if not isinstance(manifest.get("build_revision"), int) or manifest["build_revision"] < 1:
+        fail("manifest build_revision must be a positive integer")
+    if manifest["issued_at"] > now + 300 or (manifest["expires_at"] <= now and not allow_expired):
         fail("manifest is not currently valid (issued/expires)")
     doc = validate(quiet=True)
     if manifest.get("unsupported_arches") != unsupported_arches(doc):
@@ -982,6 +984,31 @@ def check_release(directory, release_tag, sequence, now=None):
           f"33 tarballs / 99 binaries match manifest.json (33/35; unsupported {sorted(DEFERRED_ARCHES)})")
 
 
+def refresh_manifest(directory, output, sequence, issued_at=None):
+    """Renew freshness without rebuilding: same source/version/revision/
+    targets and archive/binary digests, new sequence and <=7d window."""
+    directory, output = Path(directory), Path(output)
+    old = load_json(directory / "manifest.json")
+    if not isinstance(sequence, int) or sequence <= old.get("sequence", 0):
+        fail("refresh sequence must exceed the current manifest sequence")
+    check_release(directory, RELEASE_TAG, old["sequence"], now=old["issued_at"], allow_expired=True)
+    issued = int(time.time()) if issued_at is None else int(issued_at)
+    manifest = dict(old)
+    manifest.update({"sequence": sequence, "issued_at": issued,
+                     "expires_at": issued + MANIFEST_MAX_AGE})
+    shutil.rmtree(output, ignore_errors=True)
+    output.mkdir(parents=True)
+    for arch in old["targets"]:
+        name = f"sponsorblocktv-core-{arch}.tar.gz"
+        shutil.copy2(directory / name, output / name)
+    shutil.copy2(directory / "SHA256SUMS", output / "SHA256SUMS")
+    (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    check_release(output, RELEASE_TAG, sequence, now=issued)
+    print(f"refresh ok: stable sequence {old['sequence']} -> {sequence}, "
+          f"same source {old['source_sha']} and digests, no rebuild")
+    return manifest
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--validate", action="store_true")
@@ -997,6 +1024,7 @@ def main():
     parser.add_argument("--check-release", metavar="DIR")
     parser.add_argument("--release-revision", metavar="TAG")
     parser.add_argument("--release-config", action="store_true")
+    parser.add_argument("--refresh-manifest", metavar="DIR")
     args = parser.parse_args()
     if args.validate:
         validate()
@@ -1020,6 +1048,10 @@ def main():
         print(parse_release_tag(args.release_revision)[1])
     elif args.release_config:
         print(json.dumps(release_config(), sort_keys=True))
+    elif args.refresh_manifest:
+        if not args.output:
+            fail("--refresh-manifest needs --output and --sequence")
+        refresh_manifest(args.refresh_manifest, args.output, args.sequence)
     else:
         parser.print_help()
         return 2

@@ -1,0 +1,103 @@
+name: refresh-stable-manifest
+
+# Freshness only: if stable manifest expires within 48h, re-sign the
+# exact same 33 tarballs/digests with sequence+1 and a new <=7d window.
+# No rebuild. Pending draft is verified before stable is replaced.
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sponsorblocktv-core-stable-release
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Download and verify current stable
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/current" "$RUNNER_TEMP/release"
+          gh release download stable --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/current"
+          [ "$(ls "$RUNNER_TEMP/current" | wc -l)" -eq 36 ]
+          sudo apt-get update && sudo apt-get install -y signify-openbsd
+          signify-openbsd -V -p ci/core/core-release.pub \
+            -m "$RUNNER_TEMP/current/manifest.json" \
+            -x "$RUNNER_TEMP/current/manifest.sig"
+          python3 - <<'PY' >> "$GITHUB_ENV"
+          import json, os, time
+          m = json.load(open(os.environ["RUNNER_TEMP"] + "/current/manifest.json"))
+          print(f"OLD_SEQUENCE={m['sequence']}")
+          print(f"OLD_SOURCE={m['source_sha']}")
+          print(f"NEEDS_REFRESH={'true' if m['expires_at'] - int(time.time()) <= 48*3600 else 'false'}")
+          PY
+      - name: Renew sequence, same digests, sign
+        if: env.NEEDS_REFRESH == 'true'
+        env:
+          CORE_RELEASE_USIGN_PRIVATE_KEY: ${{ secrets.CORE_RELEASE_USIGN_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          sequence=$((OLD_SEQUENCE + 1))
+          echo "NEW_SEQUENCE=$sequence" >> "$GITHUB_ENV"
+          python3 ci/core/build.py --refresh-manifest "$RUNNER_TEMP/current" \
+            --output "$RUNNER_TEMP/renewed" --sequence "$sequence"
+          [ -n "$CORE_RELEASE_USIGN_PRIVATE_KEY" ]
+          key="$RUNNER_TEMP/core-release.sec"; trap 'rm -f "$key"' EXIT; umask 077
+          printf '%s\n' "$CORE_RELEASE_USIGN_PRIVATE_KEY" > "$key"; unset CORE_RELEASE_USIGN_PRIVATE_KEY
+          signify-openbsd -S -s "$key" -m "$RUNNER_TEMP/renewed/manifest.json" -x "$RUNNER_TEMP/renewed/manifest.sig"
+          rm -f "$key"; trap - EXIT
+          signify-openbsd -V -p ci/core/core-release.pub \
+            -m "$RUNNER_TEMP/renewed/manifest.json" -x "$RUNNER_TEMP/renewed/manifest.sig"
+          cp "$RUNNER_TEMP"/renewed/sponsorblocktv-core-*.tar.gz \
+             "$RUNNER_TEMP/renewed/manifest.json" "$RUNNER_TEMP/renewed/manifest.sig" \
+             "$RUNNER_TEMP/renewed/SHA256SUMS" "$RUNNER_TEMP/release/"
+          [ "$(ls "$RUNNER_TEMP/release" | wc -l)" -eq 36 ]
+      - name: Attest renewed manifest
+        if: env.NEEDS_REFRESH == 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-path: |
+            ${{ runner.temp }}/release/manifest.json
+            ${{ runner.temp }}/release/manifest.sig
+            ${{ runner.temp }}/release/SHA256SUMS
+            ${{ runner.temp }}/release/*.tar.gz
+      - name: Replace stable after pending draft verifies
+        if: env.NEEDS_REFRESH == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          pending="stable-pending-refresh-${GITHUB_RUN_ID}"
+          rollback() { gh release delete "$pending" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag >/dev/null 2>&1 || true; }
+          trap rollback ERR
+          gh release create "$pending" --repo "$GITHUB_REPOSITORY" \
+            --target "$OLD_SOURCE" --draft --title "SponsorBlockTV core stable" \
+            --notes "Freshness renewal sequence $NEW_SEQUENCE: same 33/35 binaries and digests, source $OLD_SOURCE, unsupported_arches=[arm_fa526, armeb_xscale]. Fixed manifest: https://github.com/$GITHUB_REPOSITORY/releases/download/stable/manifest.json" \
+            "$RUNNER_TEMP"/release/*
+          expected=$(cd "$RUNNER_TEMP/release" && ls | sort)
+          actual=$(gh release view "$pending" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | sort)
+          [ "$expected" = "$actual" ] && [ "$(echo "$actual" | wc -l)" -eq 36 ]
+          gh release delete stable --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+          gh release edit "$pending" --repo "$GITHUB_REPOSITORY" \
+            --tag stable --target "$OLD_SOURCE" --draft=false --latest \
+            --title "SponsorBlockTV core stable"
+          trap - ERR
+      - name: Fresh enough
+        if: env.NEEDS_REFRESH != 'true'
+        run: echo "stable manifest fresh for >48h; no renew, no rebuild"

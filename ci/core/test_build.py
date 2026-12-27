@@ -46,8 +46,7 @@ class MatrixTest(unittest.TestCase):
         self.assertEqual(cfg["version"], build_arch.core_version())
         self.assertGreaterEqual(cfg["revision"], 1)
         self.assertGreaterEqual(cfg["sequence"], 1)
-        self.assertEqual(cfg["release_tag"],
-                         f"core-v{cfg['version']}-r{cfg['revision']}")
+        self.assertEqual(cfg["release_tag"], "stable")
 
     def test_elf_static_ok(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -141,7 +140,7 @@ class MatrixTest(unittest.TestCase):
 
     def test_aggregate_release_schema2_and_check(self):
         source = "2" * 40
-        tag = f"core-v{build_arch.core_version()}-r1"
+        tag = "stable"
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "artifacts"; root.mkdir()
             self.make_artifacts(root, source, revision=1)
@@ -167,13 +166,30 @@ class MatrixTest(unittest.TestCase):
 
     def test_aggregate_release_revision_mismatch_rejected(self):
         source = "3" * 40
-        tag = f"core-v{build_arch.core_version()}-r2"
+        tag = "stable"
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "artifacts"; root.mkdir()
-            self.make_artifacts(root, source, revision=1)
+            self.make_artifacts(root, source, revision=2)
             with self.assertRaises(SystemExit):
                 build_arch.aggregate(root, Path(tmp) / "out", source,
                                      release_tag=tag, sequence=1)
+
+    def test_refresh_manifest_same_digests(self):
+        source = "4" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "artifacts"; root.mkdir()
+            self.make_artifacts(root, source, revision=1)
+            out = Path(tmp) / "out"; renewed = Path(tmp) / "renewed"
+            build_arch.aggregate(root, out, source, release_tag="stable",
+                                 sequence=1, issued_at=1800000000)
+            old = json.loads((out / "manifest.json").read_text())
+            build_arch.refresh_manifest(out, renewed, 2, issued_at=1800500000)
+            new = json.loads((renewed / "manifest.json").read_text())
+            self.assertEqual(new["sequence"], 2)
+            self.assertEqual(new["targets"], old["targets"])
+            self.assertEqual(new["source_sha"], old["source_sha"])
+            self.assertEqual(new["expires_at"] - new["issued_at"], 7 * 86400)
+
 
 if __name__ == "__main__":
     unittest.main()
