@@ -377,13 +377,19 @@ def build_sysroot_sdk(entry, llvm_prefix, src_dir, sysroot, work, env, wrapper):
     print(f"SDK {entry['arch']}: target_usr={target_usr}")
     shutil.copytree(target_usr / "include", sysroot / "usr/include",
                     dirs_exist_ok=True)
-    for name in ("libc.a", "libm.a", "libpthread.a", "librt.a", "libdl.a",
-                 "libutil.a", "crt1.o", "Scrt1.o", "rcrt1.o", "crti.o",
-                 "crtn.o"):
-        src = target_usr / "lib" / name
-        if src.is_file():
-            shutil.copy2(src, sysroot / "usr/lib" / name)
-            print(f"SDK copy {name}")
+    # Static musl lives in the toolchain sysroot, not target usr/lib
+    # (shared only there). Search the whole staging tree.
+    wanted = ("libc.a", "libm.a", "libpthread.a", "librt.a", "libdl.a",
+              "libutil.a", "crt1.o", "Scrt1.o", "rcrt1.o", "crti.o",
+              "crtn.o")
+    found_static = {}
+    for path in staging.rglob("*"):
+        if path.is_file() and path.name in wanted:
+            found_static.setdefault(path.name, path)
+    print("SDK static libs:", {k: str(v) for k, v in sorted(found_static.items())})
+    for name, src in found_static.items():
+        shutil.copy2(src, sysroot / "usr/lib" / name)
+        print(f"SDK copy {name} from {src}")
     if not (sysroot / "usr/lib/libc.a").is_file():
         fail("SDK sysroot did not provide usr/lib/libc.a")
     # gcc crt + libgcc_eh (unwind) + libatomic from the SDK toolchain.
