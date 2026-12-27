@@ -1,0 +1,54 @@
+{
+  "schema": 1,
+  "repository": "rustwrt/sponsorblocktv-core",
+  "rust": {
+    "channel": "nightly-2026-12-16",
+    "rustc_version": "1.102.0-nightly",
+    "rustc_commit": "2c3183f9cef74f42992e26affac98c07c2e24ac2",
+    "llvm_version": "23.1.7",
+    "channel_manifest": {
+      "url": "https://static.rust-lang.org/dist/2026-12-16/channel-rust-nightly.toml",
+      "sha256": "46ccf891181e8e0c8c53c28bcc4d0f47185b3f6cc4aeed624ee727479c76a3cf"
+    },
+    "components": [
+      {
+        "name": "rustc",
+        "url": "https://static.rust-lang.org/dist/2026-12-16/rustc-nightly-x86_64-unknown-linux-gnu.tar.xz",
+        "sha256": "3bd8167f800eacae2a36fc34dcaed6a19b856aaf765aeb1baf727fc824df70d0"
+      },
+      {
+        "name": "cargo",
+        "url": "https://static.rust-lang.org/dist/2026-12-16/cargo-nightly-x86_64-unknown-linux-gnu.tar.xz",
+        "sha256": "7c215b00b00f6d7379d05e0dc6c7d592d1587b50adb186efa6b8f80bc6b0803d"
+      },
+      {
+        "name": "rust-src",
+        "url": "https://static.rust-lang.org/dist/2026-12-16/rust-src-nightly.tar.xz",
+        "sha256": "3939c5764724d6c9f52945ebb853bfcdb817386a551677b67d29665bb56e592e"
+      }
+    ]
+  },
+  "llvm": {
+    "version": "23.1.7",
+    "url": "https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/LLVM-23.1.7-Linux-X64.tar.zst",
+    "sha256": "bfee2ae6c504a25959214f4af7bfaa7e29b4aaef54f98f59daa3385449c5baf0",
+    "size": 1201033408
+  },
+  "musl": {
+    "version": "1.2.5",
+    "url": "https://musl.libc.org/releases/musl-1.2.5.tar.gz",
+    "sha256": "a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4"
+  },
+  "openssl": {
+    "version": "3.5.10",
+    "url": "https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz",
+    "sha256": "809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03",
+    "openssldir": "/etc/ssl"
+  },
+  "actions": {
+    "checkout": "3d3c42e5aac5ba805825da76410c181273ba90b1",
+    "cache": "55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+    "upload-artifact": "cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+    "download-artifact": "9000827ccba6bdab643e8b6fd33ac0654aef8333"
+  }
+}

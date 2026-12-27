@@ -1,0 +1,295 @@
+name: SponsorBlockTV core no-SDK static (35 arch)
+
+# Static musl + static OpenSSL for every OpenWrt 25.12 architecture,
+# built without the OpenWrt SDK. Gate (canary + 10 hard arches) must
+# pass before the remaining 23 fan out; aggregate requires exactly
+# 35 x 3 = 105 static binaries. See ci/no-sdk/build-arch.py.
+
+on:
+  push:
+    branches: [main]
+    tags: ['core-v*']
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'build.rs'
+      - 'src/**'
+      - 'tests/**'
+      - 'ci/no-sdk/**'
+      - 'ci/rust-targets/**'
+      - 'ci/toolchain.lock.json'
+      - '.github/workflows/core-no-sdk.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'build.rs'
+      - 'src/**'
+      - 'tests/**'
+      - 'ci/no-sdk/**'
+      - 'ci/rust-targets/**'
+      - 'ci/toolchain.lock.json'
+      - '.github/workflows/core-no-sdk.yml'
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: 'gate-only (12 arch) or full (35 arch + aggregate)'
+        type: choice
+        options: [full, gate-only]
+        default: full
+      publish:
+        description: 'Publish a GitHub release from the aggregate'
+        type: boolean
+        default: false
+      release_tag:
+        description: 'Release tag (required when publish is true, e.g. core-v0.2.0-r1)'
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sponsorblocktv-core-no-sdk-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
+env:
+  SBTV_CACHE_DIR: ${{ runner.temp }}/sbtv-cache
+  PYTHONDONTWRITEBYTECODE: '1'
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      gate: ${{ steps.plan.outputs.gate }}
+      rest: ${{ steps.plan.outputs.rest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Validate matrix (35 arch / 17 triples / 7 custom JSON) and unit tests
+        run: |
+          set -euo pipefail
+          python3 ci/no-sdk/build-arch.py --validate
+          python3 ci/no-sdk/test_no_sdk.py
+          python3 ci/trial_manifest.py --check-source
+          python3 ci/test_release_gate.py
+      - name: Pinned nightly toolchain (hash-verified)
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev pkg-config zstd
+          python3 ci/no-sdk/build-arch.py --setup-toolchain
+      - name: Host tests (locked, discovery)
+        run: |
+          set -euo pipefail
+          export PATH="$SBTV_CACHE_DIR/rust/bin:$PATH"
+          rustc --version --verbose
+          cargo fetch --locked
+          cargo test --locked --offline --features discovery --all-targets
+      - id: plan
+        run: |
+          set -euo pipefail
+          gate=$(python3 ci/no-sdk/build-arch.py --plan gate)
+          rest=$(python3 ci/no-sdk/build-arch.py --plan rest)
+          printf 'gate=%s\nrest=%s\n' "$gate" "$rest" >> "$GITHUB_OUTPUT"
+
+  gate:
+    name: Gate ${{ matrix.arch }}
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix: ${{ fromJSON(needs.plan.outputs.gate) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install qemu-user and zstd
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-user-static zstd
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/sbtv-cache
+          key: sbtv-rustup-${{ hashFiles('ci/toolchain.lock.json') }}
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cargo/registry
+          key: sbtv-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: sbtv-cargo-
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/sbtv-sysroot
+          key: sbtv-sysroot-${{ matrix.arch }}-${{ hashFiles('ci/toolchain.lock.json', 'ci/no-sdk/matrix.json') }}
+          restore-keys: sbtv-sysroot-${{ matrix.arch }}-
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/sbtv-target
+          key: sbtv-target-${{ matrix.arch }}-${{ hashFiles('ci/toolchain.lock.json', 'Cargo.lock', 'ci/no-sdk/matrix.json') }}
+          restore-keys: sbtv-target-${{ matrix.arch }}-
+      - name: Build static ${{ matrix.arch }} (musl + OpenSSL, qemu smoke)
+        env:
+          SBTV_SYSROOT_DIR: ${{ runner.temp }}/sbtv-sysroot
+          SBTV_TARGET_DIR: ${{ runner.temp }}/sbtv-target
+        run: |
+          set -euo pipefail
+          python3 ci/no-sdk/build-arch.py --build "${{ matrix.arch }}" \
+            --output "$RUNNER_TEMP/sbtv-out" --smoke
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sponsorblocktv-core-${{ matrix.arch }}-${{ github.sha }}
+          path: ${{ runner.temp }}/sbtv-out/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Save caches (main push only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/sbtv-cache
+          key: sbtv-rustup-${{ hashFiles('ci/toolchain.lock.json') }}
+      - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/sbtv-sysroot
+          key: sbtv-sysroot-${{ matrix.arch }}-${{ hashFiles('ci/toolchain.lock.json', 'ci/no-sdk/matrix.json') }}
+      - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/sbtv-target
+          key: sbtv-target-${{ matrix.arch }}-${{ hashFiles('ci/toolchain.lock.json', 'Cargo.lock', 'ci/no-sdk/matrix.json') }}
+
+  build:
+    name: Build ${{ matrix.arch }}
+    needs: [plan, gate]
+    if: github.event_name != 'workflow_dispatch' || inputs.scope == 'full'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 19
+      matrix: ${{ fromJSON(needs.plan.outputs.rest) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install zstd
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zstd
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/sbtv-cache
+          key: sbtv-rustup-${{ hashFiles('ci/toolchain.lock.json') }}
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cargo/registry
+          key: sbtv-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: sbtv-cargo-
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/sbtv-sysroot
+          key: sbtv-sysroot-${{ matrix.arch }}-${{ hashFiles('ci/toolchain.lock.json', 'ci/no-sdk/matrix.json') }}
+          restore-keys: sbtv-sysroot-${{ matrix.arch }}-
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/sbtv-target
+          key: sbtv-target-${{ matrix.arch }}-${{ hashFiles('ci/toolchain.lock.json', 'Cargo.lock', 'ci/no-sdk/matrix.json') }}
+          restore-keys: sbtv-target-${{ matrix.arch }}-
+      - name: Build static ${{ matrix.arch }} (musl + OpenSSL)
+        env:
+          SBTV_SYSROOT_DIR: ${{ runner.temp }}/sbtv-sysroot
+          SBTV_TARGET_DIR: ${{ runner.temp }}/sbtv-target
+        run: |
+          set -euo pipefail
+          python3 ci/no-sdk/build-arch.py --build "${{ matrix.arch }}" \
+            --output "$RUNNER_TEMP/sbtv-out"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sponsorblocktv-core-${{ matrix.arch }}-${{ github.sha }}
+          path: ${{ runner.temp }}/sbtv-out/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Save caches (main push only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/sbtv-cache
+          key: sbtv-rustup-${{ hashFiles('ci/toolchain.lock.json') }}
+      - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/sbtv-sysroot
+          key: sbtv-sysroot-${{ matrix.arch }}-${{ hashFiles('ci/toolchain.lock.json', 'ci/no-sdk/matrix.json') }}
+      - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/sbtv-target
+          key: sbtv-target-${{ matrix.arch }}-${{ hashFiles('ci/toolchain.lock.json', 'Cargo.lock', 'ci/no-sdk/matrix.json') }}
+
+  aggregate:
+    needs: [gate, build]
+    if: github.event_name != 'workflow_dispatch' || inputs.scope == 'full'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: sponsorblocktv-core-*-${{ github.sha }}
+          path: ${{ runner.temp }}/sbtv-artifacts
+      - name: Verify exactly 35 arch x 3 = 105 static binaries
+        run: |
+          set -euo pipefail
+          python3 ci/no-sdk/build-arch.py \
+            --aggregate "$RUNNER_TEMP/sbtv-artifacts" \
+            --output "$RUNNER_TEMP/sbtv-105" --source "$GITHUB_SHA"
+          cat "$RUNNER_TEMP/sbtv-105/manifest.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sponsorblocktv-core-105-${{ github.sha }}
+          path: ${{ runner.temp }}/sbtv-105/
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    needs: aggregate
+    if: startsWith(github.ref, 'refs/tags/core-v') || (github.event_name == 'workflow_dispatch' && inputs.publish)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: sponsorblocktv-core-105-${{ github.sha }}
+          path: ${{ runner.temp }}/sbtv-105
+      - name: Publish release (per-arch tarballs + manifest + SHA256SUMS)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          tag="$RELEASE_TAG"
+          if [ -z "$tag" ]; then tag="${GITHUB_REF#refs/tags/}"; fi
+          if [ -z "$tag" ] || [ "$tag" = "$GITHUB_REF" ]; then
+            echo "release_tag input is required when publishing" >&2; exit 1
+          fi
+          cd "$RUNNER_TEMP/sbtv-105"
+          mkdir -p "$RUNNER_TEMP/release"
+          for d in */; do
+            arch="${d%/}"
+            tar -czf "$RUNNER_TEMP/release/sponsorblocktv-core-$arch.tar.gz" "$arch"
+          done
+          cp manifest.json SHA256SUMS "$RUNNER_TEMP/release/"
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "SponsorBlockTV core $tag" \
+            --notes "Static musl + static OpenSSL 3.5.10, 35 OpenWrt arches x 3 binaries (105), source $GITHUB_SHA. Init scripts must set OPENSSL_CONF=/dev/null." \
+            "$RUNNER_TEMP"/release/*

@@ -23,11 +23,11 @@ libc = "0.2"
 mdns-sd = { version = "=0.22.1", default-features = false, optional = true }
 
 [profile.release]
-opt-level = "s"
-lto = true
+opt-level = "z"
+lto = "fat"
 codegen-units = 1
 panic = "abort"
-strip = true
+strip = "symbols"
 
 [[bin]]
 name = "sponsorblocktv-engine"

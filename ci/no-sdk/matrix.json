@@ -1,0 +1,912 @@
+{
+  "schema": 1,
+  "repository": "rustwrt/sponsorblocktv-core",
+  "openwrt": "25.12",
+  "binaries": [
+    "sponsorblocktv-cast-bridge",
+    "sponsorblocktv-engine",
+    "sponsorblocktvctl"
+  ],
+  "targets": [
+    {
+      "arch": "aarch64_cortex-a53",
+      "gate": true,
+      "target": "aarch64-unknown-linux-musl",
+      "llvm_target": "aarch64-unknown-linux-musl",
+      "gnu_tuple": "aarch64-linux-musl",
+      "cpu": "cortex-a53",
+      "rust_features": "-outline-atomics",
+      "clang_flags": [
+        "-mcpu=cortex-a53",
+        "-mno-outline-atomics"
+      ],
+      "openssl_target": "linux-aarch64",
+      "openssl_no_asm": false,
+      "openssl_cflags": [],
+      "elf": {
+        "class": 64,
+        "endian": "little",
+        "machine": 183,
+        "flags_mask": 0,
+        "flags_value": 0
+      },
+      "qemu": {
+        "bin": "qemu-aarch64-static",
+        "cpu": "cortex-a53"
+      }
+    },
+    {
+      "arch": "aarch64_cortex-a72",
+      "gate": false,
+      "target": "aarch64-unknown-linux-musl",
+      "llvm_target": "aarch64-unknown-linux-musl",
+      "gnu_tuple": "aarch64-linux-musl",
+      "cpu": "cortex-a72",
+      "rust_features": "-outline-atomics",
+      "clang_flags": [
+        "-mcpu=cortex-a72",
+        "-mno-outline-atomics"
+      ],
+      "openssl_target": "linux-aarch64",
+      "openssl_no_asm": false,
+      "openssl_cflags": [],
+      "elf": {
+        "class": 64,
+        "endian": "little",
+        "machine": 183,
+        "flags_mask": 0,
+        "flags_value": 0
+      },
+      "qemu": null
+    },
+    {
+      "arch": "aarch64_cortex-a76",
+      "gate": false,
+      "target": "aarch64-unknown-linux-musl",
+      "llvm_target": "aarch64-unknown-linux-musl",
+      "gnu_tuple": "aarch64-linux-musl",
+      "cpu": "cortex-a76",
+      "rust_features": "",
+      "clang_flags": [
+        "-mcpu=cortex-a76"
+      ],
+      "openssl_target": "linux-aarch64",
+      "openssl_no_asm": false,
+      "openssl_cflags": [],
+      "elf": {
+        "class": 64,
+        "endian": "little",
+        "machine": 183,
+        "flags_mask": 0,
+        "flags_value": 0
+      },
+      "qemu": null
+    },
+    {
+      "arch": "aarch64_generic",
+      "gate": false,
+      "target": "aarch64-unknown-linux-musl",
+      "llvm_target": "aarch64-unknown-linux-musl",
+      "gnu_tuple": "aarch64-linux-musl",
+      "cpu": "generic",
+      "rust_features": "-outline-atomics",
+      "clang_flags": [
+        "-mcpu=generic",
+        "-mno-outline-atomics"
+      ],
+      "openssl_target": "linux-aarch64",
+      "openssl_no_asm": false,
+      "openssl_cflags": [],
+      "elf": {
+        "class": 64,
+        "endian": "little",
+        "machine": 183,
+        "flags_mask": 0,
+        "flags_value": 0
+      },
+      "qemu": null
+    },
+    {
+      "arch": "arm_arm1176jzf-s_vfp",
+      "gate": false,
+      "target": "arm-unknown-linux-musleabihf",
+      "llvm_target": "arm-unknown-linux-musleabihf",
+      "gnu_tuple": "arm-linux-musleabihf",
+      "cpu": "arm1176jzf-s",
+      "rust_features": "+vfp2",
+      "clang_flags": [
+        "-mcpu=arm1176jzf-s",
+        "-mfpu=vfp",
+        "-mfloat-abi=hard"
+      ],
+      "openssl_target": "linux-armv4",
+      "openssl_no_asm": true,
+      "openssl_cflags": [],
+      "elf": {
+        "class": 32,
+        "endian": "little",
+        "machine": 40,
+        "flags_mask": 83887104,
+        "flags_value": 83887104
+      },
+      "qemu": null
+    },
+    {
+      "arch": "arm_arm926ej-s",
+      "gate": false,
+      "target": "armv5te-unknown-linux-musleabi",
+      "llvm_target": "armv5te-unknown-linux-musleabi",
+      "gnu_tuple": "arm-linux-musleabi",
+      "cpu": "arm926ej-s",
+      "rust_features": "+soft-float",
+      "clang_flags": [
+        "-mcpu=arm926ej-s",
+        "-mfloat-abi=soft"
+      ],
+      "openssl_target": "linux-armv4",
+      "openssl_no_asm": true,
+      "openssl_cflags": [],
+      "elf": {
+        "class": 32,
+        "endian": "little",
+        "machine": 40,
+        "flags_mask": 83887104,
+        "flags_value": 83886080
+      },
+      "qemu": null
+    },
+    {
+      "arch": "arm_cortex-a15_neon-vfpv4",
+      "gate": false,
+      "target": "armv7-unknown-linux-musleabihf",
+      "llvm_target": "arm-unknown-linux-musleabihf",
+      "gnu_tuple": "arm-linux-musleabihf",
+      "cpu": "cortex-a15",
+      "rust_features": "+neon,+vfp4",
+      "clang_flags": [
+        "-mcpu=cortex-a15",
+        "-mfpu=neon-vfpv4",
+        "-mfloat-abi=hard"
+      ],
+      "openssl_target": "linux-armv4",
+      "openssl_no_asm": false,
+      "openssl_cflags": [],
+      "elf": {
+        "class": 32,
+        "endian": "little",
+        "machine": 40,
+        "flags_mask": 83887104,
+        "flags_value": 83887104
+      },
+      "qemu": null
+    },
+    {
+      "arch": "arm_cortex-a5_vfpv4",
+      "gate": false,
+      "target": "armv7-unknown-linux-musleabihf",
+      "llvm_target": "arm-unknown-linux-musleabihf",
+      "gnu_tuple": "arm-linux-musleabihf",
+      "cpu": "cortex-a5",
+      "rust_features": "-neon,+vfp4",
+      "clang_flags": [
+        "-mcpu=cortex-a5",
+        "-mfpu=vfpv4",
+        "-mfloat-abi=hard"
+      ],
+      "openssl_target": "linux-armv4",
+      "openssl_no_asm": false,
+      "openssl_cflags": [],
+      "elf": {
+        "class": 32,
+        "endian": "little",
+        "machine": 40,
+        "flags_mask": 83887104,
+        "flags_value": 83887104
+      },
+      "qemu": null
+    },
+    {
+      "arch": "arm_cortex-a7",
+      "gate": false,
+      "target": "armv7-unknown-linux-musleabi",
+      "llvm_target": "armv7-unknown-linux-musleabi",
+      "gnu_tuple": "arm-linux-musleabi",
+      "cpu": "cortex-a7",
+      "rust_features": "-neon,+soft-float",
+      "clang_flags": [
+        "-mcpu=cortex-a7",
+        "-mfloat-abi=soft"
+      ],
+      "openssl_target": "linux-armv4",
+      "openssl_no_asm": false,
+      "openssl_cflags": [],
+      "elf": {
+        "class": 32,
+        "endian": "little",
+        "machine": 40,
+        "flags_mask": 83887104,
+        "flags_value": 83886080
+      },
+      "qemu": null
+    },
+    {
+      "arch": "arm_cortex-a7_neon-vfpv4",
+      "gate": false,
+      "target": "armv7-unknown-linux-musleabihf",
+      "llvm_target": "arm-unknown-linux-musleabihf",
+      "gnu_tuple": "arm-linux-musleabihf",
+      "cpu": "cortex-a7",
+      "rust_features": "+neon,+vfp4",
+      "clang_flags": [
+        "-mcpu=cortex-a7",
+        "-mfpu=neon-vfpv4",
+        "-mfloat-abi=hard"
+      ],
+      "openssl_target": "linux-armv4",
+      "openssl_no_asm": false,
+      "openssl_cflags": [],
+      "elf": {
+        "class": 32,
+        "endian": "little",
+        "machine": 40,
+        "flags_mask": 83887104,
+        "flags_value": 83887104
+      },
+      "qemu": null
+    },
+    {
+      "arch": "arm_cortex-a7_vfpv4",
+      "gate": false,
+      "target": "armv7-unknown-linux-musleabihf",
+      "llvm_target": "arm-unknown-linux-musleabihf",
+      "gnu_tuple": "arm-linux-musleabihf",
+      "cpu": "cortex-a7",
+      "rust_features": "-neon,+vfp4",
+      "clang_flags": [
+        "-mcpu=cortex-a7",
+        "-mfpu=vfpv4",
+        "-mfloat-abi=hard"
+      ],
+      "openssl_target": "linux-armv4",
+      "openssl_no_asm": false,
+      "openssl_cflags": [],
+      "elf": {
+        "class": 32,
+        "endian": "little",
+        "machine": 40,
+        "flags_mask": 83887104,
+        "flags_value": 83887104
+      },
+      "qemu": null
+    },
+    {
+      "arch": "arm_cortex-a8_vfpv3",
+      "gate": false,
+      "target": "armv7-unknown-linux-musleabihf",
+      "llvm_target": "arm-unknown-linux-musleabihf",
+      "gnu_tuple": "arm-linux-musleabihf",
+      "cpu": "cortex-a8",
+      "rust_features": "-neon",
+      "clang_flags": [
+        "-mcpu=cortex-a8",
+        "-mfpu=vfpv3-d16",
+        "-mfloat-abi=hard"
+      ],
+      "openssl_target": "linux-armv4",
+      "openssl_no_asm": false,
+      "openssl_cflags": [],
+      "elf": {
+        "class": 32,
+        "endian": "little",
+        "machine": 40,
+        "flags_mask": 83887104,
+        "flags_value": 83887104
+      },
+      "qemu": null
+    },
+    {
+      "arch": "arm_cortex-a9",
+      "gate": false,
+      "target": "armv7-unknown-linux-musleabi",
+      "llvm_target": "armv7-unknown-linux-musleabi",
+      "gnu_tuple": "arm-linux-musleabi",
+      "cpu": "cortex-a9",
+      "rust_features": "-neon,+soft-float",
+      "clang_flags": [
+        "-mcpu=cortex-a9",
+        "-mfloat-abi=soft"
+      ],
+      "openssl_target": "linux-armv4",
+      "openssl_no_asm": false,
+      "openssl_cflags": [],
+      "elf": {
+        "class": 32,
+        "endian": "little",
+        "machine": 40,
+        "flags_mask": 83887104,
+        "flags_value": 83886080
+      },
+      "qemu": null
+    },
+    {
+      "arch": "arm_cortex-a9_neon",
+      "gate": false,
+      "target": "armv7-unknown-linux-musleabihf",
+      "llvm_target": "arm-unknown-linux-musleabihf",
+      "gnu_tuple": "arm-linux-musleabihf",
+      "cpu": "cortex-a9",
+      "rust_features": "+neon",
+      "clang_flags": [
+        "-mcpu=cortex-a9",
+        "-mfpu=neon",
+        "-mfloat-abi=hard"
+      ],
+      "openssl_target": "linux-armv4",
+      "openssl_no_asm": false,
+      "openssl_cflags": [],
+      "elf": {
+        "class": 32,
+        "endian": "little",
+        "machine": 40,
+        "flags_mask": 83887104,
+        "flags_value": 83887104
+      },
+      "qemu": null
+    },
+    {
+      "arch": "arm_cortex-a9_vfpv3-d16",
+      "gate": false,
+      "target": "armv7-unknown-linux-musleabihf",
+      "llvm_target": "arm-unknown-linux-musleabihf",
+      "gnu_tuple": "arm-linux-musleabihf",
+      "cpu": "cortex-a9",
+      "rust_features": "-neon",
+      "clang_flags": [
+        "-mcpu=cortex-a9",
+        "-mfpu=vfpv3-d16",
+        "-mfloat-abi=hard"
+      ],
+      "openssl_target": "linux-armv4",
+      "openssl_no_asm": false,
+      "openssl_cflags": [],
+      "elf": {
+        "class": 32,
+        "endian": "little",
+        "machine": 40,
+        "flags_mask": 83887104,
+        "flags_value": 83887104
+      },
+      "qemu": null
+    },
+    {
+      "arch": "arm_fa526",
+      "gate": true,
+      "target": "ci/rust-targets/armv4-unknown-linux-musleabi.json",
+      "llvm_target": "arm-unknown-linux-musleabi",
+      "gnu_tuple": "arm-linux-musleabi",
+      "cpu": "arm7tdmi",
+      "rust_features": "+strict-align,+soft-float,-thumb-mode",
+      "clang_flags": [
+        "-march=armv4",
+        "-marm",
+        "-mfloat-abi=soft"
+      ],
+      "openssl_target": "linux-armv4",
+      "openssl_no_asm": true,
+      "openssl_cflags": [],
+      "elf": {
+        "class": 32,
+        "endian": "little",
+        "machine": 40,
+        "flags_mask": 83887104,
+        "flags_value": 83886080
+      },
+      "qemu": {
+        "bin": "qemu-arm-static",
+        "cpu": "arm926"
+      }
+    },
+    {
+      "arch": "arm_xscale",
+      "gate": false,
+      "target": "armv5te-unknown-linux-musleabi",
+      "llvm_target": "armv5te-unknown-linux-musleabi",
+      "gnu_tuple": "arm-linux-musleabi",
+      "cpu": "xscale",
+      "rust_features": "+soft-float",
+      "clang_flags": [
+        "-mcpu=xscale",
+        "-mfloat-abi=soft"
+      ],
+      "openssl_target": "linux-armv4",
+      "openssl_no_asm": true,
+      "openssl_cflags": [],
+      "elf": {
+        "class": 32,
+        "endian": "little",
+        "machine": 40,
+        "flags_mask": 83887104,
+        "flags_value": 83886080
+      },
+      "qemu": null
+    },
+    {
+      "arch": "armeb_xscale",
+      "gate": true,
+      "target": "ci/rust-targets/armeb-unknown-linux-musleabi.json",
+      "llvm_target": "armeb-unknown-linux-musleabi",
+      "gnu_tuple": "armeb-linux-musleabi",
+      "cpu": "xscale",
+      "rust_features": "+v5te,+soft-float,+strict-align",
+      "clang_flags": [
+        "-mcpu=xscale",
+        "-mfloat-abi=soft"
+      ],
+      "openssl_target": "linux-armv4",
+      "openssl_no_asm": true,
+      "openssl_cflags": [
+        "-UL_ENDIAN",
+        "-DB_ENDIAN"
+      ],
+      "elf": {
+        "class": 32,
+        "endian": "big",
+        "machine": 40,
+        "flags_mask": 83887104,
+        "flags_value": 83886080
+      },
+      "qemu": {
+        "bin": "qemu-armeb-static",
+        "cpu": "arm926"
+      }
+    },
+    {
+      "arch": "i386_pentium-mmx",
+      "gate": true,
+      "target": "i586-unknown-linux-musl",
+      "llvm_target": "i586-unknown-linux-musl",
+      "gnu_tuple": "i586-linux-musl",
+      "cpu": "pentium",
+      "rust_features": "-cmov,-mmx",
+      "clang_flags": [
+        "-march=pentium"
+      ],
+      "openssl_target": "linux-x86",
+      "openssl_no_asm": true,
+      "openssl_cflags": [],
+      "elf": {
+        "class": 32,
+        "endian": "little",
+        "machine": 3,
+        "flags_mask": 0,
+        "flags_value": 0
+      },
+      "qemu": {
+        "bin": "qemu-i386-static",
+        "cpu": "pentium"
+      }
+    },
+    {
+      "arch": "i386_pentium4",
+      "gate": false,
+      "target": "i686-unknown-linux-musl",
+      "llvm_target": "i686-unknown-linux-musl",
+      "gnu_tuple": "i686-linux-musl",
+      "cpu": "pentium4",
+      "rust_features": "",
+      "clang_flags": [
+        "-march=pentium4"
+      ],
+      "openssl_target": "linux-x86",
+      "openssl_no_asm": false,
+      "openssl_cflags": [],
+      "elf": {
+        "class": 32,
+        "endian": "little",
+        "machine": 3,
+        "flags_mask": 0,
+        "flags_value": 0
+      },
+      "qemu": null
+    },
+    {
+      "arch": "loongarch64_generic",
+      "gate": true,
+      "target": "loongarch64-unknown-linux-musl",
+      "llvm_target": "loongarch64-unknown-linux-musl",
+      "gnu_tuple": "loongarch64-linux-musl",
+      "cpu": "generic-la64",
+      "rust_features": "-lsx,-lasx",
+      "clang_flags": [
+        "-march=loongarch64",
+        "-mno-lsx",
+        "-mno-lasx"
+      ],
+      "openssl_target": "linux64-loongarch64",
+      "openssl_no_asm": true,
+      "openssl_cflags": [],
+      "elf": {
+        "class": 64,
+        "endian": "little",
+        "machine": 258,
+        "flags_mask": 7,
+        "flags_value": 3
+      },
+      "qemu": {
+        "bin": "qemu-loongarch64-static",
+        "cpu": "la464"
+      }
+    },
+    {
+      "arch": "mips64_mips64r2",
+      "gate": false,
+      "target": "mips64-openwrt-linux-musl",
+      "llvm_target": "mips64-unknown-linux-musl",
+      "gnu_tuple": "mips64-linux-musl",
+      "cpu": "mips64r2",
+      "rust_features": "+mips64r2,+soft-float",
+      "clang_flags": [
+        "-march=mips64r2",
+        "-mabi=64",
+        "-msoft-float"
+      ],
+      "openssl_target": "linux64-mips64",
+      "openssl_no_asm": true,
+      "openssl_cflags": [],
+      "elf": {
+        "class": 64,
+        "endian": "big",
+        "machine": 8,
+        "flags_mask": 4026531840,
+        "flags_value": 2147483648
+      },
+      "qemu": null
+    },
+    {
+      "arch": "mips64_octeonplus",
+      "gate": false,
+      "target": "mips64-openwrt-linux-musl",
+      "llvm_target": "mips64-unknown-linux-musl",
+      "gnu_tuple": "mips64-linux-musl",
+      "cpu": "mips64r2",
+      "rust_features": "+mips64r2,+soft-float",
+      "clang_flags": [
+        "-march=mips64r2",
+        "-mabi=64",
+        "-msoft-float"
+      ],
+      "openssl_target": "linux64-mips64",
+      "openssl_no_asm": true,
+      "openssl_cflags": [],
+      "elf": {
+        "class": 64,
+        "endian": "big",
+        "machine": 8,
+        "flags_mask": 4026531840,
+        "flags_value": 2147483648
+      },
+      "qemu": null
+    },
+    {
+      "arch": "mips64el_mips64r2",
+      "gate": true,
+      "target": "ci/rust-targets/mips64el-openwrt-linux-musl.json",
+      "llvm_target": "mips64el-unknown-linux-musl",
+      "gnu_tuple": "mips64el-linux-musl",
+      "cpu": "mips64r2",
+      "rust_features": "+mips64r2,+soft-float",
+      "clang_flags": [
+        "-march=mips64r2",
+        "-mabi=64",
+        "-msoft-float"
+      ],
+      "openssl_target": "linux64-mips64",
+      "openssl_no_asm": true,
+      "openssl_cflags": [
+        "-UB_ENDIAN",
+        "-DL_ENDIAN"
+      ],
+      "elf": {
+        "class": 64,
+        "endian": "little",
+        "machine": 8,
+        "flags_mask": 4026531840,
+        "flags_value": 2147483648
+      },
+      "qemu": {
+        "bin": "qemu-mips64el-static",
+        "cpu": "MIPS64R2-generic"
+      }
+    },
+    {
+      "arch": "mips_24kc",
+      "gate": false,
+      "target": "mips-unknown-linux-musl",
+      "llvm_target": "mips-unknown-linux-musl",
+      "gnu_tuple": "mips-linux-musl",
+      "cpu": "mips32r2",
+      "rust_features": "+mips32r2,+soft-float,-mips16",
+      "clang_flags": [
+        "-march=mips32r2",
+        "-msoft-float"
+      ],
+      "openssl_target": "linux-mips32",
+      "openssl_no_asm": true,
+      "openssl_cflags": [],
+      "elf": {
+        "class": 32,
+        "endian": "big",
+        "machine": 8,
+        "flags_mask": 4026535936,
+        "flags_value": 1879052288
+      },
+      "qemu": null
+    },
+    {
+      "arch": "mips_mips32",
+      "gate": true,
+      "target": "ci/rust-targets/mips32r1-unknown-linux-musl.json",
+      "llvm_target": "mips-unknown-linux-musl",
+      "gnu_tuple": "mips-linux-musl",
+      "cpu": "mips32",
+      "rust_features": "+mips32,+soft-float,-mips16",
+      "clang_flags": [
+        "-march=mips32",
+        "-msoft-float"
+      ],
+      "openssl_target": "linux-mips32",
+      "openssl_no_asm": true,
+      "openssl_cflags": [],
+      "elf": {
+        "class": 32,
+        "endian": "big",
+        "machine": 8,
+        "flags_mask": 4026535936,
+        "flags_value": 1342181376
+      },
+      "qemu": {
+        "bin": "qemu-mips-static",
+        "cpu": "4Kc"
+      }
+    },
+    {
+      "arch": "mipsel_24kc",
+      "gate": false,
+      "target": "mipsel-unknown-linux-musl",
+      "llvm_target": "mipsel-unknown-linux-musl",
+      "gnu_tuple": "mipsel-linux-musl",
+      "cpu": "mips32r2",
+      "rust_features": "+mips32r2,+soft-float,-mips16",
+      "clang_flags": [
+        "-march=mips32r2",
+        "-msoft-float"
+      ],
+      "openssl_target": "linux-mips32",
+      "openssl_no_asm": true,
+      "openssl_cflags": [
+        "-UB_ENDIAN",
+        "-DL_ENDIAN"
+      ],
+      "elf": {
+        "class": 32,
+        "endian": "little",
+        "machine": 8,
+        "flags_mask": 4026535936,
+        "flags_value": 1879052288
+      },
+      "qemu": null
+    },
+    {
+      "arch": "mipsel_24kc_24kf",
+      "gate": false,
+      "target": "mipsel-unknown-linux-musl",
+      "llvm_target": "mipsel-unknown-linux-musl",
+      "gnu_tuple": "mipsel-linux-musl",
+      "cpu": "mips32r2",
+      "rust_features": "+mips32r2,+soft-float,-mips16",
+      "clang_flags": [
+        "-march=mips32r2",
+        "-msoft-float"
+      ],
+      "openssl_target": "linux-mips32",
+      "openssl_no_asm": true,
+      "openssl_cflags": [
+        "-UB_ENDIAN",
+        "-DL_ENDIAN"
+      ],
+      "elf": {
+        "class": 32,
+        "endian": "little",
+        "machine": 8,
+        "flags_mask": 4026535936,
+        "flags_value": 1879052288
+      },
+      "qemu": null
+    },
+    {
+      "arch": "mipsel_74kc",
+      "gate": false,
+      "target": "mipsel-unknown-linux-musl",
+      "llvm_target": "mipsel-unknown-linux-musl",
+      "gnu_tuple": "mipsel-linux-musl",
+      "cpu": "mips32r2",
+      "rust_features": "+mips32r2,+soft-float,-mips16",
+      "clang_flags": [
+        "-march=mips32r2",
+        "-msoft-float"
+      ],
+      "openssl_target": "linux-mips32",
+      "openssl_no_asm": true,
+      "openssl_cflags": [
+        "-UB_ENDIAN",
+        "-DL_ENDIAN"
+      ],
+      "elf": {
+        "class": 32,
+        "endian": "little",
+        "machine": 8,
+        "flags_mask": 4026535936,
+        "flags_value": 1879052288
+      },
+      "qemu": null
+    },
+    {
+      "arch": "mipsel_mips32",
+      "gate": true,
+      "target": "ci/rust-targets/mips32r1el-unknown-linux-musl.json",
+      "llvm_target": "mipsel-unknown-linux-musl",
+      "gnu_tuple": "mipsel-linux-musl",
+      "cpu": "mips32",
+      "rust_features": "+mips32,+soft-float,-mips16",
+      "clang_flags": [
+        "-march=mips32",
+        "-msoft-float"
+      ],
+      "openssl_target": "linux-mips32",
+      "openssl_no_asm": true,
+      "openssl_cflags": [
+        "-UB_ENDIAN",
+        "-DL_ENDIAN"
+      ],
+      "elf": {
+        "class": 32,
+        "endian": "little",
+        "machine": 8,
+        "flags_mask": 4026535936,
+        "flags_value": 1342181376
+      },
+      "qemu": {
+        "bin": "qemu-mipsel-static",
+        "cpu": "4Kc"
+      }
+    },
+    {
+      "arch": "powerpc64_e5500",
+      "gate": true,
+      "target": "ci/rust-targets/powerpc64-e5500-unknown-linux-musl.json",
+      "llvm_target": "powerpc64-unknown-linux-musl",
+      "gnu_tuple": "powerpc64-linux-musl",
+      "cpu": "e5500",
+      "rust_features": "-vsx",
+      "clang_flags": [
+        "-mcpu=e5500",
+        "-mno-altivec",
+        "-mno-vsx"
+      ],
+      "openssl_target": "linux-ppc64",
+      "openssl_no_asm": true,
+      "openssl_cflags": [],
+      "elf": {
+        "class": 64,
+        "endian": "big",
+        "machine": 21,
+        "flags_mask": 3,
+        "flags_value": 2
+      },
+      "qemu": {
+        "bin": "qemu-ppc64-static",
+        "cpu": "e5500"
+      }
+    },
+    {
+      "arch": "powerpc_464fp",
+      "gate": true,
+      "target": "ci/rust-targets/powerpc-464fp-unknown-linux-musl.json",
+      "llvm_target": "powerpc-unknown-linux-musl",
+      "gnu_tuple": "powerpc-linux-musl",
+      "cpu": "440",
+      "rust_features": "+booke,+hard-float,+fpu",
+      "clang_flags": [
+        "-mcpu=440",
+        "-mhard-float"
+      ],
+      "openssl_target": "linux-ppc",
+      "openssl_no_asm": true,
+      "openssl_cflags": [],
+      "elf": {
+        "class": 32,
+        "endian": "big",
+        "machine": 20,
+        "flags_mask": 0,
+        "flags_value": 0
+      },
+      "qemu": {
+        "bin": "qemu-ppc-static",
+        "cpu": "440ep"
+      }
+    },
+    {
+      "arch": "powerpc_8548",
+      "gate": true,
+      "target": "powerpc-unknown-linux-muslspe",
+      "llvm_target": "powerpc-unknown-linux-musl",
+      "gnu_tuple": "powerpc-linux-musl",
+      "cpu": "e500",
+      "rust_features": "+spe,+msync",
+      "clang_flags": [
+        "-mcpu=e500"
+      ],
+      "openssl_target": "linux-ppc",
+      "openssl_no_asm": true,
+      "openssl_cflags": [],
+      "elf": {
+        "class": 32,
+        "endian": "big",
+        "machine": 20,
+        "flags_mask": 0,
+        "flags_value": 0
+      },
+      "qemu": {
+        "bin": "qemu-ppc-static",
+        "cpu": "e500v2"
+      }
+    },
+    {
+      "arch": "riscv64_generic",
+      "gate": false,
+      "target": "riscv64gc-unknown-linux-musl",
+      "llvm_target": "riscv64gc-unknown-linux-musl",
+      "gnu_tuple": "riscv64-linux-musl",
+      "cpu": "generic-rv64",
+      "rust_features": "+m,+a,+f,+d,+c",
+      "clang_flags": [
+        "-march=rv64gc",
+        "-mabi=lp64d"
+      ],
+      "openssl_target": "linux64-riscv64",
+      "openssl_no_asm": false,
+      "openssl_cflags": [],
+      "elf": {
+        "class": 64,
+        "endian": "little",
+        "machine": 243,
+        "flags_mask": 7,
+        "flags_value": 5
+      },
+      "qemu": null
+    },
+    {
+      "arch": "x86_64",
+      "gate": true,
+      "target": "x86_64-unknown-linux-musl",
+      "llvm_target": "x86_64-unknown-linux-musl",
+      "gnu_tuple": "x86_64-linux-musl",
+      "cpu": "x86-64",
+      "rust_features": "",
+      "clang_flags": [
+        "-march=x86-64"
+      ],
+      "openssl_target": "linux-x86_64",
+      "openssl_no_asm": false,
+      "openssl_cflags": [],
+      "elf": {
+        "class": 64,
+        "endian": "little",
+        "machine": 62,
+        "flags_mask": 0,
+        "flags_value": 0
+      },
+      "qemu": null
+    }
+  ]
+}

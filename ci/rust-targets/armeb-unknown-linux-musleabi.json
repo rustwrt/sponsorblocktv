@@ -1,8 +1,9 @@
 {
   "abi": "eabi",
   "arch": "arm",
+  "cpu": "xscale",
   "crt-objects-fallback": "musl",
-  "crt-static-default": false,
+  "crt-static-default": true,
   "crt-static-respected": true,
   "data-layout": "E-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64",
   "default-uwtable": true,
@@ -16,7 +17,26 @@
   "llvm-floatabi": "soft",
   "llvm-target": "armeb-unknown-linux-musleabi",
   "max-atomic-width": 32,
+  "metadata": {
+    "description": "Armv5TE Linux with musl 1.2.5",
+    "host_tools": false,
+    "standard_library_support": {
+      "default": [
+        "core",
+        "alloc",
+        "std"
+      ],
+      "supported": [
+        "core",
+        "alloc",
+        "std"
+      ]
+    },
+    "std": true,
+    "tier": 2
+  },
   "os": "linux",
+  "panic-strategy": "abort",
   "position-independent-executables": true,
   "post-link-objects-fallback": {
     "dynamic-dylib": [
@@ -81,12 +101,10 @@
     "unpacked",
     "off"
   ],
+  "target-endian": "big",
   "target-family": [
     "unix"
   ],
   "target-mcount": "\u0001mcount",
-  "target-pointer-width": 32,
-  "target-endian": "big",
-  "panic-strategy": "abort",
-  "cpu": "xscale"
+  "target-pointer-width": 32
 }
