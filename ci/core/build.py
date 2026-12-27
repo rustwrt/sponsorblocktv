@@ -363,7 +363,7 @@ def build_sysroot(entry, llvm_prefix, src_dir, sysroot):
         obj = work / f"{name}.o"
         run([str(wrapper), "-Os", "-ffunction-sections", "-fdata-sections",
              "-fno-asynchronous-unwind-tables", "-fno-unwind-tables",
-             "-c", str(ROOT / f"ci/core/{name}.c"), "-o", str(obj)], env=env)
+             "-fno-builtin", "-c", str(ROOT / f"ci/core/{name}.c"), "-o", str(obj)], env=env)
         run([str(llvm_prefix / "bin/llvm-ar"), "rcs",
              str(sysroot / f"usr/lib/{name}.a"), str(obj)], env=env)
     for crt in ("crtbegin.o", "crtend.o", "crtbeginS.o", "crtendS.o"):
