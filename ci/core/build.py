@@ -359,6 +359,13 @@ def build_sysroot(entry, llvm_prefix, src_dir, sysroot):
     # .init_array, so empty objects satisfy the rust target spec.
     empty_c = work / "empty.c"
     empty_c.write_text("")
+    for name in ("libatomic", "libunwind"):
+        obj = work / f"{name}.o"
+        run([str(wrapper), "-Os", "-ffunction-sections", "-fdata-sections",
+             "-fno-asynchronous-unwind-tables", "-fno-unwind-tables",
+             "-c", str(ROOT / f"ci/core/{name}.c"), "-o", str(obj)], env=env)
+        run([str(llvm_prefix / "bin/llvm-ar"), "rcs",
+             str(sysroot / f"usr/lib/{name}.a"), str(obj)], env=env)
     for crt in ("crtbegin.o", "crtend.o", "crtbeginS.o", "crtendS.o"):
         run([str(wrapper), "-c", str(empty_c), "-o",
              str(sysroot / "usr/lib" / crt)], env=env)
@@ -529,7 +536,7 @@ def build(arch, output, do_smoke):
     if entry["rust_features"]:
         rustflags.append(f"-Ctarget-feature={entry['rust_features']}")
     rustflags += ["-Crelocation-model=static", "-Cforce-unwind-tables=no",
-                  "-Clink-arg=-no-pie", "-Clink-arg=-Wl,--gc-sections",
+                  "-Clink-arg=-Wl,--gc-sections",
                   "-Clink-arg=-Wl,--icf=all", "-Clink-arg=-s"]
     env = {
         "PATH": f"{rust_prefix}/bin:{llvm_prefix}/bin:{os.environ['PATH']}",
