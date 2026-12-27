@@ -8,7 +8,7 @@ class GateTests(unittest.TestCase):
         self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
         self.root=Path(self.tmp.name);self.assets=self.root/'assets';self.assets.mkdir()
         self.matrix=ROOT/'ci/openwrt-matrix.json'
-        self.manifest={'schema':1,'channel':'stable','repository':'rustwrt/sponsorblocktv','core_version':'0.2.0','build_revision':1,'protocol_api':1,'tag':'core-v0.2.0-r1','source_sha':'1'*40,'matrix_sha256':g.digest(self.matrix),'signing_key_id':'2'*64,'variants':[]}
+        self.manifest={'schema':1,'channel':'stable','repository':'rustwrt/sponsorblocktv-core','core_version':'0.2.0','build_revision':1,'protocol_api':1,'tag':'core-v0.2.0-r1','source_sha':'1'*40,'matrix_sha256':g.digest(self.matrix),'signing_key_id':'2'*64,'variants':[]}
         for e in json.loads(self.matrix.read_text())['targets']:
             arch=e['architecture']
             abi={'elf_class':64,'endian':'little','elf_machine':'fixture','elf_flags':'0x0','interpreter':'/lib/ld-musl-fixture.so.1','libc':'musl','needed':['libssl.so.3'],'config_sha256':'a'*64,'toolchain_sha256':'b'*64,'openssl_abi_sha256':'c'*64,'rust_inputs_sha256':'d'*64}

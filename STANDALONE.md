@@ -1,6 +1,11 @@
 # Standalone SponsorBlockTV Rust core (trial extraction)
 
-The authoritative **future** Rust core repository is `rustwrt/sponsorblocktv`.
+The authoritative Rust core repository is `rustwrt/sponsorblocktv-core`
+(local directory `sponsorblocktv-core`): this is the **sponsorblock-core**
+Rust engine. The OpenWrt backend package keeps the name `sponsorblocktv`
+(with `luci-app-sponsorblocktv` and its i18n packages) in `rustwrt/packages`;
+package names are unchanged.
+
 This initial tree is the exact 18-file Rust subtree from
 `rustwrt/packages@d6ca272e6922ce120b95a296d02c4853e5d394e3` (tree
 `80f2dc13f6c56cedbc88a959af9be2c5a4c4b7cb`), with original notices. See

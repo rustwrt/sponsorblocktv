@@ -1,5 +1,10 @@
 # SponsorBlockTV Rust engine and Cast bridge
 
+> Naming: this repository is `rustwrt/sponsorblocktv-core` - the
+> **sponsorblock-core** Rust engine. `sponsorblocktv` is the OpenWrt backend
+> package (with `luci-app-sponsorblocktv` and i18n) in `rustwrt/packages`;
+> package and binary names are unchanged.
+
 This crate supplies the compiled `/usr/sbin/sponsorblocktv-cast-bridge` used by
 SponsorBlockTV's existing ucode discovery and pairing paths. It keeps the six
 command shapes and JSON fields expected by ucode/LuCI. The crate also builds `sponsorblocktv-engine` for Lounge playback and ad handling.

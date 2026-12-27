@@ -18,7 +18,7 @@ def strict_json(raw):
 def exact(value,pattern,label):
     if not isinstance(value,str) or not pattern.fullmatch(value):raise ValueError('invalid '+label)
 def verify_manifest(manifest,matrix,assetdir):
-    if manifest.get('schema')!=1 or manifest.get('channel')!='stable' or manifest.get('repository')!='rustwrt/sponsorblocktv':raise ValueError('not a stable core release manifest')
+    if manifest.get('schema')!=1 or manifest.get('channel')!='stable' or manifest.get('repository')!='rustwrt/sponsorblocktv-core':raise ValueError('not a stable core release manifest')
     exact(manifest.get('source_sha'),COMMIT,'source commit')
     exact(manifest.get('matrix_sha256'),SHA,'matrix digest')
     exact(manifest.get('signing_key_id'),SHA,'signing key id')
