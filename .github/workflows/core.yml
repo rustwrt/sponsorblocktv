@@ -72,6 +72,10 @@ jobs:
           set -euo pipefail
           python3 ci/core/build.py --validate
           python3 ci/core/test_build.py
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/sbtv-cache
+          key: sbtv-rustup-${{ hashFiles('ci/core/toolchain.lock.json', 'ci/core/build.py') }}
       - name: Pinned nightly toolchain (hash-verified)
         env:
           SBTV_CACHE_DIR: ${{ runner.temp }}/sbtv-cache
@@ -89,6 +93,12 @@ jobs:
           rustc --version --verbose
           cargo fetch --locked
           cargo test --locked --offline --features discovery --all-targets
+      - name: Save toolchain cache (main push only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/sbtv-cache
+          key: sbtv-rustup-${{ hashFiles('ci/core/toolchain.lock.json', 'ci/core/build.py') }}
       - id: plan
         run: |
           set -euo pipefail
@@ -116,7 +126,7 @@ jobs:
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/sbtv-cache
-          key: sbtv-rustup-${{ hashFiles('ci/core/toolchain.lock.json') }}
+          key: sbtv-rustup-${{ hashFiles('ci/core/toolchain.lock.json', 'ci/core/build.py') }}
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/.cargo/registry
@@ -125,12 +135,12 @@ jobs:
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/sbtv-sysroot
-          key: sbtv-sysroot-${{ matrix.arch }}-${{ hashFiles('ci/core/toolchain.lock.json', 'ci/core/matrix.json') }}
+          key: sbtv-sysroot-${{ matrix.arch }}-${{ hashFiles('ci/core/toolchain.lock.json', 'ci/core/matrix.json', 'ci/core/build.py', 'ci/core/targets/*.json') }}
           restore-keys: sbtv-sysroot-${{ matrix.arch }}-
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/sbtv-target
-          key: sbtv-target-${{ matrix.arch }}-${{ hashFiles('ci/core/toolchain.lock.json', 'Cargo.lock', 'ci/core/matrix.json') }}
+          key: sbtv-target-${{ matrix.arch }}-${{ hashFiles('ci/core/toolchain.lock.json', 'Cargo.lock', 'ci/core/matrix.json', 'ci/core/build.py', 'ci/core/targets/*.json') }}
           restore-keys: sbtv-target-${{ matrix.arch }}-
       - name: Build static ${{ matrix.arch }} (musl + OpenSSL, qemu smoke)
         env:
@@ -152,17 +162,17 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/sbtv-cache
-          key: sbtv-rustup-${{ hashFiles('ci/core/toolchain.lock.json') }}
+          key: sbtv-rustup-${{ hashFiles('ci/core/toolchain.lock.json', 'ci/core/build.py') }}
       - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/sbtv-sysroot
-          key: sbtv-sysroot-${{ matrix.arch }}-${{ hashFiles('ci/core/toolchain.lock.json', 'ci/core/matrix.json') }}
+          key: sbtv-sysroot-${{ matrix.arch }}-${{ hashFiles('ci/core/toolchain.lock.json', 'ci/core/matrix.json', 'ci/core/build.py', 'ci/core/targets/*.json') }}
       - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/sbtv-target
-          key: sbtv-target-${{ matrix.arch }}-${{ hashFiles('ci/core/toolchain.lock.json', 'Cargo.lock', 'ci/core/matrix.json') }}
+          key: sbtv-target-${{ matrix.arch }}-${{ hashFiles('ci/core/toolchain.lock.json', 'Cargo.lock', 'ci/core/matrix.json', 'ci/core/build.py', 'ci/core/targets/*.json') }}
 
   build:
     name: Build ${{ matrix.arch }}
@@ -185,7 +195,7 @@ jobs:
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/sbtv-cache
-          key: sbtv-rustup-${{ hashFiles('ci/core/toolchain.lock.json') }}
+          key: sbtv-rustup-${{ hashFiles('ci/core/toolchain.lock.json', 'ci/core/build.py') }}
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/.cargo/registry
@@ -194,12 +204,12 @@ jobs:
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/sbtv-sysroot
-          key: sbtv-sysroot-${{ matrix.arch }}-${{ hashFiles('ci/core/toolchain.lock.json', 'ci/core/matrix.json') }}
+          key: sbtv-sysroot-${{ matrix.arch }}-${{ hashFiles('ci/core/toolchain.lock.json', 'ci/core/matrix.json', 'ci/core/build.py', 'ci/core/targets/*.json') }}
           restore-keys: sbtv-sysroot-${{ matrix.arch }}-
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/sbtv-target
-          key: sbtv-target-${{ matrix.arch }}-${{ hashFiles('ci/core/toolchain.lock.json', 'Cargo.lock', 'ci/core/matrix.json') }}
+          key: sbtv-target-${{ matrix.arch }}-${{ hashFiles('ci/core/toolchain.lock.json', 'Cargo.lock', 'ci/core/matrix.json', 'ci/core/build.py', 'ci/core/targets/*.json') }}
           restore-keys: sbtv-target-${{ matrix.arch }}-
       - name: Build static ${{ matrix.arch }} (musl + OpenSSL)
         env:
@@ -221,17 +231,17 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/sbtv-cache
-          key: sbtv-rustup-${{ hashFiles('ci/core/toolchain.lock.json') }}
+          key: sbtv-rustup-${{ hashFiles('ci/core/toolchain.lock.json', 'ci/core/build.py') }}
       - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/sbtv-sysroot
-          key: sbtv-sysroot-${{ matrix.arch }}-${{ hashFiles('ci/core/toolchain.lock.json', 'ci/core/matrix.json') }}
+          key: sbtv-sysroot-${{ matrix.arch }}-${{ hashFiles('ci/core/toolchain.lock.json', 'ci/core/matrix.json', 'ci/core/build.py', 'ci/core/targets/*.json') }}
       - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/sbtv-target
-          key: sbtv-target-${{ matrix.arch }}-${{ hashFiles('ci/core/toolchain.lock.json', 'Cargo.lock', 'ci/core/matrix.json') }}
+          key: sbtv-target-${{ matrix.arch }}-${{ hashFiles('ci/core/toolchain.lock.json', 'Cargo.lock', 'ci/core/matrix.json', 'ci/core/build.py', 'ci/core/targets/*.json') }}
 
   aggregate:
     needs: [gate, build]

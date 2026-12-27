@@ -45,13 +45,13 @@ GATE_ARCHES = {
     "x86_64", "aarch64_cortex-a53", "armeb_xscale", "arm_fa526",
     "i386_pentium-mmx", "loongarch64_generic", "mips_mips32",
     "mipsel_mips32", "mips64el_mips64r2", "powerpc_464fp",
-    "powerpc_8548", "powerpc64_e5500",
+    "powerpc_8548", "powerpc64_e5500", "mipsel_24kc",
 }
 OPENSSL_NO = [
     "no-shared", "no-module", "no-engine", "no-dso", "no-tests",
     "no-ssl3", "no-dtls", "no-psk", "no-srp",
     "no-comp", "no-ocsp", "no-cms", "no-ts", "no-ct", "no-legacy",
-    "no-deprecated", "no-secure-memory", "no-seed", "no-idea", "no-camellia", "no-rc5", "no-md2", "no-weak-ssl-ciphers", "no-zlib", "no-ui", "no-apps",
+    "no-secure-memory", "no-seed", "no-idea", "no-camellia", "no-rc5", "no-md2", "no-weak-ssl-ciphers", "no-zlib", "no-ui", "no-apps",
 ]
 
 
@@ -336,7 +336,7 @@ def build_sysroot(entry, llvm_prefix, src_dir, sysroot):
         # FA526 is ARMv4 without Thumb/BX; musl arm asm returns via bx.
         for asm in list(musl_src.rglob("*.s")) + list(musl_src.rglob("*.S")):
             text = asm.read_text()
-            fixed = re.sub(r"\bbx\s+(r\d+|lr)\b", r"mov pc, \1", text)
+            fixed = re.sub(r"\bbx\s+(r\d+|lr|ip|sp)\b", r"mov pc, \1", text)
             fixed = re.sub(r"\bblx\s+(r\d+)\b", r"mov lr, pc\n\tmov pc, \1", fixed)
             if fixed != text:
                 asm.write_text(fixed)

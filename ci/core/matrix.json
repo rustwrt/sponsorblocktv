@@ -671,7 +671,7 @@
     },
     {
       "arch": "mipsel_24kc",
-      "gate": false,
+      "gate": true,
       "target": "mipsel-unknown-linux-musl",
       "llvm_target": "mipsel-unknown-linux-musl",
       "gnu_tuple": "mipsel-linux-musl",
@@ -694,7 +694,10 @@
         "flags_mask": 4026535936,
         "flags_value": 1879052288
       },
-      "qemu": null
+      "qemu": {
+        "bin": "qemu-mipsel-static",
+        "cpu": "74Kf"
+      }
     },
     {
       "arch": "mipsel_24kc_24kf",

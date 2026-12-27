@@ -42,9 +42,10 @@ CI (`.github/workflows/core.yml`) builds all 35 OpenWrt 25.12 architectures
 - self-built musl 1.2.5 sysroot and static OpenSSL 3.5.10
   (`--openssldir=/etc/ssl`, built-in providers only) per architecture,
 - 17 LLVM triples and 7 custom target specs in `ci/core/targets/`,
-- a 12-architecture gate (x86_64 and aarch64_cortex-a53 canaries plus the
+- a 13-architecture gate (x86_64 and aarch64_cortex-a53 canaries, the
   hard armeb/fa526/i586/loongarch/mips32/mips64el/powerpc/powerpc64
-  targets, with qemu-user smoke tests) must pass before the remaining 23
+  targets and mipsel_24kc for MT7621-class routers, with qemu-user smoke
+  tests) must pass before the remaining 22
   architectures fan out,
 - the aggregate job requires exactly 105 binaries, verifies ELF
   class/endian/machine/flags, no `PT_INTERP` and no `DT_NEEDED`, and emits

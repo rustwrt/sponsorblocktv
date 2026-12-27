@@ -35,7 +35,7 @@ class MatrixTest(unittest.TestCase):
     def test_validate(self):
         doc = build_arch.validate(quiet=True)
         self.assertEqual(len(doc["targets"]), 35)
-        self.assertEqual(sum(t["gate"] for t in doc["targets"]), 12)
+        self.assertEqual(sum(t["gate"] for t in doc["targets"]), 13)
         self.assertEqual(len({t["llvm_target"] for t in doc["targets"]}), 17)
         self.assertEqual(sum(t["target"].endswith(".json")
                              for t in doc["targets"]), 7)
