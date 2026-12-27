@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Static musl build for rustwrt/sponsorblocktv-core: 33 arches
-no-SDK, armeb_xscale + arm_fa526 via pinned OpenWrt 25.12.7 SDK
-sysroot (Khai approved 2026-12-27; clang-built musl/libatomic
-threading crashes on ARMv4/v5, SDK gcc crt/libgcc/libatomic fix
-the ABI). All 35 still static ELF, no PT_INTERP/DT_NEEDED.
+"""Static musl build for rustwrt/sponsorblocktv-core: 33 active
+arches no-SDK. armeb_xscale + arm_fa526 remain in the historical
+35-arch matrix but are deferred/known-failing and temporarily
+skipped by owner decision 2026-12-27; they do not block aggregate
+or stable and are explicitly excluded from the signed manifest.
 
-35 OpenWrt architectures x 3 binaries, pinned nightly + build-std,
+33 of 35 OpenWrt architectures x 3 binaries = 99, pinned nightly + build-std,
 self-built musl 1.2.5 sysroot and static OpenSSL 3.5.10
 (openssldir /etc/ssl). No OpenWrt SDK, no dynamic libopenssl.
 
@@ -17,8 +17,9 @@ Modes: --validate | --plan gate|rest | --setup-toolchain |
        --check-release DIR --release-tag TAG --sequence N |
        --release-revision TAG
 
-Aggregate always emits the schema 2 manifest (35 per-arch tarballs,
-archive + per-role size/sha256). Only a manual release dispatch adds
+Aggregate always emits the schema 2 manifest (33 per-arch tarballs,
+archive + per-role size/sha256). A push to main with a new
+version/revision in ci/core/release.json automatically adds
 release_tag/sequence and signs the exact manifest.json bytes with the
 dedicated Ed25519 usign key (GitHub Actions secret, release job only);
 unsigned CI manifests (channel "ci", sequence 0) must not be activated.
@@ -42,6 +43,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 MATRIX_PATH = ROOT / "ci/core/matrix.json"
 LOCK_PATH = ROOT / "ci/core/toolchain.lock.json"
+RELEASE_PATH = ROOT / "ci/core/release.json"
 BINARIES = ["sponsorblocktv-cast-bridge", "sponsorblocktv-engine", "sponsorblocktvctl"]
 PROTOCOL_API = 1  # keep in sync with src/identity.rs PROTOCOL_API
 RELEASE_TAG_RE = re.compile(r"^core-v(\d+\.\d+\.\d+)-r([1-9]\d*)$")
@@ -59,8 +61,9 @@ EXPECTED_ARCHES = {
     "powerpc64_e5500", "powerpc_464fp", "powerpc_8548", "riscv64_generic",
     "x86_64",
 }
+DEFERRED_ARCHES = {"armeb_xscale", "arm_fa526"}
 GATE_ARCHES = {
-    "x86_64", "aarch64_cortex-a53", "armeb_xscale", "arm_fa526",
+    "x86_64", "aarch64_cortex-a53",
     "i386_pentium-mmx", "loongarch64_generic", "mips_mips32",
     "mipsel_mips32", "mips64el_mips64r2", "powerpc_464fp",
     "powerpc_8548", "powerpc64_e5500", "mipsel_24kc",
@@ -110,6 +113,19 @@ def core_version():
     return match.group(1)
 
 
+def release_config():
+    cfg = load_json(RELEASE_PATH)
+    if set(cfg) != {"version", "revision", "sequence"}:
+        fail("release.json fields must be exactly version/revision/sequence")
+    if cfg["version"] != core_version():
+        fail(f"release.json version {cfg['version']} != Cargo.toml {core_version()}")
+    for key in ("revision", "sequence"):
+        if not isinstance(cfg[key], int) or isinstance(cfg[key], bool) or cfg[key] < 1:
+            fail(f"release.json {key} must be a positive integer")
+    cfg["release_tag"] = f"core-v{cfg['version']}-r{cfg['revision']}"
+    return cfg
+
+
 def parse_release_tag(tag):
     match = RELEASE_TAG_RE.match(tag or "")
     if not match:
@@ -140,9 +156,18 @@ def validate(quiet=False):
         fail(f"SDK builder must be exactly armeb_xscale+arm_fa526, got {sorted(sdk)}")
     if any(t.get("builder") not in ("static", "openwrt-sdk") for t in targets):
         fail("every target builder must be static or openwrt-sdk")
+    deferred = {t["arch"] for t in targets if t.get("status") == "deferred"}
+    if deferred != DEFERRED_ARCHES:
+        fail(f"deferred arches must be exactly {sorted(DEFERRED_ARCHES)}, got {sorted(deferred)}")
+    for t in targets:
+        if t["arch"] in DEFERRED_ARCHES:
+            if t.get("known_failing") is not True or not t.get("deferred_reason") or t["gate"]:
+                fail(f"{t['arch']}: deferred entry must be known_failing, non-gate and carry a reason")
+        elif t.get("status") != "active" or t.get("known_failing"):
+            fail(f"{t['arch']}: non-deferred entry must be active")
     gate = {t["arch"] for t in targets if t["gate"]}
     if gate != GATE_ARCHES:
-        fail(f"gate must be the 13 canary/hard arches (incl. MT7621 mipsel_24kc + x86_64), got {sorted(gate)}")
+        fail(f"gate must be the 11 active canary/hard arches (incl. MT7621 mipsel_24kc + x86_64), got {sorted(gate)}")
     llvm = {t["llvm_target"] for t in targets}
     if len(llvm) != 17:
         fail(f"expected 17 distinct llvm triples, got {len(llvm)}: {sorted(llvm)}")
@@ -160,6 +185,7 @@ def validate(quiet=False):
             fail(f"{t['target']}: panic-strategy must be abort")
         if spec.get("llvm-target") != t["llvm_target"]:
             fail(f"{t['target']}: llvm-target {spec.get('llvm-target')} != matrix {t['llvm_target']}")
+    release_config()
     lk = lock()
     for section in ("rust", "llvm", "musl", "openssl", "openwrt_sdk"):
         if section not in lk:
@@ -174,9 +200,19 @@ def validate(quiet=False):
     if lk["openssl"].get("openssldir") != "/etc/ssl":
         fail("openssl openssldir must be /etc/ssl")
     if not quiet:
-        print(f"validate ok: 35 arch (33 static + 2 SDK), 17 llvm triples, 7 custom JSON, "
-              f"gate {len(gate)}, rest {35 - len(gate)}, lock {lock_hash()[:12]}")
+        print(f"validate ok: 33/35 active arch (2 deferred/known-failing: "
+              f"{','.join(sorted(DEFERRED_ARCHES))}), 17 llvm triples, 7 custom JSON, "
+              f"gate {len(gate)}, rest {33 - len(gate)}, lock {lock_hash()[:12]}")
     return doc
+
+
+def active_targets(doc):
+    return [t for t in doc["targets"] if t["arch"] not in DEFERRED_ARCHES]
+
+
+def unsupported_arches(doc):
+    return sorted(t["arch"] for t in doc["targets"]
+                  if t["arch"] in DEFERRED_ARCHES)
 
 
 def plan(subset):
@@ -184,7 +220,7 @@ def plan(subset):
     if subset == "canary":
         rows = [t for t in doc["targets"] if t["arch"] == "mipsel_24kc"]
     else:
-        rows = [t for t in doc["targets"] if t["gate"] == (subset == "gate")]
+        rows = [t for t in active_targets(doc) if t["gate"] == (subset == "gate")]
     print(json.dumps({"include": [{"arch": t["arch"]} for t in rows]}))
 
 
@@ -656,6 +692,8 @@ def smoke(entry, out_dir):
 
 
 def build(arch, output, do_smoke):
+    if arch in DEFERRED_ARCHES:
+        fail(f"{arch} is deferred/known-failing and temporarily skipped")
     doc = validate()
     entry = next((t for t in doc["targets"] if t["arch"] == arch), None)
     if entry is None:
@@ -809,17 +847,17 @@ def aggregate(root, output, source_sha, release_tag="", sequence=0,
         if not (name.startswith(prefix) and name.endswith(suffix)):
             continue
         arch = name[len(prefix):-len(suffix)]
-        if arch == "105":
+        if arch in ("99", "105"):
             continue
         if arch in found:
             fail(f"duplicate artifact for arch {arch}")
         found[arch] = child
-    expected = {t["arch"] for t in doc["targets"]}
+    expected = {t["arch"] for t in active_targets(doc)}
     if set(found) != expected:
         fail(f"aggregate arch mismatch: missing {sorted(expected - set(found))}, "
              f"extra {sorted(set(found) - expected)}")
     sums, total, targets, revisions = [], 0, {}, set()
-    for entry in doc["targets"]:
+    for entry in active_targets(doc):
         arch = entry["arch"]
         folder = found[arch]
         identity = load_json(folder / "build-identity.json")
@@ -847,8 +885,8 @@ def aggregate(root, output, source_sha, release_tag="", sequence=0,
         if extra:
             fail(f"{arch}: unexpected files in artifact: {sorted(extra)}")
         targets[arch] = {"binaries": bins}
-    if len(sums) != 105:
-        fail(f"aggregate must hold exactly 105 binaries, got {len(sums)}")
+    if len(sums) != 99:
+        fail(f"aggregate must hold exactly 99 binaries (33/35 arch), got {len(sums)}")
     if len(revisions) != 1:
         fail(f"build_revision differs across arches: {sorted(revisions)}")
     built_revision = revisions.pop()
@@ -875,13 +913,14 @@ def aggregate(root, output, source_sha, release_tag="", sequence=0,
         "issued_at": issued, "expires_at": issued + MANIFEST_MAX_AGE,
         "release_tag": release_tag, "core_version": version,
         "build_revision": built_revision, "protocol_api": PROTOCOL_API,
-        "source_sha": source_sha, "arch_count": 35, "binary_count": 105,
-        "targets": {t["arch"]: targets[t["arch"]] for t in doc["targets"]}}
+        "source_sha": source_sha, "arch_count": 33, "binary_count": 99,
+        "unsupported_arches": unsupported_arches(doc),
+        "targets": {t["arch"]: targets[t["arch"]] for t in active_targets(doc)}}
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     (output / "SHA256SUMS").write_text("\n".join(sorted(sums)) + "\n")
     print(f"aggregate ok: schema 2, channel {channel}, sequence {sequence}, "
           f"tag {release_tag or '-'}, revision {built_revision}, "
-          f"35 arch x 3 = 105 binaries, total {total} bytes")
+          f"33/35 arch x 3 = 99 binaries, unsupported {sorted(DEFERRED_ARCHES)}, total {total} bytes")
 
 
 def check_release(directory, release_tag, sequence, now=None):
@@ -895,7 +934,7 @@ def check_release(directory, release_tag, sequence, now=None):
     fields = {"schema", "repository", "channel", "sequence", "issued_at",
               "expires_at", "release_tag", "core_version", "build_revision",
               "protocol_api", "source_sha", "arch_count", "binary_count",
-              "targets"}
+              "unsupported_arches", "targets"}
     if set(manifest) != fields:
         fail(f"manifest fields mismatch: {sorted(set(manifest) ^ fields)}")
     now = int(time.time()) if now is None else int(now)
@@ -903,7 +942,7 @@ def check_release(directory, release_tag, sequence, now=None):
                 "channel": "stable", "sequence": sequence,
                 "release_tag": release_tag, "core_version": version,
                 "build_revision": revision, "protocol_api": PROTOCOL_API,
-                "arch_count": 35, "binary_count": 105}
+                "arch_count": 33, "binary_count": 99}
     for key, value in expected.items():
         if manifest.get(key) != value:
             fail(f"manifest {key}={manifest.get(key)!r}, expected {value!r}")
@@ -914,8 +953,10 @@ def check_release(directory, release_tag, sequence, now=None):
     if manifest["issued_at"] > now + 300 or manifest["expires_at"] <= now:
         fail("manifest is not currently valid (issued/expires)")
     doc = validate(quiet=True)
-    if set(manifest["targets"]) != {t["arch"] for t in doc["targets"]}:
-        fail("manifest targets are not exactly the 35 arches")
+    if manifest.get("unsupported_arches") != unsupported_arches(doc):
+        fail("manifest unsupported_arches must be exactly [arm_fa526, armeb_xscale]")
+    if set(manifest["targets"]) != {t["arch"] for t in active_targets(doc)}:
+        fail("manifest targets are not exactly the 33 active arches (33/35)")
     for arch, target in manifest["targets"].items():
         archive = target.get("archive", {})
         name = f"sponsorblocktv-core-{arch}.tar.gz"
@@ -938,7 +979,7 @@ def check_release(directory, release_tag, sequence, now=None):
                         != hashlib.sha256(data).hexdigest():
                     fail(f"{arch} {role}: size/sha256 mismatch in tarball")
     print(f"check-release ok: {release_tag} sequence {sequence}, "
-          f"35 tarballs / 105 binaries match manifest.json")
+          f"33 tarballs / 99 binaries match manifest.json (33/35; unsupported {sorted(DEFERRED_ARCHES)})")
 
 
 def main():
@@ -955,6 +996,7 @@ def main():
     parser.add_argument("--sequence", type=int, default=0)
     parser.add_argument("--check-release", metavar="DIR")
     parser.add_argument("--release-revision", metavar="TAG")
+    parser.add_argument("--release-config", action="store_true")
     args = parser.parse_args()
     if args.validate:
         validate()
@@ -976,6 +1018,8 @@ def main():
         check_release(args.check_release, args.release_tag, args.sequence)
     elif args.release_revision:
         print(parse_release_tag(args.release_revision)[1])
+    elif args.release_config:
+        print(json.dumps(release_config(), sort_keys=True))
     else:
         parser.print_help()
         return 2

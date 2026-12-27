@@ -11,6 +11,7 @@
     {
       "arch": "aarch64_cortex-a53",
       "gate": true,
+      "status": "active",
       "target": "aarch64-unknown-linux-musl",
       "llvm_target": "aarch64-unknown-linux-musl",
       "gnu_tuple": "aarch64-linux-musl",
@@ -39,6 +40,7 @@
     {
       "arch": "aarch64_cortex-a72",
       "gate": false,
+      "status": "active",
       "target": "aarch64-unknown-linux-musl",
       "llvm_target": "aarch64-unknown-linux-musl",
       "gnu_tuple": "aarch64-linux-musl",
@@ -64,6 +66,7 @@
     {
       "arch": "aarch64_cortex-a76",
       "gate": false,
+      "status": "active",
       "target": "aarch64-unknown-linux-musl",
       "llvm_target": "aarch64-unknown-linux-musl",
       "gnu_tuple": "aarch64-linux-musl",
@@ -88,6 +91,7 @@
     {
       "arch": "aarch64_generic",
       "gate": false,
+      "status": "active",
       "target": "aarch64-unknown-linux-musl",
       "llvm_target": "aarch64-unknown-linux-musl",
       "gnu_tuple": "aarch64-linux-musl",
@@ -113,6 +117,7 @@
     {
       "arch": "arm_arm1176jzf-s_vfp",
       "gate": false,
+      "status": "active",
       "target": "arm-unknown-linux-musleabihf",
       "llvm_target": "arm-unknown-linux-musleabihf",
       "gnu_tuple": "arm-linux-musleabihf",
@@ -139,6 +144,7 @@
     {
       "arch": "arm_arm926ej-s",
       "gate": false,
+      "status": "active",
       "target": "armv5te-unknown-linux-musleabi",
       "llvm_target": "armv5te-unknown-linux-musleabi",
       "gnu_tuple": "arm-linux-musleabi",
@@ -164,6 +170,7 @@
     {
       "arch": "arm_cortex-a15_neon-vfpv4",
       "gate": false,
+      "status": "active",
       "target": "armv7-unknown-linux-musleabihf",
       "llvm_target": "arm-unknown-linux-musleabihf",
       "gnu_tuple": "arm-linux-musleabihf",
@@ -190,6 +197,7 @@
     {
       "arch": "arm_cortex-a5_vfpv4",
       "gate": false,
+      "status": "active",
       "target": "armv7-unknown-linux-musleabihf",
       "llvm_target": "arm-unknown-linux-musleabihf",
       "gnu_tuple": "arm-linux-musleabihf",
@@ -216,6 +224,7 @@
     {
       "arch": "arm_cortex-a7",
       "gate": false,
+      "status": "active",
       "target": "armv7-unknown-linux-musleabi",
       "llvm_target": "armv7-unknown-linux-musleabi",
       "gnu_tuple": "arm-linux-musleabi",
@@ -241,6 +250,7 @@
     {
       "arch": "arm_cortex-a7_neon-vfpv4",
       "gate": false,
+      "status": "active",
       "target": "armv7-unknown-linux-musleabihf",
       "llvm_target": "arm-unknown-linux-musleabihf",
       "gnu_tuple": "arm-linux-musleabihf",
@@ -267,6 +277,7 @@
     {
       "arch": "arm_cortex-a7_vfpv4",
       "gate": false,
+      "status": "active",
       "target": "armv7-unknown-linux-musleabihf",
       "llvm_target": "arm-unknown-linux-musleabihf",
       "gnu_tuple": "arm-linux-musleabihf",
@@ -293,6 +304,7 @@
     {
       "arch": "arm_cortex-a8_vfpv3",
       "gate": false,
+      "status": "active",
       "target": "armv7-unknown-linux-musleabihf",
       "llvm_target": "arm-unknown-linux-musleabihf",
       "gnu_tuple": "arm-linux-musleabihf",
@@ -319,6 +331,7 @@
     {
       "arch": "arm_cortex-a9",
       "gate": false,
+      "status": "active",
       "target": "armv7-unknown-linux-musleabi",
       "llvm_target": "armv7-unknown-linux-musleabi",
       "gnu_tuple": "arm-linux-musleabi",
@@ -344,6 +357,7 @@
     {
       "arch": "arm_cortex-a9_neon",
       "gate": false,
+      "status": "active",
       "target": "armv7-unknown-linux-musleabihf",
       "llvm_target": "arm-unknown-linux-musleabihf",
       "gnu_tuple": "arm-linux-musleabihf",
@@ -370,6 +384,7 @@
     {
       "arch": "arm_cortex-a9_vfpv3-d16",
       "gate": false,
+      "status": "active",
       "target": "armv7-unknown-linux-musleabihf",
       "llvm_target": "arm-unknown-linux-musleabihf",
       "gnu_tuple": "arm-linux-musleabihf",
@@ -395,7 +410,10 @@
     },
     {
       "arch": "arm_fa526",
-      "gate": true,
+      "gate": false,
+      "status": "deferred",
+      "known_failing": true,
+      "deferred_reason": "Temporarily skipped by owner 2026-12-27: legacy ARM runtime thread/time ABI crash; retained in matrix history, excluded from gate/aggregate/stable.",
       "target": "ci/core/targets/armv4-unknown-linux-musleabi.json",
       "llvm_target": "arm-unknown-linux-musleabi",
       "gnu_tuple": "arm-linux-musleabi",
@@ -425,6 +443,7 @@
     {
       "arch": "arm_xscale",
       "gate": false,
+      "status": "active",
       "target": "armv5te-unknown-linux-musleabi",
       "llvm_target": "armv5te-unknown-linux-musleabi",
       "gnu_tuple": "arm-linux-musleabi",
@@ -449,7 +468,10 @@
     },
     {
       "arch": "armeb_xscale",
-      "gate": true,
+      "gate": false,
+      "status": "deferred",
+      "known_failing": true,
+      "deferred_reason": "Temporarily skipped by owner 2026-12-27: legacy ARM runtime thread/time ABI crash; retained in matrix history, excluded from gate/aggregate/stable.",
       "target": "ci/core/targets/armeb-unknown-linux-musleabi.json",
       "llvm_target": "armeb-unknown-linux-musleabi",
       "gnu_tuple": "armeb-linux-musleabi",
@@ -481,6 +503,7 @@
     {
       "arch": "i386_pentium-mmx",
       "gate": true,
+      "status": "active",
       "target": "i586-unknown-linux-musl",
       "llvm_target": "i586-unknown-linux-musl",
       "gnu_tuple": "i586-linux-musl",
@@ -508,6 +531,7 @@
     {
       "arch": "i386_pentium4",
       "gate": false,
+      "status": "active",
       "target": "i686-unknown-linux-musl",
       "llvm_target": "i686-unknown-linux-musl",
       "gnu_tuple": "i686-linux-musl",
@@ -532,6 +556,7 @@
     {
       "arch": "loongarch64_generic",
       "gate": true,
+      "status": "active",
       "target": "loongarch64-unknown-linux-musl",
       "llvm_target": "loongarch64-unknown-linux-musl",
       "gnu_tuple": "loongarch64-linux-musl",
@@ -561,6 +586,7 @@
     {
       "arch": "mips64_mips64r2",
       "gate": false,
+      "status": "active",
       "target": "mips64-openwrt-linux-musl",
       "llvm_target": "mips64-unknown-linux-musl",
       "gnu_tuple": "mips64-linux-musl",
@@ -587,6 +613,7 @@
     {
       "arch": "mips64_octeonplus",
       "gate": false,
+      "status": "active",
       "target": "mips64-openwrt-linux-musl",
       "llvm_target": "mips64-unknown-linux-musl",
       "gnu_tuple": "mips64-linux-musl",
@@ -613,6 +640,7 @@
     {
       "arch": "mips64el_mips64r2",
       "gate": true,
+      "status": "active",
       "target": "ci/core/targets/mips64el-openwrt-linux-musl.json",
       "llvm_target": "mips64el-unknown-linux-musl",
       "gnu_tuple": "mips64el-linux-musl",
@@ -645,6 +673,7 @@
     {
       "arch": "mips_24kc",
       "gate": false,
+      "status": "active",
       "target": "mips-unknown-linux-musl",
       "llvm_target": "mips-unknown-linux-musl",
       "gnu_tuple": "mips-linux-musl",
@@ -670,6 +699,7 @@
     {
       "arch": "mips_mips32",
       "gate": true,
+      "status": "active",
       "target": "ci/core/targets/mips32r1-unknown-linux-musl.json",
       "llvm_target": "mips-unknown-linux-musl",
       "gnu_tuple": "mips-linux-musl",
@@ -698,6 +728,7 @@
     {
       "arch": "mipsel_24kc",
       "gate": true,
+      "status": "active",
       "target": "mipsel-unknown-linux-musl",
       "llvm_target": "mipsel-unknown-linux-musl",
       "gnu_tuple": "mipsel-linux-musl",
@@ -729,6 +760,7 @@
     {
       "arch": "mipsel_24kc_24kf",
       "gate": false,
+      "status": "active",
       "target": "mipsel-unknown-linux-musl",
       "llvm_target": "mipsel-unknown-linux-musl",
       "gnu_tuple": "mipsel-linux-musl",
@@ -757,6 +789,7 @@
     {
       "arch": "mipsel_74kc",
       "gate": false,
+      "status": "active",
       "target": "mipsel-unknown-linux-musl",
       "llvm_target": "mipsel-unknown-linux-musl",
       "gnu_tuple": "mipsel-linux-musl",
@@ -785,6 +818,7 @@
     {
       "arch": "mipsel_mips32",
       "gate": true,
+      "status": "active",
       "target": "ci/core/targets/mips32r1el-unknown-linux-musl.json",
       "llvm_target": "mipsel-unknown-linux-musl",
       "gnu_tuple": "mipsel-linux-musl",
@@ -816,6 +850,7 @@
     {
       "arch": "powerpc64_e5500",
       "gate": true,
+      "status": "active",
       "target": "ci/core/targets/powerpc64-e5500-unknown-linux-musl.json",
       "llvm_target": "powerpc64-unknown-linux-musl",
       "gnu_tuple": "powerpc64-linux-musl",
@@ -845,6 +880,7 @@
     {
       "arch": "powerpc_464fp",
       "gate": true,
+      "status": "active",
       "target": "ci/core/targets/powerpc-464fp-unknown-linux-musl.json",
       "llvm_target": "powerpc-unknown-linux-musl",
       "gnu_tuple": "powerpc-linux-musl",
@@ -872,6 +908,7 @@
     {
       "arch": "powerpc_8548",
       "gate": true,
+      "status": "active",
       "target": "powerpc-unknown-linux-muslspe",
       "llvm_target": "powerpc-unknown-linux-musl",
       "gnu_tuple": "powerpc-linux-musl",
@@ -899,6 +936,7 @@
     {
       "arch": "riscv64_generic",
       "gate": false,
+      "status": "active",
       "target": "riscv64gc-unknown-linux-musl",
       "llvm_target": "riscv64-unknown-linux-musl",
       "gnu_tuple": "riscv64-linux-musl",
@@ -924,6 +962,7 @@
     {
       "arch": "x86_64",
       "gate": true,
+      "status": "active",
       "target": "x86_64-unknown-linux-musl",
       "llvm_target": "x86_64-unknown-linux-musl",
       "gnu_tuple": "x86_64-linux-musl",

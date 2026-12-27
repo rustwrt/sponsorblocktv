@@ -79,23 +79,26 @@ cleared on disconnect/reader replacement/expiry. Survey/Premium
 overlays are recorded shape-only; there is no automatic dismissal
 until receiver controls are verified.
 
-## Build: static 35 architectures (33 no-SDK + 2 OpenWrt SDK)
+## Build: static 33/35 architectures (2 deferred)
 
-CI (`.github/workflows/core.yml`) builds all 35 OpenWrt 25.12 architectures
-× 3 binaries = 105 static musl binaries without the OpenWrt SDK:
+CI (`.github/workflows/core.yml`) builds 33 of 35 OpenWrt 25.12 architectures
+× 3 binaries = 99 static musl binaries without the OpenWrt SDK.
+`armeb_xscale` and `arm_fa526` are deferred/known-failing, retained in
+matrix history, and excluded from gate/aggregate/stable; the signed
+manifest records ``arch_count: 33` and `unsupported_arches: ["arm_fa526", "armeb_xscale"]`:
 
 - pinned Rust `nightly-2026-12-16` with `build-std` (hash-verified in
   `ci/core/toolchain.lock.json`),
 - self-built musl 1.2.5 sysroot and static OpenSSL 3.5.10
   (`--openssldir=/etc/ssl`, built-in providers only) per architecture,
 - 17 LLVM triples and 7 custom target specs in `ci/core/targets/`,
-- a 13-architecture gate (x86_64 and aarch64_cortex-a53 canaries, the
-  hard armeb/fa526/i586/loongarch/mips32/mips64el/powerpc/powerpc64
+- an 11-architecture gate (x86_64 and aarch64_cortex-a53 canaries, the
+  hard i586/loongarch/mips32/mips64el/powerpc/powerpc64
   targets and mipsel_24kc for MT7621-class routers, with qemu-user smoke
   tests) must pass before the remaining 22
   architectures fan out,
-- the aggregate job requires exactly 105 binaries, verifies ELF
-  class/endian/machine/flags, no `PT_INTERP` and no `DT_NEEDED`, packs 35
+- the aggregate job requires exactly 99 binaries, verifies ELF
+  class/endian/machine/flags, no `PT_INTERP` and no `DT_NEEDED`, packs 33
   deterministic per-arch tarballs and emits the schema 2 `manifest.json`
   (channel/sequence/issued/expires ≤7d/release_tag/core_version/
   build_revision/protocol_api/source_sha, per-arch archive + per-role
@@ -104,8 +107,12 @@ CI (`.github/workflows/core.yml`) builds all 35 OpenWrt 25.12 architectures
 - cache keys cover `build.py`, `matrix.json`, target JSONs, toolchain
   lock and `Cargo.lock`, so a build-logic change cannot reuse a stale
   sysroot/target cache,
-- release (manual dispatch only, `publish=true` + `release_tag`
-  `core-vX.Y.Z-rN` + monotonic `sequence`) compiles the tag revision into
+- release is automatic on push to `main` when `ci/core/release.json`
+  carries a new version/revision (tag `core-vX.Y.Z-rN` + monotonic
+  `sequence`): all 33 active architectures must pass, then the manifest
+  is signed and published; any failure publishes nothing, and an
+  already-existing tag is an idempotent skip. Manual dispatch
+  `publish=true` remains an override. It compiles the tag revision into
   core-info, re-verifies the schema 2 manifest against the final
   tarballs, signs the exact `manifest.json` bytes with the dedicated
   Ed25519 usign key whose private half exists only as the
@@ -115,7 +122,7 @@ CI (`.github/workflows/core.yml`) builds all 35 OpenWrt 25.12 architectures
   (fingerprint `dd28862a9cffb53e`; the backend packages that public key
   at `/usr/share/sponsorblocktv/core-release.pub`), adds a Sigstore
   build-provenance attestation as provenance only, creates a draft,
-  verifies the exact 38 assets, then publishes; any failure deletes the
+  verifies the exact 36 assets, then publishes; any failure deletes the
   draft and leaves the previous release untouched, and an existing tag
   is never overwritten. A refreshed manifest needs a new sequence (and
   a new tag once expired), never a replaced asset,

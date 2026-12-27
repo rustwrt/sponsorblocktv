@@ -35,10 +35,19 @@ class MatrixTest(unittest.TestCase):
     def test_validate(self):
         doc = build_arch.validate(quiet=True)
         self.assertEqual(len(doc["targets"]), 35)
-        self.assertEqual(sum(t["gate"] for t in doc["targets"]), 13)
+        self.assertEqual(sum(t["gate"] for t in doc["targets"]), 11)
+        self.assertEqual({t["arch"] for t in doc["targets"] if t.get("status") == "deferred"}, build_arch.DEFERRED_ARCHES)
         self.assertEqual(len({t["llvm_target"] for t in doc["targets"]}), 17)
         self.assertEqual(sum(t["target"].endswith(".json")
                              for t in doc["targets"]), 7)
+
+    def test_release_config(self):
+        cfg = build_arch.release_config()
+        self.assertEqual(cfg["version"], build_arch.core_version())
+        self.assertGreaterEqual(cfg["revision"], 1)
+        self.assertGreaterEqual(cfg["sequence"], 1)
+        self.assertEqual(cfg["release_tag"],
+                         f"core-v{cfg['version']}-r{cfg['revision']}")
 
     def test_elf_static_ok(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -89,7 +98,7 @@ class MatrixTest(unittest.TestCase):
 
     def make_artifacts(self, root, source, revision=1):
         doc = build_arch.validate(quiet=True)
-        for entry in doc["targets"]:
+        for entry in build_arch.active_targets(doc):
             folder = root / f"sponsorblocktv-core-{entry['arch']}-{source}"
             folder.mkdir(parents=True)
             identity = {"arch": entry["arch"], "source_sha": source,
@@ -107,7 +116,7 @@ class MatrixTest(unittest.TestCase):
                     "sha256": build_arch.hashlib.sha256(blob).hexdigest()}
             (folder / "build-identity.json").write_text(json.dumps(identity))
 
-    def test_aggregate_requires_105(self):
+    def test_aggregate_requires_99_of_35(self):
         source = "1" * 40
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "artifacts"; root.mkdir()
@@ -118,9 +127,9 @@ class MatrixTest(unittest.TestCase):
             self.assertEqual(manifest["schema"], 2)
             self.assertEqual(manifest["channel"], "ci")
             self.assertEqual(manifest["sequence"], 0)
-            self.assertEqual(manifest["binary_count"], 105)
-            self.assertEqual(len(manifest["targets"]), 35)
-            self.assertEqual(len((out / "SHA256SUMS").read_text().splitlines()), 105)
+            self.assertEqual(manifest["binary_count"], 99)
+            self.assertEqual(len(manifest["targets"]), 33)
+            self.assertEqual(len((out / "SHA256SUMS").read_text().splitlines()), 99)
             for arch, target in manifest["targets"].items():
                 archive = out / target["archive"]["name"]
                 self.assertEqual(target["archive"]["name"],
@@ -146,7 +155,8 @@ class MatrixTest(unittest.TestCase):
                  "arch_count", "binary_count")},
                 {"schema": 2, "channel": "stable", "sequence": 1,
                  "release_tag": tag, "build_revision": 1, "protocol_api": 1,
-                 "arch_count": 35, "binary_count": 105})
+                 "arch_count": 33, "binary_count": 99})
+            self.assertEqual(manifest["unsupported_arches"], ["arm_fa526", "armeb_xscale"])
             self.assertEqual(manifest["expires_at"] - manifest["issued_at"],
                              7 * 86400)
             build_arch.check_release(out, tag, 1, now=1800000100)

@@ -1,12 +1,13 @@
 name: sponsorblocktv-core
 
-# Static musl + static OpenSSL for every OpenWrt 25.12 architecture,
-# built without the OpenWrt SDK. Gate (13 arches: x86_64 + MT7621
-# mipsel_24kc canaries and the hard armeb/fa526/i586/loongarch/
+# Static musl + static OpenSSL for 33/35 OpenWrt 25.12 architectures;
+# armeb_xscale + arm_fa526 are deferred/known-failing, retained in
+# matrix history and excluded from gate/aggregate/stable. Gate (11 arches: x86_64 + MT7621
+# mipsel_24kc canaries and hard i586/loongarch/
 # mips32/mips64el/powerpc/powerpc64 targets, qemu-user smoke) must
 # pass before the remaining 22 fan out; aggregate requires exactly
-# 35 x 3 = 105 static binaries. Aggregate emits the schema 2 manifest
-# (35 tarballs + archive/binary size+sha256). Release (manual dispatch
+# 33 x 3 = 99 static binaries. Aggregate emits the schema 2 manifest
+# (33 tarballs, arch_count 33 + unsupported_arches). Release (manual dispatch
 # with release_tag core-vX.Y.Z-rN + monotonic sequence) signs the exact
 # manifest.json bytes with the dedicated Ed25519 usign key held only in
 # the CORE_RELEASE_USIGN_PRIVATE_KEY Actions secret (release job only;
@@ -43,7 +44,7 @@ on:
   workflow_dispatch:
     inputs:
       scope:
-        description: 'full (35+aggregate), gate-only (13), mt7621-canary (mipsel_24kc test-only)'
+        description: 'full (33/35+aggregate), gate-only (11), mt7621-canary (mipsel_24kc test-only)'
         type: choice
         options: [full, gate-only, mt7621-canary, rest-only]
         default: full
@@ -65,7 +66,7 @@ permissions:
 
 concurrency:
   group: sponsorblocktv-core-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   PYTHONDONTWRITEBYTECODE: '1'
@@ -79,11 +80,14 @@ jobs:
       rest: ${{ steps.plan.outputs.rest }}
       canary: ${{ steps.plan.outputs.canary }}
       revision: ${{ steps.plan.outputs.revision }}
+      publish: ${{ steps.plan.outputs.publish }}
+      release_tag: ${{ steps.plan.outputs.release_tag }}
+      sequence: ${{ steps.plan.outputs.sequence }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Validate matrix (35 arch / 17 triples / 7 custom JSON) and unit tests
+      - name: Validate matrix (33/35 active arch / 17 triples / 7 custom JSON) and unit tests
         run: |
           set -euo pipefail
           python3 ci/core/build.py --validate
@@ -117,24 +121,38 @@ jobs:
           key: sbtv-rustup-${{ hashFiles('ci/core/toolchain.lock.json', 'ci/core/build.py') }}
       - id: plan
         env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
           SCOPE: ${{ github.event.inputs.scope }}
-          PUBLISH: ${{ github.event.inputs.publish }}
-          RELEASE_TAG: ${{ github.event.inputs.release_tag }}
-          SEQUENCE: ${{ github.event.inputs.sequence }}
+          PUBLISH_INPUT: ${{ github.event.inputs.publish }}
+          RELEASE_TAG_INPUT: ${{ github.event.inputs.release_tag }}
+          SEQUENCE_INPUT: ${{ github.event.inputs.sequence }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           gate=$(python3 ci/core/build.py --plan gate)
           rest=$(python3 ci/core/build.py --plan rest)
           canary=$(python3 ci/core/build.py --plan canary)
-          revision=0
-          if [ "$PUBLISH" = "true" ] && [ "$SCOPE" = "full" ]; then
-            # Fail before building: tag version must match Cargo.toml,
-            # sequence must be a positive integer, and the tag revision
-            # is compiled into core-info (never relabelled afterwards).
-            revision=$(python3 ci/core/build.py --release-revision "$RELEASE_TAG")
-            case "$SEQUENCE" in ''|*[!0-9]*|0) echo "sequence must be a positive integer" >&2; exit 1;; esac
+          revision=0; publish=false; release_tag=""; sequence=0
+          if [ "$EVENT" = "push" ] && [ "$REF" = "refs/heads/main" ]; then
+            cfg=$(python3 ci/core/build.py --release-config)
+            revision=$(printf '%s' "$cfg" | python3 -c 'import json,sys; print(json.load(sys.stdin)["revision"])')
+            release_tag=$(printf '%s' "$cfg" | python3 -c 'import json,sys; print(json.load(sys.stdin)["release_tag"])')
+            sequence=$(printf '%s' "$cfg" | python3 -c 'import json,sys; print(json.load(sys.stdin)["sequence"])')
+            if gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              echo "release $release_tag already exists; auto-publish skipped (idempotent)"
+            elif git ls-remote --exit-code --tags origin "refs/tags/$release_tag" >/dev/null 2>&1; then
+              echo "tag $release_tag already exists without a release; refusing to reuse it" >&2; exit 1
+            else
+              publish=true
+              echo "new release $release_tag sequence $sequence: auto-publish after 33/35 PASS"
+            fi
+          elif [ "$PUBLISH_INPUT" = "true" ] && [ "$SCOPE" = "full" ]; then
+            publish=true; release_tag="$RELEASE_TAG_INPUT"; sequence="$SEQUENCE_INPUT"
+            revision=$(python3 ci/core/build.py --release-revision "$release_tag")
+            case "$sequence" in ''|*[!0-9]*|0) echo "sequence must be a positive integer" >&2; exit 1;; esac
           fi
-          printf 'gate=%s\nrest=%s\ncanary=%s\nrevision=%s\n' "$gate" "$rest" "$canary" "$revision" >> "$GITHUB_OUTPUT"
+          printf 'gate=%s\nrest=%s\ncanary=%s\nrevision=%s\npublish=%s\nrelease_tag=%s\nsequence=%s\n' "$gate" "$rest" "$canary" "$revision" "$publish" "$release_tag" "$sequence" >> "$GITHUB_OUTPUT"
 
   gate:
     name: Gate ${{ matrix.arch }}
@@ -276,7 +294,7 @@ jobs:
           key: sbtv-target-${{ matrix.arch }}-${{ hashFiles('ci/core/toolchain.lock.json', 'Cargo.lock', 'ci/core/matrix.json', 'ci/core/build.py', 'ci/core/targets/*.json') }}
 
   aggregate:
-    needs: [gate, build]
+    needs: [plan, gate, build]
     if: github.event_name != 'workflow_dispatch' || github.event.inputs.scope == 'full'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -288,32 +306,31 @@ jobs:
         with:
           pattern: sponsorblocktv-core-*-${{ github.sha }}
           path: ${{ runner.temp }}/sbtv-artifacts
-      - name: Verify exactly 35 arch x 3 = 105, emit schema 2 manifest + tarballs
+      - name: Verify exactly 33/35 arch x 3 = 99, emit schema 2 manifest + tarballs
         env:
-          SCOPE: ${{ github.event.inputs.scope }}
-          PUBLISH: ${{ github.event.inputs.publish }}
-          RELEASE_TAG: ${{ github.event.inputs.release_tag }}
-          SEQUENCE: ${{ github.event.inputs.sequence }}
+          PUBLISH: ${{ needs.plan.outputs.publish }}
+          RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
+          SEQUENCE: ${{ needs.plan.outputs.sequence }}
         run: |
           set -euo pipefail
           args=(--aggregate "$RUNNER_TEMP/sbtv-artifacts"
-                --output "$RUNNER_TEMP/sbtv-105" --source "$GITHUB_SHA")
-          if [ "$PUBLISH" = "true" ] && [ "$SCOPE" = "full" ]; then
+                --output "$RUNNER_TEMP/sbtv-99" --source "$GITHUB_SHA")
+          if [ "$PUBLISH" = "true" ]; then
             args+=(--release-tag "$RELEASE_TAG" --sequence "$SEQUENCE")
           fi
           python3 ci/core/build.py "${args[@]}"
-          ls -l "$RUNNER_TEMP/sbtv-105"/*.tar.gz | wc -l
-          head -c 2000 "$RUNNER_TEMP/sbtv-105/manifest.json"
+          ls -l "$RUNNER_TEMP/sbtv-99"/*.tar.gz | wc -l
+          head -c 2000 "$RUNNER_TEMP/sbtv-99/manifest.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: sponsorblocktv-core-105-${{ github.sha }}
-          path: ${{ runner.temp }}/sbtv-105/
+          name: sponsorblocktv-core-99-${{ github.sha }}
+          path: ${{ runner.temp }}/sbtv-99/
           if-no-files-found: error
           retention-days: 14
 
   release:
-    needs: aggregate
-    if: github.event_name == 'workflow_dispatch' && github.event.inputs.publish == 'true'
+    needs: [plan, aggregate]
+    if: needs.plan.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -326,15 +343,15 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          name: sponsorblocktv-core-105-${{ github.sha }}
-          path: ${{ runner.temp }}/sbtv-105
+          name: sponsorblocktv-core-99-${{ github.sha }}
+          path: ${{ runner.temp }}/sbtv-99
       - name: Verify schema 2 manifest against final tarballs
         env:
-          RELEASE_TAG: ${{ github.event.inputs.release_tag }}
-          SEQUENCE: ${{ github.event.inputs.sequence }}
+          RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
+          SEQUENCE: ${{ needs.plan.outputs.sequence }}
         run: |
           set -euo pipefail
-          python3 ci/core/build.py --check-release "$RUNNER_TEMP/sbtv-105" \
+          python3 ci/core/build.py --check-release "$RUNNER_TEMP/sbtv-99" \
             --release-tag "$RELEASE_TAG" --sequence "$SEQUENCE"
       # Dedicated Ed25519 usign key: private half exists only as the
       # CORE_RELEASE_USIGN_PRIVATE_KEY Actions secret, is materialised
@@ -354,24 +371,24 @@ jobs:
           printf '%s\n' "$CORE_RELEASE_USIGN_PRIVATE_KEY" > "$key"
           unset CORE_RELEASE_USIGN_PRIVATE_KEY
           signify-openbsd -S -s "$key" \
-            -m "$RUNNER_TEMP/sbtv-105/manifest.json" \
-            -x "$RUNNER_TEMP/sbtv-105/manifest.sig"
+            -m "$RUNNER_TEMP/sbtv-99/manifest.json" \
+            -x "$RUNNER_TEMP/sbtv-99/manifest.sig"
           rm -f "$key"
           trap - EXIT
           signify-openbsd -V -p ci/core/core-release.pub \
-            -m "$RUNNER_TEMP/sbtv-105/manifest.json" \
-            -x "$RUNNER_TEMP/sbtv-105/manifest.sig"
+            -m "$RUNNER_TEMP/sbtv-99/manifest.json" \
+            -x "$RUNNER_TEMP/sbtv-99/manifest.sig"
           echo "manifest.sig verified against ci/core/core-release.pub"
-      - name: Collect 35 tarballs + manifest.json/.sig + SHA256SUMS
+      - name: Collect 33 tarballs + manifest.json/.sig + SHA256SUMS
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/release"
-          cp "$RUNNER_TEMP"/sbtv-105/sponsorblocktv-core-*.tar.gz \
-             "$RUNNER_TEMP/sbtv-105/manifest.json" \
-             "$RUNNER_TEMP/sbtv-105/manifest.sig" \
-             "$RUNNER_TEMP/sbtv-105/SHA256SUMS" "$RUNNER_TEMP/release/"
+          cp "$RUNNER_TEMP"/sbtv-99/sponsorblocktv-core-*.tar.gz \
+             "$RUNNER_TEMP/sbtv-99/manifest.json" \
+             "$RUNNER_TEMP/sbtv-99/manifest.sig" \
+             "$RUNNER_TEMP/sbtv-99/SHA256SUMS" "$RUNNER_TEMP/release/"
           count=$(ls "$RUNNER_TEMP/release" | wc -l)
-          [ "$count" -eq 38 ] || { echo "expected 38 release files, got $count" >&2; exit 1; }
+          [ "$count" -eq 36 ] || { echo "expected 36 release files, got $count" >&2; exit 1; }
           ls -l "$RUNNER_TEMP/release"
       # Provenance only: Sigstore attestation over manifest/signature/
       # checksums/tarballs. Backend activation trusts the usign
@@ -387,7 +404,7 @@ jobs:
       - name: Publish release draft, verify assets, publish or roll back
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.event.inputs.release_tag }}
+          RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
         run: |
           set -euo pipefail
           tag="$RELEASE_TAG"
@@ -411,14 +428,14 @@ jobs:
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" --draft \
             --title "SponsorBlockTV core $tag" \
-            --notes "Static musl + static OpenSSL 3.5.10, 35 OpenWrt arches x 3 binaries (105), source $GITHUB_SHA. Schema 2 manifest.json is signed with the dedicated Ed25519 usign key (manifest.sig; public key ci/core/core-release.pub in this repo) and assets carry a Sigstore build-provenance attestation. Init scripts must set OPENSSL_CONF=/dev/null." \
+            --notes "Static musl + static OpenSSL 3.5.10, 33/35 OpenWrt arches x 3 binaries (99); excluded deferred/known-failing armeb_xscale, arm_fa526, source $GITHUB_SHA. Schema 2 manifest.json is signed with the dedicated Ed25519 usign key (manifest.sig; public key ci/core/core-release.pub in this repo) and assets carry a Sigstore build-provenance attestation. Init scripts must set OPENSSL_CONF=/dev/null." \
             "$RUNNER_TEMP"/release/*
           expected=$(cd "$RUNNER_TEMP/release" && ls | sort)
           actual=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | sort)
           if [ "$expected" != "$actual" ]; then
             echo "asset mismatch" >&2; diff <(echo "$expected") <(echo "$actual") >&2 || true; exit 1
           fi
-          [ "$(echo "$actual" | wc -l)" -eq 38 ] || { echo "expected 38 assets" >&2; exit 1; }
+          [ "$(echo "$actual" | wc -l)" -eq 36 ] || { echo "expected 36 assets" >&2; exit 1; }
           trap - ERR
           gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest
 
