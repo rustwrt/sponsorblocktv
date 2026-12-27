@@ -414,6 +414,15 @@ def build_sysroot_sdk(entry, llvm_prefix, src_dir, sysroot, work, env, wrapper):
         shutil.copy2(found["libatomic.a"], sysroot / "usr/lib/libatomic.a")
     if "libgcc.a" in found:
         shutil.copy2(found["libgcc.a"], sysroot / "usr/lib/libgcc.a")
+    # SDK libatomic lacks __sync_* libcalls LLVM emits for ARMv4/v5;
+    # build ours (kuser cmpxchg spinlock) against the SDK musl.
+    obj = work / "libatomic.o"
+    run([str(wrapper), "-Os", "-ffunction-sections", "-fdata-sections",
+         "-fno-asynchronous-unwind-tables", "-fno-unwind-tables",
+         "-fno-builtin", "-c", str(ROOT / "ci/core/libatomic.c"),
+         "-o", str(obj)], env=env)
+    run([str(llvm_prefix / "bin/llvm-ar"), "rcs",
+         str(sysroot / "usr/lib/libatomic.a"), str(obj)], env=env)
     for lib in ("libunwind.a", "libatomic.a"):
         if not (sysroot / "usr/lib" / lib).is_file():
             fail(f"SDK toolchain did not provide {lib}")
