@@ -46,9 +46,9 @@ on:
   workflow_dispatch:
     inputs:
       scope:
-        description: 'full (33/35+aggregate), gate-only (11), mt7621-canary (mipsel_24kc test-only)'
+        description: 'full (33/35+aggregate+stable), gate-only (11)'
         type: choice
-        options: [full, gate-only, mt7621-canary, rest-only]
+        options: [full, gate-only]
         default: full
       publish:
         description: 'Publish a GitHub release from the aggregate'
@@ -80,7 +80,6 @@ jobs:
     outputs:
       gate: ${{ steps.plan.outputs.gate }}
       rest: ${{ steps.plan.outputs.rest }}
-      canary: ${{ steps.plan.outputs.canary }}
       revision: ${{ steps.plan.outputs.revision }}
       publish: ${{ steps.plan.outputs.publish }}
       release_tag: ${{ steps.plan.outputs.release_tag }}
@@ -134,7 +133,6 @@ jobs:
           set -euo pipefail
           gate=$(python3 ci/core/build.py --plan gate)
           rest=$(python3 ci/core/build.py --plan rest)
-          canary=$(python3 ci/core/build.py --plan canary)
           revision=0; publish=false; release_tag=""; sequence=0
           if { [ "$EVENT" = "push" ] && [ "$REF" = "refs/heads/main" ]; } || { [ "$PUBLISH_INPUT" = "true" ] && [ "$SCOPE" = "full" ]; }; then
             cfg=$(python3 ci/core/build.py --release-config)
@@ -164,7 +162,7 @@ jobs:
               echo "no current stable manifest; create stable v$version-r$revision sequence $sequence after 33/35 PASS"
             fi
           fi
-          printf 'gate=%s\nrest=%s\ncanary=%s\nrevision=%s\npublish=%s\nrelease_tag=%s\nsequence=%s\n' "$gate" "$rest" "$canary" "$revision" "$publish" "$release_tag" "$sequence" >> "$GITHUB_OUTPUT"
+          printf 'gate=%s\nrest=%s\nrevision=%s\npublish=%s\nrelease_tag=%s\nsequence=%s\n' "$gate" "$rest" "$revision" "$publish" "$release_tag" "$sequence" >> "$GITHUB_OUTPUT"
 
   gate:
     name: Gate ${{ matrix.arch }}
@@ -174,7 +172,7 @@ jobs:
     strategy:
       fail-fast: false
       max-parallel: 10
-      matrix: ${{ fromJSON((github.event.inputs.scope == 'mt7621-canary' || github.event.inputs.scope == 'rest-only') && needs.plan.outputs.canary || needs.plan.outputs.gate) }}
+      matrix: ${{ fromJSON(needs.plan.outputs.gate) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -238,7 +236,7 @@ jobs:
   build:
     name: Build ${{ matrix.arch }}
     needs: [plan, gate]
-    if: github.event_name != 'workflow_dispatch' || github.event.inputs.scope == 'full' || github.event.inputs.scope == 'rest-only'
+    if: github.event_name != 'workflow_dispatch' || github.event.inputs.scope == 'full'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
@@ -443,106 +441,3 @@ jobs:
             --title "SponsorBlockTV core stable"
           trap - ERR
           gh release view stable --repo "$GITHUB_REPOSITORY" --json tagName,isDraft,isPrerelease,url,assets --jq '{tagName,isDraft,isPrerelease,url,asset_count:(.assets|length)}'
-
-  canary-release:
-    # Signed TEST-ONLY MT7621 canary: prerelease, separate from stable.
-    # Never activatable as stable (no schema 2 manifest, no sequence);
-    # real-router/TV verification still required before stable.
-    name: MT7621 canary (test-only, signed)
-    needs: [plan, gate]
-    if: github.event_name == 'workflow_dispatch' && github.event.inputs.scope == 'mt7621-canary' && github.event.inputs.publish == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          name: sponsorblocktv-core-mipsel_24kc-${{ github.sha }}
-          path: ${{ runner.temp }}/canary
-      - name: Build test-only canary manifest
-        env:
-          RELEASE_TAG: ${{ github.event.inputs.release_tag }}
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP/canary"
-          ls -l
-          python3 - <<'PY'
-          import hashlib, json, os, pathlib
-          root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "canary"
-          identity = json.loads((root / "build-identity.json").read_text())
-          assert identity["arch"] == "mipsel_24kc", identity["arch"]
-          assert identity["static"] is True
-          manifest = {
-              "schema": "canary-test-only",
-              "channel": "canary",
-              "stable": False,
-              "test_only": True,
-              "arch": "mipsel_24kc",
-              "device_class": "MT7621",
-              "source_sha": identity["source_sha"],
-              "core_version": identity["core_version"],
-              "builder": identity.get("builder", "static"),
-              "smoke": identity.get("smoke", {}).get("status"),
-              "binaries": identity["binaries"],
-              "note": "QEMU smoke only; not verified on a real MT7621 router/TV; not stable, do not activate as stable.",
-          }
-          (root / "manifest-canary.json").write_text(json.dumps(manifest, indent=2) + "\n")
-          lines = []
-          for name in sorted(manifest["binaries"]):
-              lines.append(f"{manifest['binaries'][name]['sha256']}  {name}")
-          lines.append(f"{hashlib.sha256((root / 'manifest-canary.json').read_bytes()).hexdigest()}  manifest-canary.json")
-          (root / "SHA256SUMS").write_text("\n".join(lines) + "\n")
-          print(json.dumps(manifest, indent=2))
-          PY
-      - name: Sign canary manifest (usign Ed25519) and verify
-        env:
-          CORE_RELEASE_USIGN_PRIVATE_KEY: ${{ secrets.CORE_RELEASE_USIGN_PRIVATE_KEY }}
-        run: |
-          set -euo pipefail
-          [ -n "$CORE_RELEASE_USIGN_PRIVATE_KEY" ] || { echo "CORE_RELEASE_USIGN_PRIVATE_KEY secret is not set" >&2; exit 1; }
-          sudo apt-get update
-          sudo apt-get install -y signify-openbsd
-          key="$RUNNER_TEMP/core-release.sec"
-          trap 'rm -f "$key"' EXIT
-          umask 077
-          printf '%s\n' "$CORE_RELEASE_USIGN_PRIVATE_KEY" > "$key"
-          unset CORE_RELEASE_USIGN_PRIVATE_KEY
-          signify-openbsd -S -s "$key" \
-            -m "$RUNNER_TEMP/canary/manifest-canary.json" \
-            -x "$RUNNER_TEMP/canary/manifest-canary.sig"
-          rm -f "$key"
-          trap - EXIT
-          signify-openbsd -V -p ci/core/core-release.pub \
-            -m "$RUNNER_TEMP/canary/manifest-canary.json" \
-            -x "$RUNNER_TEMP/canary/manifest-canary.sig"
-          echo "manifest-canary.sig verified against ci/core/core-release.pub"
-      - name: Publish canary prerelease (test-only, not stable)
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.event.inputs.release_tag }}
-        run: |
-          set -euo pipefail
-          tag="$RELEASE_TAG"
-          if [ -z "$tag" ]; then
-            tag="canary-mt7621-$(date -u +%Y%m%d)-${GITHUB_SHA::7}"
-          fi
-          case "$tag" in
-            canary-*) ;;
-            *) echo "canary tag must start with canary- (never a stable core-v tag): $tag" >&2; exit 1 ;;
-          esac
-          cd "$RUNNER_TEMP/canary"
-          tar -czf "sponsorblocktv-core-mipsel_24kc-canary.tar.gz" \
-            sponsorblocktv-cast-bridge sponsorblocktv-engine sponsorblocktvctl \
-            build-identity.json manifest-canary.json manifest-canary.sig SHA256SUMS
-          gh release create "$tag" \
-            --repo "$GITHUB_REPOSITORY" \
-            --prerelease \
-            --title "MT7621 canary (test-only) $tag" \
-            --notes "TEST-ONLY signed canary for MT7621 (mipsel_24kc) from $GITHUB_SHA. QEMU smoke only, not verified on a real router/TV. Not stable; do not activate as stable." \
-            sponsorblocktv-core-mipsel_24kc-canary.tar.gz \
-            manifest-canary.json manifest-canary.sig SHA256SUMS
-          gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json tagName,isPrerelease,url

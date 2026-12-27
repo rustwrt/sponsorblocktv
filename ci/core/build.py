@@ -165,7 +165,7 @@ def validate(quiet=False):
             fail(f"{t['arch']}: non-deferred entry must be active")
     gate = {t["arch"] for t in targets if t["gate"]}
     if gate != GATE_ARCHES:
-        fail(f"gate must be the 11 active canary/hard arches (incl. MT7621 mipsel_24kc + x86_64), got {sorted(gate)}")
+        fail(f"gate must be the 11 active gate/hard arches (incl. MT7621 mipsel_24kc + x86_64), got {sorted(gate)}")
     llvm = {t["llvm_target"] for t in targets}
     if len(llvm) != 17:
         fail(f"expected 17 distinct llvm triples, got {len(llvm)}: {sorted(llvm)}")
@@ -215,10 +215,7 @@ def unsupported_arches(doc):
 
 def plan(subset):
     doc = validate(quiet=True)
-    if subset == "canary":
-        rows = [t for t in doc["targets"] if t["arch"] == "mipsel_24kc"]
-    else:
-        rows = [t for t in active_targets(doc) if t["gate"] == (subset == "gate")]
+    rows = [t for t in active_targets(doc) if t["gate"] == (subset == "gate")]
     print(json.dumps({"include": [{"arch": t["arch"]} for t in rows]}))
 
 
@@ -643,7 +640,7 @@ def verify_elf(entry, path):
 
 
 def smoke(entry, out_dir):
-    """qemu-user smoke for gate/canary arches. Smoke only: it does not
+    """qemu-user smoke for gate arches. Smoke only: it does not
     prove a real router, and the qemu cpu is the nearest model."""
     checks = [("sponsorblocktvctl", ["--json", "core-info"]),
               ("sponsorblocktv-cast-bridge", ["core-info"]),
@@ -1012,7 +1009,7 @@ def refresh_manifest(directory, output, sequence, issued_at=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--validate", action="store_true")
-    parser.add_argument("--plan", choices=["gate", "rest", "canary"])
+    parser.add_argument("--plan", choices=["gate", "rest"])
     parser.add_argument("--setup-toolchain", action="store_true")
     parser.add_argument("--build", metavar="ARCH")
     parser.add_argument("--aggregate", metavar="DIR")
