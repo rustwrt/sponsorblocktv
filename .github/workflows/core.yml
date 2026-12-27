@@ -208,7 +208,7 @@ jobs:
   build:
     name: Build ${{ matrix.arch }}
     needs: [plan, gate]
-    if: github.event_name != 'workflow_dispatch' || github.event.inputs.scope == 'full'
+    if: github.event_name != 'workflow_dispatch' || github.event.inputs.scope == 'full' || github.event.inputs.scope == 'rest-only'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
