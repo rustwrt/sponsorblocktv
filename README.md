@@ -87,19 +87,30 @@ CI (`.github/workflows/core.yml`) builds all 35 OpenWrt 25.12 architectures
   tests) must pass before the remaining 22
   architectures fan out,
 - the aggregate job requires exactly 105 binaries, verifies ELF
-  class/endian/machine/flags, no `PT_INTERP` and no `DT_NEEDED`, and emits
-  `manifest.json` + `SHA256SUMS`,
+  class/endian/machine/flags, no `PT_INTERP` and no `DT_NEEDED`, packs 35
+  deterministic per-arch tarballs and emits the schema 2 `manifest.json`
+  (channel/sequence/issued/expires ≤7d/release_tag/core_version/
+  build_revision/protocol_api/source_sha, per-arch archive + per-role
+  size/sha256) + `SHA256SUMS`. Unsigned CI manifests (channel `ci`,
+  sequence 0) must never be activated by the backend,
 - cache keys cover `build.py`, `matrix.json`, target JSONs, toolchain
   lock and `Cargo.lock`, so a build-logic change cannot reuse a stale
   sysroot/target cache,
-- release (manual dispatch only) packs 35 per-arch tarballs, signs
-  `manifest.json`/`SHA256SUMS`/tarballs with a Sigstore build-provenance
-  attestation (`gh attestation verify manifest.json --repo
-  rustwrt/sponsorblocktv-core`), creates a draft, verifies the exact
-  37 assets, then publishes; any failure deletes the draft and leaves
-  the previous release untouched, and an existing tag is never
-  overwritten. Provenance signing does not replace the offline
-  production key for the package feed,
+- release (manual dispatch only, `publish=true` + `release_tag`
+  `core-vX.Y.Z-rN` + monotonic `sequence`) compiles the tag revision into
+  core-info, re-verifies the schema 2 manifest against the final
+  tarballs, signs the exact `manifest.json` bytes with the dedicated
+  Ed25519 usign key whose private half exists only as the
+  `CORE_RELEASE_USIGN_PRIVATE_KEY` GitHub Actions secret (materialised
+  only in the release job, removed right after signing), verifies
+  `manifest.sig` against `ci/core/core-release.pub`
+  (fingerprint `dd28862a9cffb53e`; the backend packages that public key
+  at `/usr/share/sponsorblocktv/core-release.pub`), adds a Sigstore
+  build-provenance attestation as provenance only, creates a draft,
+  verifies the exact 38 assets, then publishes; any failure deletes the
+  draft and leaves the previous release untouched, and an existing tag
+  is never overwritten. A refreshed manifest needs a new sequence (and
+  a new tag once expired), never a replaced asset,
 - size profile: `opt-level = "z"`, fat LTO, stripped symbols.
 
 Static binaries run on OpenWrt 24.x and 25.x. The package init script must

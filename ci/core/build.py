@@ -9,9 +9,20 @@ self-built musl 1.2.5 sysroot and static OpenSSL 3.5.10
 Modes: --validate | --plan gate|rest | --setup-toolchain |
        --build ARCH --output DIR [--smoke] |
        --aggregate DIR --output DIR --source SHA
+           [--release-tag core-vX.Y.Z-rN --sequence N] |
+       --check-release DIR --release-tag TAG --sequence N |
+       --release-revision TAG
+
+Aggregate always emits the schema 2 manifest (35 per-arch tarballs,
+archive + per-role size/sha256). Only a manual release dispatch adds
+release_tag/sequence and signs the exact manifest.json bytes with the
+dedicated Ed25519 usign key (GitHub Actions secret, release job only);
+unsigned CI manifests (channel "ci", sequence 0) must not be activated.
 """
 import argparse
+import gzip
 import hashlib
+import io
 import json
 import os
 import re
@@ -28,6 +39,9 @@ ROOT = Path(__file__).resolve().parents[2]
 MATRIX_PATH = ROOT / "ci/core/matrix.json"
 LOCK_PATH = ROOT / "ci/core/toolchain.lock.json"
 BINARIES = ["sponsorblocktv-cast-bridge", "sponsorblocktv-engine", "sponsorblocktvctl"]
+PROTOCOL_API = 1  # keep in sync with src/identity.rs PROTOCOL_API
+RELEASE_TAG_RE = re.compile(r"^core-v(\d+\.\d+\.\d+)-r([1-9]\d*)$")
+MANIFEST_MAX_AGE = 7 * 86400
 EXPECTED_ARCHES = {
     "aarch64_cortex-a53", "aarch64_cortex-a72", "aarch64_cortex-a76",
     "aarch64_generic", "arm_arm1176jzf-s_vfp", "arm_arm926ej-s",
@@ -82,6 +96,31 @@ def lock():
 
 def lock_hash():
     return sha256_file(LOCK_PATH)
+
+
+def core_version():
+    text = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
+    match = re.search(r"(?m)^version\s*=\s*\"(\d+\.\d+\.\d+)\"", text)
+    if not match:
+        fail("cannot parse package version from Cargo.toml")
+    return match.group(1)
+
+
+def parse_release_tag(tag):
+    match = RELEASE_TAG_RE.match(tag or "")
+    if not match:
+        fail(f"release tag must be core-vX.Y.Z-rN, got {tag!r}")
+    version, revision = match.group(1), int(match.group(2))
+    if version != core_version():
+        fail(f"release tag version {version} != Cargo.toml {core_version()}")
+    return version, revision
+
+
+def build_revision_env():
+    raw = os.environ.get("SBTV_BUILD_REVISION", "0")
+    if not raw.isdigit() or str(int(raw)) != raw:
+        fail(f"SBTV_BUILD_REVISION must be a canonical integer, got {raw!r}")
+    return int(raw)
 
 
 def validate(quiet=False):
@@ -535,6 +574,7 @@ def build(arch, output, do_smoke):
         source_sha = out.stdout.strip()
     build_id = hashlib.sha256(
         f"{source_sha}:{arch}:{lock_hash()}".encode()).hexdigest()
+    revision = build_revision_env()
     try:
         epoch = subprocess.run(["git", "log", "-1", "--format=%ct"], cwd=ROOT,
                                capture_output=True, text=True).stdout.strip()
@@ -563,7 +603,7 @@ def build(arch, output, do_smoke):
         "RUSTFLAGS": " ".join(rustflags),
         "SBTV_BUILD_SOURCE_SHA": source_sha,
         "SBTV_BUILD_ID": build_id,
-        "SBTV_BUILD_REVISION": "0",
+        "SBTV_BUILD_REVISION": str(revision),
     }
     if epoch.isdigit():
         env["SOURCE_DATE_EPOCH"] = epoch
@@ -581,6 +621,8 @@ def build(arch, output, do_smoke):
     output.mkdir(parents=True)
     identity = {
         "schema": 1, "repository": "rustwrt/sponsorblocktv-core",
+        "core_version": core_version(), "build_revision": revision,
+        "protocol_api": PROTOCOL_API,
         "source_sha": source_sha, "arch": arch, "target": entry["target"],
         "llvm_target": entry["llvm_target"], "cpu": entry["cpu"],
         "rust_features": entry["rust_features"],
@@ -614,8 +656,43 @@ def build(arch, output, do_smoke):
     print(f"{arch}: 3 binaries, total {total} bytes -> {output}")
 
 
-def aggregate(root, output, source_sha):
+def write_tarball(path, arch, folder):
+    """Deterministic sponsorblocktv-core-<arch>.tar.gz: <arch>/<role>
+    x3 + <arch>/build-identity.json, uid/gid 0, mtime 0."""
+    with open(path, "wb") as raw:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw,
+                           compresslevel=9, mtime=0) as gz:
+            with tarfile.open(fileobj=gz, mode="w",
+                              format=tarfile.USTAR_FORMAT) as tar:
+                info = tarfile.TarInfo(f"{arch}/")
+                info.type, info.mode, info.mtime = tarfile.DIRTYPE, 0o755, 0
+                tar.addfile(info)
+                for name in BINARIES + ["build-identity.json"]:
+                    data = (folder / name).read_bytes()
+                    info = tarfile.TarInfo(f"{arch}/{name}")
+                    info.size, info.mtime = len(data), 0
+                    info.mode = 0o644 if name.endswith(".json") else 0o755
+                    info.uid = info.gid = 0
+                    info.uname = info.gname = ""
+                    tar.addfile(info, io.BytesIO(data))
+
+
+def aggregate(root, output, source_sha, release_tag="", sequence=0,
+              channel=None, issued_at=None):
     doc = validate()
+    if release_tag:
+        version, revision = parse_release_tag(release_tag)
+        if not isinstance(sequence, int) or sequence < 1:
+            fail("release aggregate needs --sequence >= 1 (monotonic)")
+        channel = channel or "stable"
+        if channel != "stable":
+            fail("release manifest channel must be stable")
+    else:
+        version, revision = core_version(), None
+        if sequence != 0:
+            fail("sequence is only valid with --release-tag")
+        channel = channel or "ci"
+    issued = int(time.time()) if issued_at is None else int(issued_at)
     root = Path(root)
     found = {}
     for child in sorted(root.iterdir()) if root.is_dir() else []:
@@ -636,17 +713,18 @@ def aggregate(root, output, source_sha):
     if set(found) != expected:
         fail(f"aggregate arch mismatch: missing {sorted(expected - set(found))}, "
              f"extra {sorted(set(found) - expected)}")
-    manifest = {"schema": 1, "repository": "rustwrt/sponsorblocktv-core",
-                "source_sha": source_sha, "toolchain_lock_sha256": lock_hash(),
-                "arch_count": 35, "binary_count": 105, "targets": {}}
-    sums = []
-    total = 0
+    sums, total, targets, revisions = [], 0, {}, set()
     for entry in doc["targets"]:
         arch = entry["arch"]
         folder = found[arch]
         identity = load_json(folder / "build-identity.json")
         if identity.get("arch") != arch or identity.get("source_sha") != source_sha:
             fail(f"{arch}: build-identity arch/source mismatch")
+        if identity.get("core_version") != version \
+                or identity.get("protocol_api") != PROTOCOL_API \
+                or not isinstance(identity.get("build_revision"), int):
+            fail(f"{arch}: build-identity version/protocol/revision mismatch")
+        revisions.add(identity["build_revision"])
         bins = {}
         for name in BINARIES:
             path = folder / name
@@ -663,13 +741,15 @@ def aggregate(root, output, source_sha):
         extra = {p.name for p in folder.iterdir()} - set(BINARIES) - {"build-identity.json"}
         if extra:
             fail(f"{arch}: unexpected files in artifact: {sorted(extra)}")
-        manifest["targets"][arch] = {
-            "target": entry["target"], "llvm_target": entry["llvm_target"],
-            "cpu": entry["cpu"], "binaries": bins,
-            "total_size": sum(b["size"] for b in bins.values())}
+        targets[arch] = {"binaries": bins}
     if len(sums) != 105:
         fail(f"aggregate must hold exactly 105 binaries, got {len(sums)}")
-    manifest["total_size"] = total
+    if len(revisions) != 1:
+        fail(f"build_revision differs across arches: {sorted(revisions)}")
+    built_revision = revisions.pop()
+    if revision is not None and built_revision != revision:
+        fail(f"binaries built with revision {built_revision}, "
+             f"release tag needs {revision}; rebuild, do not relabel")
     output = Path(output)
     shutil.rmtree(output, ignore_errors=True)
     output.mkdir(parents=True)
@@ -678,9 +758,82 @@ def aggregate(root, output, source_sha):
         dest.mkdir()
         for name in BINARIES + ["build-identity.json"]:
             shutil.copy2(folder / name, dest / name)
+        archive = output / f"sponsorblocktv-core-{arch}.tar.gz"
+        write_tarball(archive, arch, dest)
+        targets[arch] = {
+            "archive": {"name": archive.name, "size": archive.stat().st_size,
+                        "sha256": sha256_file(archive)},
+            "binaries": targets[arch]["binaries"]}
+    manifest = {
+        "schema": 2, "repository": "rustwrt/sponsorblocktv-core",
+        "channel": channel, "sequence": sequence,
+        "issued_at": issued, "expires_at": issued + MANIFEST_MAX_AGE,
+        "release_tag": release_tag, "core_version": version,
+        "build_revision": built_revision, "protocol_api": PROTOCOL_API,
+        "source_sha": source_sha, "arch_count": 35, "binary_count": 105,
+        "targets": {t["arch"]: targets[t["arch"]] for t in doc["targets"]}}
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     (output / "SHA256SUMS").write_text("\n".join(sorted(sums)) + "\n")
-    print(f"aggregate ok: 35 arch x 3 = 105 binaries, total {total} bytes")
+    print(f"aggregate ok: schema 2, channel {channel}, sequence {sequence}, "
+          f"tag {release_tag or '-'}, revision {built_revision}, "
+          f"35 arch x 3 = 105 binaries, total {total} bytes")
+
+
+def check_release(directory, release_tag, sequence, now=None):
+    """Re-verify a schema 2 release manifest against the tarballs in
+    directory before signing/publishing. Fails closed on any drift."""
+    version, revision = parse_release_tag(release_tag)
+    if not isinstance(sequence, int) or sequence < 1:
+        fail("check-release needs --sequence >= 1")
+    directory = Path(directory)
+    manifest = load_json(directory / "manifest.json")
+    fields = {"schema", "repository", "channel", "sequence", "issued_at",
+              "expires_at", "release_tag", "core_version", "build_revision",
+              "protocol_api", "source_sha", "arch_count", "binary_count",
+              "targets"}
+    if set(manifest) != fields:
+        fail(f"manifest fields mismatch: {sorted(set(manifest) ^ fields)}")
+    now = int(time.time()) if now is None else int(now)
+    expected = {"schema": 2, "repository": "rustwrt/sponsorblocktv-core",
+                "channel": "stable", "sequence": sequence,
+                "release_tag": release_tag, "core_version": version,
+                "build_revision": revision, "protocol_api": PROTOCOL_API,
+                "arch_count": 35, "binary_count": 105}
+    for key, value in expected.items():
+        if manifest.get(key) != value:
+            fail(f"manifest {key}={manifest.get(key)!r}, expected {value!r}")
+    if not re.fullmatch(r"[0-9a-f]{40}", manifest.get("source_sha", "")):
+        fail("manifest source_sha is not a 40-hex commit")
+    if not (0 < manifest["expires_at"] - manifest["issued_at"] <= MANIFEST_MAX_AGE):
+        fail("manifest validity window must be within 7 days")
+    if manifest["issued_at"] > now + 300 or manifest["expires_at"] <= now:
+        fail("manifest is not currently valid (issued/expires)")
+    doc = validate(quiet=True)
+    if set(manifest["targets"]) != {t["arch"] for t in doc["targets"]}:
+        fail("manifest targets are not exactly the 35 arches")
+    for arch, target in manifest["targets"].items():
+        archive = target.get("archive", {})
+        name = f"sponsorblocktv-core-{arch}.tar.gz"
+        path = directory / name
+        if archive.get("name") != name or not path.is_file() \
+                or archive.get("size") != path.stat().st_size \
+                or archive.get("sha256") != sha256_file(path):
+            fail(f"{arch}: archive name/size/sha256 mismatch")
+        if set(target.get("binaries", {})) != set(BINARIES):
+            fail(f"{arch}: binaries are not exactly the 3 roles")
+        with tarfile.open(path, "r:gz") as tar:
+            members = {m.name: m for m in tar.getmembers() if m.isfile()}
+            want = {f"{arch}/{n}" for n in BINARIES + ["build-identity.json"]}
+            if set(members) != want:
+                fail(f"{arch}: tarball members {sorted(members)} != {sorted(want)}")
+            for role in BINARIES:
+                data = tar.extractfile(members[f"{arch}/{role}"]).read()
+                record = target["binaries"][role]
+                if record.get("size") != len(data) or record.get("sha256") \
+                        != hashlib.sha256(data).hexdigest():
+                    fail(f"{arch} {role}: size/sha256 mismatch in tarball")
+    print(f"check-release ok: {release_tag} sequence {sequence}, "
+          f"35 tarballs / 105 binaries match manifest.json")
 
 
 def main():
@@ -693,6 +846,10 @@ def main():
     parser.add_argument("--output", metavar="DIR")
     parser.add_argument("--source", metavar="SHA")
     parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--release-tag", default="")
+    parser.add_argument("--sequence", type=int, default=0)
+    parser.add_argument("--check-release", metavar="DIR")
+    parser.add_argument("--release-revision", metavar="TAG")
     args = parser.parse_args()
     if args.validate:
         validate()
@@ -708,7 +865,12 @@ def main():
     elif args.aggregate:
         if not args.output or not args.source:
             fail("--aggregate needs --output and --source")
-        aggregate(args.aggregate, args.output, args.source)
+        aggregate(args.aggregate, args.output, args.source,
+                  release_tag=args.release_tag, sequence=args.sequence)
+    elif args.check_release:
+        check_release(args.check_release, args.release_tag, args.sequence)
+    elif args.release_revision:
+        print(parse_release_tag(args.release_revision)[1])
     else:
         parser.print_help()
         return 2

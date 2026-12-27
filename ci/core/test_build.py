@@ -87,31 +87,83 @@ class MatrixTest(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 build_arch.verify_elf(entry, path)
 
-    def test_aggregate_requires_105(self):
+    def make_artifacts(self, root, source, revision=1):
         doc = build_arch.validate(quiet=True)
+        for entry in doc["targets"]:
+            folder = root / f"sponsorblocktv-core-{entry['arch']}-{source}"
+            folder.mkdir(parents=True)
+            identity = {"arch": entry["arch"], "source_sha": source,
+                        "core_version": build_arch.core_version(),
+                        "build_revision": revision,
+                        "protocol_api": build_arch.PROTOCOL_API,
+                        "binaries": {}}
+            elf = entry["elf"]
+            for name in build_arch.BINARIES:
+                blob = fake_elf(elf["class"], elf["endian"], elf["machine"],
+                                elf["flags_value"])
+                (folder / name).write_bytes(blob)
+                identity["binaries"][name] = {
+                    "size": len(blob),
+                    "sha256": build_arch.hashlib.sha256(blob).hexdigest()}
+            (folder / "build-identity.json").write_text(json.dumps(identity))
+
+    def test_aggregate_requires_105(self):
         source = "1" * 40
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "artifacts"
-            for entry in doc["targets"]:
-                folder = root / f"sponsorblocktv-core-{entry['arch']}-{source}"
-                folder.mkdir(parents=True)
-                identity = {"arch": entry["arch"], "source_sha": source,
-                            "binaries": {}}
-                elf = entry["elf"]
-                for name in build_arch.BINARIES:
-                    blob = fake_elf(elf["class"], elf["endian"], elf["machine"],
-                                    elf["flags_value"])
-                    (folder / name).write_bytes(blob)
-                    identity["binaries"][name] = {
-                        "size": len(blob),
-                        "sha256": build_arch.hashlib.sha256(blob).hexdigest()}
-                (folder / "build-identity.json").write_text(json.dumps(identity))
+            root = Path(tmp) / "artifacts"; root.mkdir()
+            self.make_artifacts(root, source)
             out = Path(tmp) / "out"
             build_arch.aggregate(root, out, source)
             manifest = json.loads((out / "manifest.json").read_text())
+            self.assertEqual(manifest["schema"], 2)
+            self.assertEqual(manifest["channel"], "ci")
+            self.assertEqual(manifest["sequence"], 0)
             self.assertEqual(manifest["binary_count"], 105)
+            self.assertEqual(len(manifest["targets"]), 35)
             self.assertEqual(len((out / "SHA256SUMS").read_text().splitlines()), 105)
+            for arch, target in manifest["targets"].items():
+                archive = out / target["archive"]["name"]
+                self.assertEqual(target["archive"]["name"],
+                                 f"sponsorblocktv-core-{arch}.tar.gz")
+                self.assertEqual(target["archive"]["size"], archive.stat().st_size)
+                self.assertEqual(target["archive"]["sha256"],
+                                 build_arch.sha256_file(archive))
+                self.assertEqual(set(target["binaries"]), set(build_arch.BINARIES))
 
+    def test_aggregate_release_schema2_and_check(self):
+        source = "2" * 40
+        tag = f"core-v{build_arch.core_version()}-r1"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "artifacts"; root.mkdir()
+            self.make_artifacts(root, source, revision=1)
+            out = Path(tmp) / "out"
+            build_arch.aggregate(root, out, source, release_tag=tag,
+                                 sequence=1, issued_at=1800000000)
+            manifest = json.loads((out / "manifest.json").read_text())
+            self.assertEqual(
+                {k: manifest[k] for k in ("schema", "channel", "sequence",
+                 "release_tag", "build_revision", "protocol_api",
+                 "arch_count", "binary_count")},
+                {"schema": 2, "channel": "stable", "sequence": 1,
+                 "release_tag": tag, "build_revision": 1, "protocol_api": 1,
+                 "arch_count": 35, "binary_count": 105})
+            self.assertEqual(manifest["expires_at"] - manifest["issued_at"],
+                             7 * 86400)
+            build_arch.check_release(out, tag, 1, now=1800000100)
+            with self.assertRaises(SystemExit):  # wrong sequence
+                build_arch.check_release(out, tag, 2, now=1800000100)
+            with self.assertRaises(SystemExit):  # expired
+                build_arch.check_release(out, tag, 1, now=1800604801)
+
+    def test_aggregate_release_revision_mismatch_rejected(self):
+        source = "3" * 40
+        tag = f"core-v{build_arch.core_version()}-r2"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "artifacts"; root.mkdir()
+            self.make_artifacts(root, source, revision=1)
+            with self.assertRaises(SystemExit):
+                build_arch.aggregate(root, Path(tmp) / "out", source,
+                                     release_tag=tag, sequence=1)
 
 if __name__ == "__main__":
     unittest.main()
