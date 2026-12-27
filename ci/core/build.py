@@ -229,36 +229,27 @@ def setup_toolchain():
     if f"LLVM version: {lk['rust']['llvm_version']}" not in out.stdout:
         fail("rustc LLVM version does not match toolchain.lock.json")
     # LLVM clang/lld subset (full tarball is >1GB; only driver + tools).
+    # The .tar.zst frame uses a long window: stream through zstd --long.
     if not (llvm_prefix / "bin/clang").is_file():
         archive = download(lk["llvm"]["url"], lk["llvm"]["sha256"],
                            src_dir / Path(lk["llvm"]["url"]).name)
         shutil.rmtree(llvm_prefix, ignore_errors=True)
         llvm_prefix.mkdir(parents=True)
-        listing = subprocess.run(["tar", "--zstd", "-tf", str(archive)],
-                                 capture_output=True, text=True)
-        if listing.returncode != 0:
-            fail(f"cannot list llvm archive: {listing.stderr[:500]}")
-        entries = listing.stdout.splitlines()
-        clang_entry = next((e for e in entries
-                            if e.rstrip("/").endswith("bin/clang")), None)
-        if clang_entry is None:
-            fail(f"llvm archive has no bin/clang; first entries: {entries[:20]}")
-        prefix = clang_entry[: -len("bin/clang")]
-        strip = prefix.rstrip("/").count("/") + 1 if prefix.strip("/") else 0
-        print(f"llvm archive prefix={prefix!r} strip={strip}")
-        wanted = ["bin/clang", "bin/clang-23", "bin/clang++", "bin/ld.lld",
-                  "bin/lld", "bin/llvm-ar", "bin/llvm-ranlib",
-                  "bin/llvm-strip", "bin/llvm-objcopy"]
-        patterns = [prefix + w for w in wanted
-                    if prefix + w in entries]
-        patterns += [prefix + "lib/clang/*", prefix + "lib/libLLVM*",
-                     prefix + "lib/libclang*", prefix + "lib/liblld*"]
+        patterns = ["*/bin/clang", "*/bin/clang-23", "*/bin/clang++",
+                    "*/bin/ld.lld", "*/bin/lld", "*/bin/llvm-ar",
+                    "*/bin/llvm-ranlib", "*/bin/llvm-strip",
+                    "*/bin/llvm-objcopy", "*/lib/clang/*",
+                    "*/lib/libLLVM*", "*/lib/libclang*", "*/lib/liblld*"]
+        zstd = subprocess.Popen(["zstd", "-dc", "--long=31", str(archive)],
+                                stdout=subprocess.PIPE)
         proc = subprocess.run(
-            ["tar", "--zstd", "--wildcards", f"--strip-components={strip}",
-             "-xf", str(archive), "-C", str(llvm_prefix), *patterns],
-            capture_output=True, text=True)
-        if proc.returncode != 0:
+            ["tar", "--wildcards", "--strip-components=1",
+             "-xf", "-", "-C", str(llvm_prefix), *patterns],
+            stdin=zstd.stdout, capture_output=True, text=True)
+        zstd.wait()
+        if proc.returncode != 0 or zstd.returncode != 0:
             print(proc.stdout[-2000:], proc.stderr[-2000:], file=sys.stderr)
+            fail(f"llvm extraction failed tar={proc.returncode} zstd={zstd.returncode}")
         for tool in ("clang", "ld.lld", "llvm-ar", "llvm-ranlib"):
             if not (llvm_prefix / "bin" / tool).exists():
                 fail(f"llvm subset extraction missing bin/{tool}")
