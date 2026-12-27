@@ -71,3 +71,20 @@ int __gcc_personality_v0(int version, int actions, unsigned long cls,
   (void)version; (void)actions; (void)cls; (void)exc; (void)ctx;
   return _URC_CONTINUE_UNWIND;
 }
+
+/* ARM EABI unwind helpers referenced by std on arm targets. */
+int _Unwind_VRS_Get(void *ctx, int regclass, unsigned regno, int repr,
+                    void *value) {
+  (void)ctx; (void)regclass; (void)regno; (void)repr; (void)value;
+  return -1;
+}
+int _Unwind_VRS_Set(void *ctx, int regclass, unsigned regno, int repr,
+                    void *value) {
+  (void)ctx; (void)regclass; (void)regno; (void)repr; (void)value;
+  return -1;
+}
+int _Unwind_VRS_Pop(void *ctx, int regclass, unsigned discriminator,
+                    void *value) {
+  (void)ctx; (void)regclass; (void)discriminator; (void)value;
+  return -1;
+}
