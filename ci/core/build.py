@@ -14,6 +14,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -50,7 +51,7 @@ OPENSSL_NO = [
     "no-shared", "no-module", "no-engine", "no-dso", "no-tests",
     "no-ssl3", "no-tls1", "no-tls1_1", "no-dtls", "no-psk", "no-srp",
     "no-comp", "no-ocsp", "no-cms", "no-ts", "no-ct", "no-legacy",
-    "no-deprecated",
+    "no-deprecated", "no-secure-memory",
 ]
 
 
@@ -330,6 +331,14 @@ def build_sysroot(entry, llvm_prefix, src_dir, sysroot):
     musl_archive = src_dir / Path(lk["musl"]["url"]).name
     extract_tar(musl_archive, work)
     musl_src = find_one(work, "musl-*")
+    if entry["arch"] == "arm_fa526":
+        # FA526 is ARMv4 without Thumb/BX; musl arm asm returns via bx.
+        for asm in musl_src.rglob("*.s"):
+            text = asm.read_text()
+            fixed = re.sub(r"\bbx\s+(r\d+|lr)\b", r"mov pc, \1", text)
+            if fixed != text:
+                asm.write_text(fixed)
+                print(f"fa526 bx fix: {asm.relative_to(musl_src)}")
     run(["./configure", f"--target={entry['gnu_tuple']}",
          f"--prefix={sysroot}/usr", "--disable-shared"],
         env={**env, "CFLAGS": "-Os -ffunction-sections -fdata-sections"},
