@@ -904,10 +904,7 @@
       "gnu_tuple": "riscv64-linux-musl",
       "cpu": "generic-rv64",
       "rust_features": "+m,+a,+f,+d,+c",
-      "clang_flags": [
-        "-march=rv64gc",
-        "-mabi=lp64d"
-      ],
+      "clang_flags": [],
       "openssl_target": "linux64-riscv64",
       "openssl_no_asm": false,
       "openssl_cflags": [],
