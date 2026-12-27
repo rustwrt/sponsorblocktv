@@ -37,7 +37,14 @@ pub fn info(binary: &str, capabilities: &[&str]) -> Value {
             "raw_values":false,
             "premium_dismiss":false,
         })}else{Value::Null},
-        "connection_states":if engine_side{json!(["connected","checking","reconnecting","offline","auth_error"])}else{json!([])},
+        // Strict two-state contract, legacy RPC and API v1 alike:
+        // "connected" only on validated receiver evidence, every
+        // other situation is "disconnected". Why/how long until the
+        // next attempt lives in the separate fields below, never in
+        // a third connection value.
+        "connection_states":if engine_side{json!(["connected","disconnected"])}else{json!([])},
+        "connection_reasons":if engine_side{json!([Value::Null,"offline","auth_error","network_error"])}else{json!([])},
+        "connection_retry_fields":if engine_side{json!(["connection_reason","retry_count","retry_in_ms"])}else{json!([])},
     })
 }
 pub fn engine_info() -> Value {

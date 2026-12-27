@@ -72,10 +72,14 @@ impl Session {
             "S" => self.gsession = e[1][1].as_str().ok_or("session")?.into(),
             "loungeScreenDisconnected" => {
                 drop(self.debug_reader.take());
+                // TV off / receiver gone: disconnected at once, not
+                // only when the outer retry loop gets around to it.
+                p.disconnect("offline");
                 return Err(disconnect_category(e[1][1]["reason"].as_str()).into());
             }
             "stop" => {
                 drop(self.debug_reader.take());
+                p.disconnect("offline");
                 return Err("offline:stop".into());
             }
             name => {
@@ -92,6 +96,7 @@ impl Session {
                 // video) is connected, not disconnected.
                 if name == "loungeStatus" && screen_was_here && !p.screen_here() {
                     drop(self.debug_reader.take());
+                    p.disconnect("offline");
                     return Err("screen_missing".into());
                 }
                 if p.debug_confirmed(name, &e[1][1]) {
@@ -524,11 +529,67 @@ fn session(p: &mut Player, commands: &mpsc::Receiver<Value>, mut s: Session) -> 
         std::hint::black_box(&reader);
     }
 }
+struct RetryPlan {
+    reason: &'static str,
+    wait_ms: u64,
+    retry_count: u32,
+    clear_token: bool,
+    direct_bind: bool,
+}
+/// Map a session failure to the separate reason/retry fields. The
+/// connection value itself is always "disconnected" here; backoff
+/// timing and token/direct-bind recovery keep their previous rules.
+fn retry_plan(
+    error: &str,
+    was_connected: bool,
+    urgent_refresh: bool,
+    failures: &mut u32,
+    offline_count: &mut u32,
+    retry_count: &mut u32,
+) -> RetryPlan {
+    if was_connected {
+        *failures = 0;
+        *offline_count = 0;
+        *retry_count = 0;
+    }
+    let mut clear_token = false;
+    let mut direct_bind = false;
+    let reason = match error {
+        "offline" | "offline:compromisedReceiver" | "offline:screenDisconnected"
+        | "offline:stop" | "screen_missing" => "offline",
+        "auth" | "HTTP 401" | "HTTP 403" => {
+            clear_token = true;
+            "auth_error"
+        }
+        "stale" | "stream" | "HTTP 400" => {
+            if *failures == 0 {
+                direct_bind = true;
+            } else if *failures == 1 {
+                clear_token = true;
+            }
+            "network_error"
+        }
+        _ => "network_error",
+    };
+    *retry_count = retry_count.saturating_add(1);
+    let wait_ms = if urgent_refresh {
+        0
+    } else if reason == "offline" {
+        *failures = 0;
+        *offline_count = offline_count.saturating_add(1);
+        if *offline_count <= 30 { 1000 } else { 2000 }
+    } else {
+        *failures = (*failures + 1).min(6);
+        (200u64 << (*failures - 1)).min(1500)
+    };
+    RetryPlan { reason, wait_ms, retry_count: *retry_count, clear_token, direct_bind }
+}
 pub fn run(p: &mut Player, commands: mpsc::Receiver<Value>, screen: String, controller: String) {
     let mut renewed = Instant::now();
     let mut token = String::new();
     let mut failures = 0u32;
     let mut offline_count = 0u32;
+    let mut retry_count = 0u32;
     let mut direct_bind = false;
     let mut last_error = String::new();
     let mut last_refresh: Option<Instant> = None;
@@ -546,7 +607,7 @@ pub fn run(p: &mut Player, commands: mpsc::Receiver<Value>, screen: String, cont
                 }
                 return Err("offline".into());
             }
-            p.reset("checking");
+            p.reset();
             let s = bind(p, &controller, &token)?;
             p.last = Instant::now();
             session(p, &commands, s)
@@ -558,42 +619,25 @@ pub fn run(p: &mut Player, commands: mpsc::Receiver<Value>, screen: String, cont
             last_refresh = Some(Instant::now());
             direct_bind = true;
         }
-        if p.connected() {
-            failures = 0;
-            offline_count = 0;
+        let plan = retry_plan(
+            &error,
+            p.connected(),
+            urgent_refresh,
+            &mut failures,
+            &mut offline_count,
+            &mut retry_count,
+        );
+        if plan.clear_token {
+            token.clear();
         }
-        let state = match error.as_str() {
-            "offline" | "offline:compromisedReceiver" | "offline:screenDisconnected" | "offline:stop" => "offline",
-            "auth" | "HTTP 401" | "HTTP 403" => {
-                token.clear();
-                "auth_error"
-            }
-            "stale" | "stream" | "HTTP 400" => {
-                if failures == 0 {
-                    direct_bind = true
-                } else if failures == 1 {
-                    token.clear();
-                }
-                "reconnecting"
-            }
-            _ => "reconnecting",
-        };
-        p.reset(state);
+        if plan.direct_bind {
+            direct_bind = true;
+        }
+        // Disconnected immediately, with reason/counter/timer apart.
+        p.reset();
+        p.set_retry(plan.retry_count, plan.wait_ms, plan.reason);
         while commands.try_recv().is_ok() {}
-        let wait = if urgent_refresh {
-            0
-        } else if state == "offline" {
-            failures = 0;
-            offline_count = offline_count.saturating_add(1);
-            if offline_count <= 30 {
-                1000
-            } else {
-                2000
-            }
-        } else {
-            failures = (failures + 1).min(6);
-            (200u64 << (failures - 1)).min(1500)
-        };
+        let wait = plan.wait_ms;
         let category = match error.as_str() {
             "auth" | "stale" | "stream" | "screen_missing" | "bind" | "connect" | "TLS handshake" | "offline"
             | "offline:compromisedReceiver" | "offline:screenDisconnected" | "offline:stop" => {
@@ -602,9 +646,12 @@ pub fn run(p: &mut Player, commands: mpsc::Receiver<Value>, screen: String, cont
             _ if error.starts_with("HTTP ") && error.len() == 8 => error.as_str(),
             _ => "transport",
         };
-        if (state != "offline" && (failures <= 3 || last_error != category))
+        if (plan.reason != "offline" && (failures <= 3 || last_error != category))
             || (category.starts_with("offline:") && last_error != category) {
-            eprintln!("Lounge {state} ({category}), retry in {wait} ms");
+            eprintln!(
+                "Lounge disconnected ({category}), retry {} in {wait} ms",
+                plan.retry_count
+            );
         }
         last_error = category.to_owned();
         thread::sleep(Duration::from_millis(wait));
@@ -634,11 +681,13 @@ fn resume_and_disconnect() -> Result<()> {
     assert!(p.connected());
     assert_eq!(s.apply(json!([3, ["loungeScreenDisconnected",{"reason":"compromisedReceiver"}]]), &mut p)
         .unwrap_err().to_string(), "offline:compromisedReceiver");
+    // TV off: disconnected immediately, reason separate, no secret.
+    assert!(!p.connected());
     assert_eq!(s.apply(json!([4, ["loungeScreenDisconnected",{"reason":"untrusted-secret-fixture"}]]), &mut p)
         .unwrap_err().to_string(), "offline:screenDisconnected");
     assert_eq!(s.apply(json!([5, ["stop"]]), &mut p)
         .unwrap_err().to_string(), "offline:stop");
-    p.reset("offline");
+    p.reset();
     assert!(!p.connected());
     Ok(())
 }
@@ -646,7 +695,7 @@ fn resume_and_disconnect() -> Result<()> {
 #[test]
 fn full_roster_screen_loss_is_immediate_but_initial_or_bad_roster_is_not() -> Result<()> {
     let mut p = Player::new(Arc::new(Mutex::new(json!({}))), PathBuf::from("/nonexistent/test"), json!({}), 0.)?;
-    p.reset("checking");
+    p.reset();
     let mut s = Session { debug_reader: None, sid: "a".into(), gsession: "b".into(), aid: 0, rid: 1, offset: 1, token: "dummy".into(), name: "test".into() };
     let event = |n, devices| json!([n, ["loungeStatus", {"devices": devices}]]);
     s.apply(event(1, json!([])), &mut p)?;
@@ -671,7 +720,8 @@ fn full_roster_screen_loss_is_immediate_but_initial_or_bad_roster_is_not() -> Re
         "screen_missing"
     );
     assert!(!p.screen_here());
-    p.reset("reconnecting");
+    assert!(!p.connected());
+    p.reset();
     assert!(!p.connected());
     Ok(())
 }
@@ -755,6 +805,7 @@ pub mod fixture {
         let (_tx, rx) = mpsc::sync_channel(1);
         let s = bind(&mut p, "test", "fixture")?;
         assert_eq!(session(&mut p, &rx, s).unwrap_err().to_string(), "offline:screenDisconnected");
+        assert!(!p.connected());
         assert_eq!(READS.load(Ordering::SeqCst), 2);
         assert_eq!(SKIPS.load(Ordering::SeqCst), 1);
         assert!(!p.in_ad());
@@ -770,7 +821,7 @@ fn no_screen_then_join() -> Result<()> {
         json!({}),
         0.,
     )?;
-    p.reset("checking");
+    p.reset();
     p.event(
         "loungeStatus",
         &json!({"devices":[{"type":"REMOTE_CONTROL"}]}),
@@ -790,6 +841,38 @@ fn no_screen_then_join() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn retry_plan_keeps_reason_counter_and_timer_separate() {
+    let (mut f, mut o, mut r) = (0, 0, 0);
+    // TV off from a proven connection: first retry, 1 s, then 2 s
+    // after 30 offline attempts; counter keeps counting.
+    let plan = retry_plan("offline:screenDisconnected", true, false, &mut f, &mut o, &mut r);
+    assert_eq!((plan.reason, plan.wait_ms, plan.retry_count), ("offline", 1000, 1));
+    for _ in 0..29 {
+        retry_plan("offline", false, false, &mut f, &mut o, &mut r);
+    }
+    let plan = retry_plan("offline", false, false, &mut f, &mut o, &mut r);
+    assert_eq!((plan.reason, plan.wait_ms, plan.retry_count), ("offline", 2000, 31));
+    assert_eq!(retry_plan("screen_missing", false, false, &mut f, &mut o, &mut r).reason, "offline");
+    // Auth: sanitized reason, token cleared, exponential backoff.
+    let (mut f, mut o, mut r) = (0, 0, 0);
+    let plan = retry_plan("HTTP 401", true, false, &mut f, &mut o, &mut r);
+    assert_eq!((plan.reason, plan.wait_ms, plan.retry_count, plan.clear_token),
+               ("auth_error", 200, 1, true));
+    let plan = retry_plan("auth", false, false, &mut f, &mut o, &mut r);
+    assert_eq!((plan.wait_ms, plan.retry_count), (400, 2));
+    // Urgent refresh: due now, backoff counter untouched.
+    let plan = retry_plan("HTTP 401", true, true, &mut f, &mut o, &mut r);
+    assert_eq!((plan.wait_ms, plan.retry_count), (0, 1));
+    assert_eq!(f, 0);
+    // Stale stream recovery order is unchanged.
+    let (mut f, mut o, mut r) = (0, 0, 0);
+    assert!(retry_plan("stale", false, false, &mut f, &mut o, &mut r).direct_bind);
+    assert!(retry_plan("stream", false, false, &mut f, &mut o, &mut r).clear_token);
+    // Unknown failures never leak their text into the reason.
+    let plan = retry_plan("secret-token-fixture", false, false, &mut f, &mut o, &mut r);
+    assert_eq!(plan.reason, "network_error");
+}
 #[test]
 fn urgent_control_only_after_probe_written() {
     let mut gate = Gate {

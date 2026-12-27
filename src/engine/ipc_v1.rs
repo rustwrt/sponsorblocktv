@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Additive, one-request local API. Legacy RPC retains its existing shape.
-use super::{valid, save, synchronize_audio_policy, player, Device};
+use super::{valid, save, synchronize_audio_policy, normalize_connection, player, Device};
 use rustwrt_cast_core::identity;
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{json, Map, Value};
@@ -228,14 +228,17 @@ impl Server {
     }
     fn snapshot(&self,s:&Value)->Value {
         // Never return arbitrary future/internal state fields (e.g. a credential).
-        const PUBLIC:&[&str]=&["id","name","config_section","connection","playback","position","duration",
+        const PUBLIC:&[&str]=&["id","name","config_section","connection","connection_reason","retry_count","retry_in_ms","playback","position","duration",
             "position_known","seek_start","seek_end","video_id","title","author","volume","muted","mute_known",
             "has_next","has_previous","queue","queue_complete","up_next","autoplay","quality","speed",
             "ad_active","ad_can_skip","ad_skip_pending","ad_position","ad_duration","ad_skip_at","ad_skip_in",
             "ad_skip_estimated","ad_skippable","auto_seek_pending","command_pending","command_status",
             "command_action","controller_count","policy_ready"];
+        // Same strict two-state rule as legacy RPC, even if an
+        // internal writer ever stored something else.
+        let mut normalized=s.clone();normalize_connection(&mut normalized);
         let mut out=Map::new();
-        for k in PUBLIC {if let Some(v)=s.get(*k){out.insert((*k).into(),v.clone());}}
+        for k in PUBLIC {if let Some(v)=normalized.get(*k){out.insert((*k).into(),v.clone());}}
         out.insert("policy_overrides".into(),policies(s));
         for key in ["segment_stats","lifetime_stats"]{
             if let Some(v)=s.get(key){
@@ -315,6 +318,40 @@ mod tests {
         assert_eq!(srv.dispatch(&devices,request("bad id","health",json!({})))["error"]["code"],"INVALID_ARGUMENT");
         assert_eq!(srv.dispatch(&devices,request("d","device.show",json!({"id":"unknown"})))["error"]["code"],"NOT_FOUND");
         let h=srv.dispatch(&devices,request("h","health",json!({})));assert_eq!(h["result"]["core"]["protocol_api"],1);
+        assert_eq!(h["result"]["core"]["connection_states"],json!(["connected","disconnected"]));
+        assert_eq!(h["result"]["core"]["connection_reasons"],json!([null,"offline","auth_error","network_error"]));
+        assert_eq!(h["result"]["core"]["connection_retry_fields"],json!(["connection_reason","retry_count","retry_in_ms"]));
+    }
+    #[test]
+    fn v1_snapshot_is_strictly_two_state_with_retry_fields(){
+        let(d,_)=fixture();let devices=[d];let mut srv=Server::with_epoch("epoch".into());
+        // Every legacy/internal transitional value normalizes away.
+        for old in ["connecting","checking","reconnecting","offline","auth_error"] {
+            {let mut s=devices[0].state.lock().unwrap();
+             s["connection"]=json!(old);s["connection_reason"]=json!("offline");
+             s["retry_count"]=json!(2);s["retry_in_ms"]=json!(1000);}
+            let status=srv.dispatch(&devices,request("s","status",json!({})));
+            let device=&status["result"]["devices"][0];
+            assert_eq!(device["connection"],"disconnected","{old}");
+            assert_eq!(device["connection_reason"],"offline");
+            assert_eq!(device["retry_count"],2);
+            assert_eq!(device["retry_in_ms"],1000);
+            assert!(device.get("access_token").is_none());
+            let show=srv.dispatch(&devices,request("d","device.show",json!({"id":"dev"})));
+            assert_eq!(show["result"]["device"]["connection"],"disconnected","{old}");
+            let control=srv.dispatch(&devices,request("c","playback.control",json!({"id":"dev","action":"next"})));
+            assert_eq!(control["error"]["code"],"OFFLINE","{old}");
+        }
+        // Connected clears reason/retry in the snapshot too.
+        {let mut s=devices[0].state.lock().unwrap();s["connection"]=json!("connected");}
+        let status=srv.dispatch(&devices,request("s2","status",json!({})));
+        let device=&status["result"]["devices"][0];
+        assert_eq!(device["connection"],"connected");
+        assert!(device["connection_reason"].is_null());
+        assert_eq!(device["retry_count"],0);
+        assert!(device["retry_in_ms"].is_null());
+        // Auto Mute policy contract is untouched by the state change.
+        assert_eq!(device["policy_overrides"]["controller_mode"],"standard");
     }
     #[test]
     fn replay_conflict_command_history_and_v0_transition(){

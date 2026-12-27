@@ -37,11 +37,19 @@ Methods: `health`, `status`, `device.list`, `device.show`, `policy.get`,
 `policy.set`, `debug.events.start|read|stop`, `playback.control`,
 `command.status`. `health` reports the IPC limits (request/response
 bytes, replay window, debug caps) so the backend can negotiate instead
-of guessing. Connection state is evidence-based: only a well-formed
-receiver event (idle state `-1` counts) marks a TV `connected`; a full
-roster removing the confirmed screen, `loungeScreenDisconnected` or
-`stop` drops it to `reconnecting`/`offline`, and malformed/unknown
-events never refresh liveness.
+of guessing. Connection is strictly two-state in legacy RPC, API v1
+and the CLI: `connection` is only `connected` or `disconnected`.
+It is evidence-based: only a well-formed receiver event (idle state
+`-1` counts) marks a TV `connected`; initial/unproven, a full roster
+removing the confirmed screen, `loungeScreenDisconnected`, `stop`,
+stream loss/expiry, offline and auth failures are all `disconnected`,
+and malformed/unknown events never refresh liveness. The detail is
+separate, never a third state: `connection_reason`
+(`null`|`offline`|`auth_error`|`network_error`, `null` when
+connected), `retry_count` (consecutive attempts since the last proven
+connection) and `retry_in_ms` (scheduled delay, `0` when an attempt
+is due, `null` when connected). `core-info` advertises exactly the
+two states plus these reason/retry fields.
 
 ## Auto Mute
 

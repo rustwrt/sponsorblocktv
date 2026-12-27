@@ -146,10 +146,28 @@ struct Device {
     tx: mpsc::SyncSender<Value>,
     policy: PathBuf,
 }
+/// Strict two-state normalization for every public snapshot, legacy
+/// and v1: only proven "connected" survives, anything else (initial,
+/// retrying, offline, auth, unknown) is "disconnected", with the
+/// reason/retry detail kept in their own sanitized fields.
+pub fn normalize_connection(s: &mut Value) {
+    if s["connection"] != "connected" {
+        s["connection"] = json!("disconnected");
+        if !matches!(s["connection_reason"].as_str(), Some("offline" | "auth_error" | "network_error")) {
+            s["connection_reason"] = Value::Null;
+        }
+        if s["retry_count"].as_u64().is_none() { s["retry_count"] = json!(0); }
+        if s["retry_in_ms"].as_u64().is_none() { s["retry_in_ms"] = json!(0); }
+    } else {
+        s["connection_reason"] = Value::Null;
+        s["retry_count"] = json!(0);
+        s["retry_in_ms"] = Value::Null;
+    }
+}
 fn rpc(devices: &[Device], mut req: Value, server: &mut ipc_v1::Server) -> Result<Value> {
     if req["method"] == "status" {
         return Ok(
-            json!({"devices":devices.iter().map(|d|{let mut snapshot=d.state.lock().unwrap().clone();if let Some(o)=snapshot.as_object_mut(){o.remove("_command_ticket");}snapshot}).collect::<Vec<_>>() }),
+            json!({"devices":devices.iter().map(|d|{let mut snapshot=d.state.lock().unwrap().clone();if let Some(o)=snapshot.as_object_mut(){o.remove("_command_ticket");}normalize_connection(&mut snapshot);snapshot}).collect::<Vec<_>>() }),
         );
     }
     for d in devices {
@@ -338,7 +356,7 @@ fn run() -> Result<()> {
         let p = policy(&cfg, d, &path)?;
         let stats = dir.join(format!("tv-stats-{id}.json"));
         let state = Arc::new(Mutex::new(
-            json!({"id":id,"name":d["name"],"config_section":d["config_section"],"connection":"connecting","policy_overrides":p,"policy_ready":true,"command_pending":false,"segments":[],"queue_requests":[],"controllers":[],"controller_changes":[],"volume":-1,"playback":-2}),
+            json!({"id":id,"name":d["name"],"config_section":d["config_section"],"connection":"disconnected","connection_reason":null,"retry_count":0,"retry_in_ms":0,"policy_overrides":p,"policy_ready":true,"command_pending":false,"segments":[],"queue_requests":[],"controllers":[],"controller_changes":[],"volume":-1,"playback":-2}),
         ));
         let (tx, rx) = mpsc::sync_channel(1);
         devices.push(Device {
@@ -400,6 +418,40 @@ mod api_tests {
         assert_eq!(request(&devices, req.clone())?["accepted"], true);
         assert!(request(&devices, req)?["error"].is_string());
         assert_eq!(rx.try_recv()?["action"], "next");
+        Ok(())
+    }
+    #[test]
+    fn legacy_status_is_strictly_two_state() -> Result<()> {
+        for old in ["connecting", "checking", "reconnecting", "offline", "auth_error", "junk"] {
+            let mut s = json!({"connection": old, "connection_reason": "secret",
+                               "retry_count": "x", "retry_in_ms": -1});
+            normalize_connection(&mut s);
+            assert_eq!(s["connection"], "disconnected", "{old}");
+            assert!(s["connection_reason"].is_null(), "{old}");
+            assert_eq!(s["retry_count"], 0);
+            assert_eq!(s["retry_in_ms"], 0);
+        }
+        let mut s = json!({"connection": "connected", "connection_reason": "offline",
+                           "retry_count": 3, "retry_in_ms": 1000});
+        normalize_connection(&mut s);
+        assert_eq!(s["connection"], "connected");
+        assert!(s["connection_reason"].is_null());
+        assert_eq!(s["retry_count"], 0);
+        assert!(s["retry_in_ms"].is_null());
+        // Through the legacy RPC shape itself, and control is refused
+        // while disconnected.
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let state = Arc::new(Mutex::new(json!({"id":"test","connection":"reconnecting",
+            "connection_reason":"network_error","retry_count":2,"retry_in_ms":400,
+            "policy_overrides":{}})));
+        let devices = [Device { state, tx, policy: PathBuf::new() }];
+        let status = request(&devices, json!({"method":"status"}))?;
+        let d = &status["devices"][0];
+        assert_eq!(d["connection"], "disconnected");
+        assert_eq!(d["connection_reason"], "network_error");
+        assert_eq!(d["retry_count"], 2);
+        assert_eq!(d["retry_in_ms"], 400);
+        assert!(request(&devices, json!({"method":"control","action":"next","id":"test"}))?["error"].is_string());
         Ok(())
     }
     #[test]

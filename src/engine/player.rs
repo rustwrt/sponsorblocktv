@@ -373,7 +373,7 @@ impl Player {
             return Duration::from_secs(1);
         }
         let s = self.state.lock().unwrap();
-        if s["connection"] == "checking" {
+        if s["connection"] != "connected" {
             return Duration::from_secs(if self.screen_present { 1 } else { 2 });
         }
         if s["playback"] == 3 || s["playback"] == -2 {
@@ -436,7 +436,31 @@ impl Player {
             && (self.owned || !self.main_playing(&s))
             && self.volume_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
     }
-    pub fn reset(&mut self, status: &str) {
+    /// Loss of the receiver stream: flip to the only non-connected
+    /// value at once, keeping the sanitized reason separate. Playback
+    /// and Auto Mute ownership are cleared by `reset`, not here, so a
+    /// bounded mute-restore window survives a reconnect.
+    pub fn disconnect(&mut self, reason: &str) {
+        let mut s = self.state.lock().unwrap();
+        s["connection"] = json!("disconnected");
+        s["connection_reason"] = json!(reason);
+    }
+    /// Dedicated retry bookkeeping, never a connection state:
+    /// consecutive attempts since the last proven connection and the
+    /// scheduled delay before the next attempt.
+    pub fn set_retry(&mut self, count: u32, wait_ms: u64, reason: &str) {
+        let mut s = self.state.lock().unwrap();
+        s["connection"] = json!("disconnected");
+        s["connection_reason"] = json!(reason);
+        s["retry_count"] = json!(count);
+        s["retry_in_ms"] = json!(wait_ms);
+    }
+    /// Session replacement always starts unproven: disconnected until
+    /// validated receiver evidence in the new session says otherwise.
+    /// The last reason and retry counter survive the attempt so the UI
+    /// can explain the disconnect; `retry_in_ms` 0 means an attempt
+    /// is due now. Auto Mute ownership handling is unchanged.
+    pub fn reset(&mut self) {
         // Reader/session replacement clears any debug capture.
         if let Ok(mut c) = self.debug.lock() {
             c.invalidate();
@@ -472,7 +496,14 @@ impl Player {
         if s["command_pending"] == true {
             s["command_status"] = json!("failed")
         }
-        for (k,v) in json!({"duration":0,"position":0,"ad_duration":0,"ad_position":0,"ad_skip_at":null,"ad_skip_in":null,"ad_skip_estimated":false,"ad_skippable":null,"up_next":"","autoplay":null,"quality":null,"muted":false,"connection":status,"ad_active":false,"ad_can_skip":false,"ad_skip_pending":false,"command_pending":false,"position_known":false,"video_id":"","title":"","author":"","has_next":false,"has_previous":false,"queue_complete":false,"queue":null,"playback":-2,"volume":-1,"mute_known":false,"segments":[],"speed":1,"auto_seek_pending":false,"controllers":[],"controller_count":null}).as_object().unwrap(){s[k]=v.clone();}
+        if !matches!(s["connection_reason"].as_str(), Some("offline" | "auth_error" | "network_error")) {
+            s["connection_reason"] = Value::Null;
+        }
+        if s["retry_count"].as_u64().is_none() {
+            s["retry_count"] = json!(0);
+        }
+        s["retry_in_ms"] = json!(0);
+        for (k,v) in json!({"duration":0,"position":0,"ad_duration":0,"ad_position":0,"ad_skip_at":null,"ad_skip_in":null,"ad_skip_estimated":false,"ad_skippable":null,"up_next":"","autoplay":null,"quality":null,"muted":false,"connection":"disconnected","ad_active":false,"ad_can_skip":false,"ad_skip_pending":false,"command_pending":false,"position_known":false,"video_id":"","title":"","author":"","has_next":false,"has_previous":false,"queue_complete":false,"queue":null,"playback":-2,"volume":-1,"mute_known":false,"segments":[],"speed":1,"auto_seek_pending":false,"controllers":[],"controller_count":null}).as_object().unwrap(){s[k]=v.clone();}
     }
     fn record(&mut self, s: &mut Value, kind: &str, seconds: f64) {
         if s["policy_overrides"]["statistics"] != "1" {
@@ -533,6 +564,9 @@ impl Player {
         if receiver_evidence(name, d) {
             self.last = Instant::now();
             s["connection"] = json!("connected");
+            s["connection_reason"] = Value::Null;
+            s["retry_count"] = json!(0);
+            s["retry_in_ms"] = Value::Null;
             if name == "onVolumeChanged" {
                 self.volume_at = Some(Instant::now());
             } else {
@@ -1278,7 +1312,7 @@ mod tests {
             0.,
         )
         .unwrap();
-        p.reset("connected");
+        p.reset();
         p.retry = Instant::now() + Duration::from_secs(300);
         p
     }
@@ -1328,8 +1362,8 @@ mod tests {
         p.event("adPlaying", &json!({"isSkippable":false}));
         assert_eq!(p.tick().unwrap().1["muted"], true);
         p.event("onVolumeChanged", &json!({"volume":33,"muted":true}));
-        p.reset("reconnecting");
-        p.reset("checking");
+        p.reset();
+        p.reset();
         p
     }
     #[test]
@@ -1356,7 +1390,7 @@ mod tests {
         p.event("onVolumeChanged", &json!({"volume":33,"muted":true}));
         p.state.lock().unwrap()["command_pending"] = json!(true);
         assert!(p.manual(json!({"action":"mute","value":1})).is_some());
-        p.reset("checking");
+        p.reset();
         p.event("onVolumeChanged", &json!({"volume":33,"muted":true}));
         p.event("nowPlaying", &json!({"state":1}));
         assert!(p.tick().is_none());
@@ -1497,7 +1531,7 @@ mod tests {
                 op
             )
         }
-        p.reset("offline");
+        p.reset();
         assert!(command(&p.state.lock().unwrap(), &json!({"action":"next"})).is_err())
     }
     #[test]
@@ -1563,7 +1597,10 @@ fn wait_for_video_change() {
 fn adaptive_probe_period() {
     let state = Arc::new(Mutex::new(json!({})));
     let mut p = Player::new(state, PathBuf::from("/nonexistent/test"), json!({}), 0.).unwrap();
-    assert_eq!(p.probe_period().as_secs(), 6);
+    // Disconnected/unproven probes fast (the old checking cadence),
+    // without a third connection value.
+    p.reset();
+    assert_eq!(p.probe_period().as_secs(), 2);
     p.event("nowPlaying", &json!({"state":1,"currentTime":5}));
     assert_eq!(p.probe_period().as_secs(), 1);
     p.event("nowPlaying", &json!({"state":1,"currentTime":65}));
@@ -1594,7 +1631,7 @@ fn cached_stats_follow_policy() {
 fn idle_screen_does_not_mask_stalled_playback() {
     let state = Arc::new(Mutex::new(json!({})));
     let mut p = Player::new(state, PathBuf::from("/nonexistent/test"), json!({}), 0.).unwrap();
-    p.reset("checking");
+    p.reset();
     assert_eq!(p.signal_timeout(true), 7);
     p.event(
         "loungeStatus",
@@ -1603,7 +1640,7 @@ fn idle_screen_does_not_mask_stalled_playback() {
     assert_eq!(p.signal_timeout(true), 7);
     assert_eq!(p.signal_timeout(false), 15);
     assert!(!p.connected());
-    p.reset("offline");
+    p.reset();
     assert_eq!(p.signal_timeout(true), 7);
 }
 
@@ -1700,14 +1737,52 @@ fn auto_mute_player() -> Player {
         json!({"policy_overrides":{"controller_mode":"cooperative","skip_ads":"1","mute_ads":"1","skip_sponsorblock":"1","skip_categories":"sponsor","minimum_skip_length":"1"}}),
     ));
     let mut p = Player::new(s, PathBuf::from("/nonexistent/sbtv-test-stats"), json!({}), 0.).unwrap();
-    p.reset("connected");
+    p.reset();
     p.retry = Instant::now() + Duration::from_secs(300);
     p
 }
 #[test]
+fn connection_is_strictly_two_state_with_separate_retry_fields() {
+    let mut p = auto_mute_player();
+    let fields = |p: &Player| {
+        let s = p.state.lock().unwrap();
+        (s["connection"].clone(), s["connection_reason"].clone(),
+         s["retry_count"].clone(), s["retry_in_ms"].clone())
+    };
+    // Initial/unproven is disconnected, no reason yet.
+    assert_eq!(fields(&p), (json!("disconnected"), Value::Null, json!(0), json!(0)));
+    // No false positive: roster, malformed and unknown events.
+    for (name, payload) in [
+        ("loungeStatus", json!({"devices": [{"type": "LOUNGE_SCREEN"}]})),
+        ("nowPlaying", json!({})), ("onVolumeChanged", json!({"volume": 101})),
+        ("unknownEvent", json!({"state": 1})),
+    ] {
+        p.event(name, &payload);
+        assert_eq!(fields(&p).0, "disconnected", "{name}");
+    }
+    // Valid idle evidence connects and clears reason/retry.
+    p.set_retry(4, 1000, "offline");
+    assert_eq!(fields(&p), (json!("disconnected"), json!("offline"), json!(4), json!(1000)));
+    p.event("nowPlaying", &json!({"state": -1, "videoId": ""}));
+    assert_eq!(fields(&p), (json!("connected"), Value::Null, json!(0), Value::Null));
+    // TV-off style loss flips at once; a new attempt keeps the
+    // reason/counter for the UI but is due immediately.
+    p.disconnect("offline");
+    assert_eq!(fields(&p).0, "disconnected");
+    p.set_retry(1, 1000, "offline");
+    p.reset();
+    assert_eq!(fields(&p), (json!("disconnected"), json!("offline"), json!(1), json!(0)));
+    // Reconnect on fresh evidence clears everything again, and
+    // Auto Mute still acts on the reconnected TV.
+    p.event("onVolumeChanged", &json!({"volume": 24, "muted": false}));
+    assert_eq!(fields(&p), (json!("connected"), Value::Null, json!(0), Value::Null));
+    p.event("adPlaying", &json!({"adVideoId": "01234567890"}));
+    assert_eq!(p.tick().unwrap().1["muted"], true);
+}
+#[test]
 fn receiver_evidence_requires_a_valid_payload_but_allows_idle() {
     let mut p = auto_mute_player();
-    p.reset("checking");
+    p.reset();
     let old = Instant::now() - Duration::from_secs(10);
     p.last = old;
     for (name, payload) in [
