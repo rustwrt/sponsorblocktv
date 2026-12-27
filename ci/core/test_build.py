@@ -132,7 +132,7 @@ class MatrixTest(unittest.TestCase):
             for arch, target in manifest["targets"].items():
                 archive = out / target["archive"]["name"]
                 self.assertEqual(target["archive"]["name"],
-                                 f"sponsorblocktv-core-{arch}.tar.gz")
+                                 f"sponsorblocktv-core_{build_arch.core_version()}-r1_{arch}.tar.gz")
                 self.assertEqual(target["archive"]["size"], archive.stat().st_size)
                 self.assertEqual(target["archive"]["sha256"],
                                  build_arch.sha256_file(archive))
@@ -186,7 +186,13 @@ class MatrixTest(unittest.TestCase):
             build_arch.refresh_manifest(out, renewed, 2, issued_at=1800500000)
             new = json.loads((renewed / "manifest.json").read_text())
             self.assertEqual(new["sequence"], 2)
-            self.assertEqual(new["targets"], old["targets"])
+            for arch in old["targets"]:
+                self.assertEqual(new["targets"][arch]["archive"]["name"],
+                                 f"sponsorblocktv-core_0.2.0-r1_{arch}.tar.gz")
+                self.assertEqual(new["targets"][arch]["archive"]["sha256"],
+                                 old["targets"][arch]["archive"]["sha256"])
+                self.assertEqual(new["targets"][arch]["binaries"],
+                                 old["targets"][arch]["binaries"])
             self.assertEqual(new["source_sha"], old["source_sha"])
             self.assertEqual(new["expires_at"] - new["issued_at"], 7 * 86400)
 

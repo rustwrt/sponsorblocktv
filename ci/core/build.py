@@ -127,6 +127,10 @@ def release_config():
     return cfg
 
 
+def archive_name(version, revision, arch):
+    return f"sponsorblocktv-core_{version}-r{revision}_{arch}.tar.gz"
+
+
 def parse_release_tag(tag):
     if tag != RELEASE_TAG:
         fail(f"release tag must be exactly {RELEASE_TAG!r}, got {tag!r}")
@@ -799,7 +803,7 @@ def build(arch, output, do_smoke):
 
 
 def write_tarball(path, arch, folder):
-    """Deterministic sponsorblocktv-core-<arch>.tar.gz: <arch>/<role>
+    """Deterministic sponsorblocktv-core_<version>-r<revision>_<arch>.tar.gz: <arch>/<role>
     x3 + <arch>/build-identity.json, uid/gid 0, mtime 0."""
     with open(path, "wb") as raw:
         with gzip.GzipFile(filename="", mode="wb", fileobj=raw,
@@ -900,7 +904,7 @@ def aggregate(root, output, source_sha, release_tag="", sequence=0,
         dest.mkdir()
         for name in BINARIES + ["build-identity.json"]:
             shutil.copy2(folder / name, dest / name)
-        archive = output / f"sponsorblocktv-core-{arch}.tar.gz"
+        archive = output / archive_name(version, built_revision, arch)
         write_tarball(archive, arch, dest)
         targets[arch] = {
             "archive": {"name": archive.name, "size": archive.stat().st_size,
@@ -962,9 +966,13 @@ def check_release(directory, release_tag, sequence, now=None, allow_expired=Fals
         fail("manifest targets are not exactly the 33 active arches (33/35)")
     for arch, target in manifest["targets"].items():
         archive = target.get("archive", {})
-        name = f"sponsorblocktv-core-{arch}.tar.gz"
+        name = archive_name(manifest["core_version"], manifest["build_revision"], arch)
         path = directory / name
-        if archive.get("name") != name or not path.is_file() \
+        legacy_name = f"sponsorblocktv-core-{arch}.tar.gz"
+        actual_name = archive.get("name")
+        if allow_expired and actual_name == legacy_name:
+            name = legacy_name; path = directory / name
+        if actual_name != name or not path.is_file() \
                 or archive.get("size") != path.stat().st_size \
                 or archive.get("sha256") != sha256_file(path):
             fail(f"{arch}: archive name/size/sha256 mismatch")
@@ -994,14 +1002,16 @@ def refresh_manifest(directory, output, sequence, issued_at=None):
         fail("refresh sequence must exceed the current manifest sequence")
     check_release(directory, RELEASE_TAG, old["sequence"], now=old["issued_at"], allow_expired=True)
     issued = int(time.time()) if issued_at is None else int(issued_at)
-    manifest = dict(old)
+    manifest = json.loads(json.dumps(old))
     manifest.update({"sequence": sequence, "issued_at": issued,
                      "expires_at": issued + MANIFEST_MAX_AGE})
     shutil.rmtree(output, ignore_errors=True)
     output.mkdir(parents=True)
-    for arch in old["targets"]:
-        name = f"sponsorblocktv-core-{arch}.tar.gz"
-        shutil.copy2(directory / name, output / name)
+    for arch, target in old["targets"].items():
+        old_name = target["archive"]["name"]
+        name = archive_name(old["core_version"], old["build_revision"], arch)
+        shutil.copy2(directory / old_name, output / name)
+        manifest["targets"][arch]["archive"]["name"] = name
     shutil.copy2(directory / "SHA256SUMS", output / "SHA256SUMS")
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     check_release(output, RELEASE_TAG, sequence, now=issued)

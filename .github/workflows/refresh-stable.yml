@@ -8,6 +8,11 @@ on:
   schedule:
     - cron: '17 3 * * *'
   workflow_dispatch:
+    inputs:
+      force:
+        description: 'Renew now (sequence+1, same bytes/digests, contract archive names)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -31,6 +36,7 @@ jobs:
       - name: Download and verify current stable
         env:
           GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ github.event.inputs.force }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/current" "$RUNNER_TEMP/release"
@@ -45,7 +51,8 @@ jobs:
           m = json.load(open(os.environ["RUNNER_TEMP"] + "/current/manifest.json"))
           print(f"OLD_SEQUENCE={m['sequence']}")
           print(f"OLD_SOURCE={m['source_sha']}")
-          print(f"NEEDS_REFRESH={'true' if m['expires_at'] - int(time.time()) <= 48*3600 else 'false'}")
+          force = os.environ.get("FORCE") == "true"
+          print(f"NEEDS_REFRESH={'true' if force or m['expires_at'] - int(time.time()) <= 48*3600 else 'false'}")
           PY
       - name: Renew sequence, same digests, sign
         if: env.NEEDS_REFRESH == 'true'
@@ -64,7 +71,7 @@ jobs:
           rm -f "$key"; trap - EXIT
           signify-openbsd -V -p ci/core/core-release.pub \
             -m "$RUNNER_TEMP/renewed/manifest.json" -x "$RUNNER_TEMP/renewed/manifest.sig"
-          cp "$RUNNER_TEMP"/renewed/sponsorblocktv-core-*.tar.gz \
+          cp "$RUNNER_TEMP"/renewed/sponsorblocktv-core_*.tar.gz \
              "$RUNNER_TEMP/renewed/manifest.json" "$RUNNER_TEMP/renewed/manifest.sig" \
              "$RUNNER_TEMP/renewed/SHA256SUMS" "$RUNNER_TEMP/release/"
           [ "$(ls "$RUNNER_TEMP/release" | wc -l)" -eq 36 ]

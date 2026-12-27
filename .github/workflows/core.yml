@@ -315,7 +315,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/release"
-          cp "$RUNNER_TEMP"/sbtv-99/sponsorblocktv-core-*.tar.gz \
+          cp "$RUNNER_TEMP"/sbtv-99/sponsorblocktv-core_*.tar.gz \
              "$RUNNER_TEMP/sbtv-99/manifest.json" \
              "$RUNNER_TEMP/sbtv-99/manifest.sig" \
              "$RUNNER_TEMP/sbtv-99/SHA256SUMS" "$RUNNER_TEMP/release/"
