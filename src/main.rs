@@ -13,7 +13,7 @@ fn main() {
     let (finished, done) = mpsc::channel::<()>();
     // This also bounds libc hostname lookup and cleanup if a platform call stalls.
     // It is one small watchdog per short-lived bridge process, not a daemon.
-    let watchdog = thread::Builder::new().name("cast-deadline".into()).stack_size(64 * 1024)
+    let watchdog = thread::Builder::new().name("cast-deadline".into()).stack_size(512 * 1024)
         .spawn(move || {
             if let Err(mpsc::RecvTimeoutError::Timeout) = done.recv_timeout(Duration::from_secs(budget)) {
                 let _ = writeln!(io::stdout(), "{{\"error\":\"timeout\"}}");

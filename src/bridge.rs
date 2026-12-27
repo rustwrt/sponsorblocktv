@@ -109,7 +109,7 @@ fn resolve_explicit(host: &str) -> Result<Vec<SocketAddr>> {
     if let Ok(ip) = host.parse::<IpAddr>() { return Ok(vec![SocketAddr::new(ip, 8009)]); }
     let host = host.to_owned();
     let (send, receive) = mpsc::sync_channel(1);
-    thread::Builder::new().name("cast-resolve".into()).stack_size(128 * 1024).spawn(move || {
+    thread::Builder::new().name("cast-resolve".into()).stack_size(512 * 1024).spawn(move || {
         let result = (host.as_str(), 8009).to_socket_addrs().map(|addresses| {
             let mut addresses: Vec<_> = addresses.take(8).collect();
             addresses.sort_by_key(|addr| !addr.is_ipv4());
