@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Additive, one-request local API. Legacy RPC retains its existing shape.
-use super::{valid, save, player, Device};
+use super::{valid, save, synchronize_audio_policy, player, Device};
 use rustwrt_cast_core::identity;
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{json, Map, Value};
@@ -80,6 +80,7 @@ pub struct Server {
     active:HashMap<String,String>,
     commands:VecDeque<CommandRecord>,
     replay:VecDeque<Replay>,
+    debug:HashMap<String,rustwrt_cast_core::survey_diag::Handle>,
 }
 impl Server {
     pub fn new()->super::Result<Self> {
@@ -87,7 +88,14 @@ impl Server {
         Ok(Self::with_epoch(bytes.iter().map(|b|format!("{b:02x}")).collect()))
     }
     fn with_epoch(epoch:String)->Self {
-        Self{epoch,sequence:0,active:HashMap::new(),commands:VecDeque::new(),replay:VecDeque::new()}
+        Self{epoch,sequence:0,active:HashMap::new(),commands:VecDeque::new(),replay:VecDeque::new(),debug:HashMap::new()}
+    }
+    pub(super) fn register_debug(&mut self,id:String,h:rustwrt_cast_core::survey_diag::Handle)->super::Result<()> {
+        if !safe_id(&id,128)||self.debug.len()>=64||self.debug.contains_key(&id){return Err("invalid debug capture registry".into())}
+        self.debug.insert(id,h);Ok(())
+    }
+    pub(super) fn debug_weak_handles(&self)->Vec<std::sync::Weak<std::sync::Mutex<rustwrt_cast_core::survey_diag::Capture>>> {
+        self.debug.values().map(std::sync::Arc::downgrade).collect()
     }
     fn prune(&mut self) {
         let now=Instant::now();
@@ -135,7 +143,7 @@ impl Server {
             return if old.method==method && old.params==req["params"] {old.response.clone()}
                 else {reply(&id,Err(ApiError::new("CONFLICT","Request id already used",false)))};
         }
-        let mutation=matches!(method,"policy.set"|"playback.control");
+        let mutation=matches!(method,"policy.set"|"playback.control"|"debug.events.start"|"debug.events.stop");
         if mutation && self.replay.len()>=MAX_HISTORY {return reply(&id,Err(ApiError::limit()))}
         let response=reply(&id,self.call(devices,method,params));
         if mutation {self.replay.push_back(Replay{id,method:method.into(),params:req["params"].clone(),response:response.clone(),at:Instant::now()});}
@@ -144,12 +152,26 @@ impl Server {
     fn call(&mut self,devices:&[Device],method:&str,p:&Map<String,Value>)->ApiResult {
         if matches!(method,"health"|"status"|"device.list") {
             if !p.is_empty(){return Err(ApiError::invalid())}
-            if method=="health" {return Ok(json!({"service":"running","epoch":self.epoch,"core":identity::engine_info(),"limits":{"request_bytes":MAX_REQUEST,"response_bytes":MAX_RESPONSE,"replay_seconds":RETENTION.as_secs()}}))}
+            if method=="health" {return Ok(json!({"service":"running","epoch":self.epoch,"core":identity::engine_info(),"limits":{"request_bytes":MAX_REQUEST,"response_bytes":MAX_RESPONSE,"replay_seconds":RETENTION.as_secs(),"history_entries":MAX_HISTORY,"debug_window_seconds":60,"debug_max_events":256,"debug_retained_events":32}}))}
             let mut snapshots=Vec::new();
             for d in devices {let s=d.state.lock().map_err(|_|ApiError::internal())?;self.observe(&s);snapshots.push(self.snapshot(&s));}
             return Ok(json!({"devices":snapshots}));
         }
         let device=p.get("id").and_then(Value::as_str).filter(|s|safe_id(s,128)).ok_or_else(ApiError::invalid)?;
+        if matches!(method,"debug.events.start"|"debug.events.read"|"debug.events.stop") {
+            use rustwrt_cast_core::survey_diag::CaptureError;
+            keys(p,&["id"])?;
+            let h=self.debug.get(device).ok_or_else(ApiError::not_found)?;
+            let mut c=h.lock().map_err(|_|ApiError::internal())?;
+            return match method {
+                "debug.events.start"=>c.start().map_err(|e|match e{
+                    CaptureError::Offline=>ApiError::new("OFFLINE","No confirmed current receiver stream",true),
+                    CaptureError::Busy=>ApiError::new("BUSY","Capture already open",true),
+                    CaptureError::Internal=>ApiError::internal()}),
+                "debug.events.read"=>Ok(c.read()),
+                _=>Ok(c.stop()),
+            };
+        }
         let mut found=None;
         for d in devices {
             let s=d.state.lock().map_err(|_|ApiError::internal())?;
@@ -166,7 +188,8 @@ impl Server {
                 let val=policy_value(key,p.get("value").ok_or_else(ApiError::invalid)?)?;
                 let mut next=s["policy_overrides"].clone();
                 if !next.is_object(){return Err(ApiError::internal())}
-                next[key]=json!(val);
+                next[key]=json!(&val);
+                synchronize_audio_policy(&mut next,key,&val);
                 save(&d.policy,&next).map_err(|_|ApiError::internal())?;
                 s["policy_overrides"]=next;
                 Ok(json!({"saved":true,"policies":policies(&s)}))
@@ -259,7 +282,7 @@ fn policy_value(k:&str,v:&Value)->Result<String,ApiError>{
     let value=match k{
         "statistics"|"auto_play"|"mute_ads"|"skip_ads"|"skip_sponsorblock"=>v.as_bool().map(|b|if b{"1".into()}else{"0".into()}),
         "minimum_skip_length"=>v.as_u64().map(|n|n.to_string()),
-        "controller_mode"=>v.as_str().map(str::to_owned),
+        "controller_mode"|"auto_mute_mode"=>v.as_str().map(str::to_owned),
         "skip_categories"=>if v=="none"{Some("none".into())}else{
             v.as_array().filter(|a|a.len()<=16).and_then(|a|a.iter().map(Value::as_str).collect::<Option<Vec<_>>>())
                 .filter(|a|a.iter().enumerate().all(|(i,c)|!a[..i].contains(c) && !c.contains(',') && *c!="none")).map(|a|if a.is_empty(){"none".into()}else{a.join(",")})},
@@ -326,4 +349,71 @@ mod tests {
         }
         assert_eq!(srv.dispatch(&devices,request("limit","playback.control",json!({"id":"dev","action":"next"})))["error"]["code"],"RESOURCE_LIMIT");
     }
+    #[test]
+    fn debug_events_local_only_no_token_and_multi_tv() {
+        use rustwrt_cast_core::survey_diag::{Handle, ReaderEpoch};
+        let (d, _rx) = fixture(); let devices = [d];
+        let mut srv = Server::with_epoch("epoch".into());
+        let a = Handle::default(); let b = Handle::default();
+        srv.register_debug("dev".into(), a.clone()).unwrap();
+        srv.register_debug("dev2".into(), b.clone()).unwrap();
+        // Offline until a confirmed receiver stream exists.
+        let r = srv.dispatch(&devices, request("s0", "debug.events.start", json!({"id": "dev"})));
+        assert_eq!(r["error"]["code"], "OFFLINE");
+        let reader = ReaderEpoch::begin(a.clone()).unwrap(); reader.confirm();
+        let started = srv.dispatch(&devices, request("s1", "debug.events.start", json!({"id": "dev"})));
+        assert_eq!(started["result"], json!({"started": true, "window_seconds": 60, "max_events": 256, "retained_events": 32}));
+        // Mutation replay: same id/params returns the same reply, not BUSY.
+        assert_eq!(srv.dispatch(&devices, request("s1", "debug.events.start", json!({"id": "dev"}))), started);
+        // A second capture while one is open is BUSY.
+        let r = srv.dispatch(&devices, request("s2", "debug.events.start", json!({"id": "dev"})));
+        assert_eq!(r["error"]["code"], "BUSY");
+        // No token is accepted or required: exact {id} params only.
+        let r = srv.dispatch(&devices, request("s3", "debug.events.read", json!({"id": "dev", "token": "secret"})));
+        assert_eq!(r["error"]["code"], "INVALID_ARGUMENT");
+        reader.observe("onPremiumOfferStateChange", &json!({"state": 9, "canDismiss": true, "question": "SECRET"}));
+        let read = srv.dispatch(&devices, request("s4", "debug.events.read", json!({"id": "dev"})));
+        assert_eq!(read["result"]["records"].as_array().unwrap().len(), 1);
+        assert!(!read.to_string().contains("SECRET"));
+        // Other TV capture is isolated and still offline.
+        let r = srv.dispatch(&devices, request("s5", "debug.events.start", json!({"id": "dev2"})));
+        assert_eq!(r["error"]["code"], "OFFLINE");
+        let read2 = srv.dispatch(&devices, request("s6", "debug.events.read", json!({"id": "dev2"})));
+        assert_eq!(read2["result"]["records"], json!([]));
+        // Unknown device, stop clears.
+        let r = srv.dispatch(&devices, request("s7", "debug.events.read", json!({"id": "nope"})));
+        assert_eq!(r["error"]["code"], "NOT_FOUND");
+        let stopped = srv.dispatch(&devices, request("s8", "debug.events.stop", json!({"id": "dev"})));
+        assert_eq!(stopped["result"], json!({"stopped": true}));
+        let read = srv.dispatch(&devices, request("s9", "debug.events.read", json!({"id": "dev"})));
+        assert_eq!(read["result"]["records"], json!([]));
+        drop(reader);
+    }
+    #[test]
+    fn auto_mute_policy_set_syncs_legacy_boolean() {
+        assert_eq!(policy_value("auto_mute_mode", &json!("aggressive")).unwrap(), "aggressive");
+        assert!(policy_value("auto_mute_mode", &json!("loud")).is_err());
+        let (mut d, _rx) = fixture();
+        let path = std::env::temp_dir().join(format!("sbtv-ipc-policy-{}-{}.json", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        d.policy = path.clone();
+        let devices = [d];
+        let mut srv = Server::with_epoch("epoch".into());
+        let r = srv.dispatch(&devices, request("p1", "policy.set", json!({"id": "dev", "key": "auto_mute_mode", "value": "aggressive"})));
+        assert_eq!(r["result"]["policies"]["auto_mute_mode"], "aggressive");
+        assert_eq!(r["result"]["policies"]["mute_ads"], "0");
+        let r = srv.dispatch(&devices, request("p2", "policy.set", json!({"id": "dev", "key": "mute_ads", "value": true})));
+        assert_eq!(r["result"]["policies"]["auto_mute_mode"], "normal");
+        assert_eq!(r["result"]["policies"]["mute_ads"], "1");
+        let r = srv.dispatch(&devices, request("p3", "policy.set", json!({"id": "dev", "key": "auto_mute_mode", "value": "loud"})));
+        assert_eq!(r["error"]["code"], "INVALID_ARGUMENT");
+        let h = srv.dispatch(&devices, request("h1", "health", json!({})));
+        assert_eq!(h["result"]["limits"]["debug_window_seconds"], 60);
+        assert_eq!(h["result"]["limits"]["debug_max_events"], 256);
+        assert_eq!(h["result"]["limits"]["debug_retained_events"], 32);
+        assert_eq!(h["result"]["core"]["auto_mute_modes"], json!(["off", "normal", "aggressive"]));
+        assert!(h["result"]["core"]["capabilities"].as_array().unwrap().iter().any(|c| c == "debug.events.start"));
+        let _ = std::fs::remove_file(path);
+    }
+
 }

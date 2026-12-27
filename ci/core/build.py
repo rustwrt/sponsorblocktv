@@ -94,7 +94,7 @@ def validate(quiet=False):
         fail("matrix binaries mismatch")
     gate = {t["arch"] for t in targets if t["gate"]}
     if gate != GATE_ARCHES:
-        fail(f"gate must be the 12 canary/hard arches, got {sorted(gate)}")
+        fail(f"gate must be the 13 canary/hard arches (incl. MT7621 mipsel_24kc + x86_64), got {sorted(gate)}")
     llvm = {t["llvm_target"] for t in targets}
     if len(llvm) != 17:
         fail(f"expected 17 distinct llvm triples, got {len(llvm)}: {sorted(llvm)}")
@@ -461,6 +461,9 @@ def verify_elf(entry, path):
         problems.append(f"machine {info['machine']} != {want['machine']}")
     if info["flags"] & want["flags_mask"] != want["flags_value"]:
         problems.append(f"e_flags {info['flags']:#x} masked != {want['flags_value']:#x}")
+    if info["machine"] == 8 and info["flags"] & 0xF00 == 0x400:
+        problems.append("MIPS hard-float ABI (EF_MIPS_FLOAT_ABI=hard); "
+                        "all OpenWrt MIPS targets here are soft-float")
     if info["interp"]:
         problems.append("PT_INTERP present (not static)")
     if info["needed"]:
@@ -488,19 +491,24 @@ def smoke(entry, out_dir):
             return {"status": "skipped", "reason": "not a gate arch"}
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30,
                               env={**os.environ, "OPENSSL_CONF": "/dev/null"})
-        fallback = False
-        if proc.returncode != 0 and qemu and ("cpu" in proc.stderr.lower()
-                                             or "unknown" in proc.stderr.lower()):
-            cmd = [qemu["bin"], str(binary), *args]
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30,
-                                  env={**os.environ, "OPENSSL_CONF": "/dev/null"})
-            fallback = True
+        # No qemu cpu fallback: silently dropping -cpu would mask an
+        # ABI/CPU mismatch (e.g. hard-float on MT7621) instead of
+        # failing the gate. Fix the matrix cpu model if qemu rejects it.
         print(f"smoke {entry['arch']} {name} {' '.join(args)}: "
               f"rc={proc.returncode} out={proc.stdout.strip()[:200]} err={proc.stderr.strip()[:200]}")
         if proc.returncode != 0:
             fail(f"smoke failed {entry['arch']} {name}: rc={proc.returncode} {proc.stderr[:300]}")
-        results[name] = {"rc": 0, "cpu_fallback": fallback,
-                         "stdout": proc.stdout.strip()[:500]}
+        if name != "sponsorblocktv-cast-bridge":
+            try:
+                info = json.loads(proc.stdout)
+                if name == "sponsorblocktvctl":
+                    info = info["result"]
+            except (ValueError, KeyError, TypeError):
+                fail(f"smoke {entry['arch']} {name}: core-info is not valid JSON")
+            if info.get("auto_mute_modes") != ["off", "normal", "aggressive"] \
+                    or "debug.events.start" not in info.get("capabilities", []):
+                fail(f"smoke {entry['arch']} {name}: missing auto-mute/debug capability")
+        results[name] = {"rc": 0, "stdout": proc.stdout.strip()[:500]}
     return {"status": "pass", "qemu": qemu, "checks": results}
 
 

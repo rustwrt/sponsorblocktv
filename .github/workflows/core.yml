@@ -1,9 +1,14 @@
 name: sponsorblocktv-core
 
 # Static musl + static OpenSSL for every OpenWrt 25.12 architecture,
-# built without the OpenWrt SDK. Gate (canary + 10 hard arches) must
-# pass before the remaining 23 fan out; aggregate requires exactly
-# 35 x 3 = 105 static binaries. See ci/core/build.py.
+# built without the OpenWrt SDK. Gate (13 arches: x86_64 + MT7621
+# mipsel_24kc canaries and the hard armeb/fa526/i586/loongarch/
+# mips32/mips64el/powerpc/powerpc64 targets, qemu-user smoke) must
+# pass before the remaining 22 fan out; aggregate requires exactly
+# 35 x 3 = 105 static binaries. Release is draft-first with a signed
+# build-provenance attestation over manifest/SHA256SUMS/tarballs and
+# rollback of the draft on any verification failure.
+# See ci/core/build.py.
 
 on:
   push:
@@ -33,7 +38,7 @@ on:
   workflow_dispatch:
     inputs:
       scope:
-        description: 'gate-only (12 arch) or full (35 arch + aggregate)'
+        description: 'gate-only (13 arch) or full (35 arch + aggregate)'
         type: choice
         options: [full, gate-only]
         default: full
@@ -277,12 +282,40 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: sponsorblocktv-core-105-${{ github.sha }}
           path: ${{ runner.temp }}/sbtv-105
-      - name: Publish release (per-arch tarballs + manifest + SHA256SUMS)
+      - name: Pack per-arch tarballs (35) + manifest + SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/sbtv-105"
+          mkdir -p "$RUNNER_TEMP/release"
+          count=0
+          for d in */; do
+            arch="${d%/}"
+            tar -czf "$RUNNER_TEMP/release/sponsorblocktv-core-$arch.tar.gz" "$arch"
+            count=$((count+1))
+          done
+          [ "$count" -eq 35 ] || { echo "expected 35 arch tarballs, got $count" >&2; exit 1; }
+          cp manifest.json SHA256SUMS "$RUNNER_TEMP/release/"
+          ls -l "$RUNNER_TEMP/release"
+      # Signed manifest: Sigstore build-provenance attestation over the
+      # manifest, checksums and every tarball. Verify later with
+      # `gh attestation verify <file> --repo rustwrt/sponsorblocktv-core`.
+      # This is provenance signing, not a substitute for the offline
+      # production key that signs the package feed.
+      - name: Sign release manifest (build provenance attestation)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            ${{ runner.temp }}/release/manifest.json
+            ${{ runner.temp }}/release/SHA256SUMS
+            ${{ runner.temp }}/release/*.tar.gz
+      - name: Publish release draft, verify assets, publish or roll back
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event.inputs.release_tag }}
@@ -293,15 +326,29 @@ jobs:
           if [ -z "$tag" ] || [ "$tag" = "$GITHUB_REF" ]; then
             echo "release_tag input is required when publishing" >&2; exit 1
           fi
-          cd "$RUNNER_TEMP/sbtv-105"
-          mkdir -p "$RUNNER_TEMP/release"
-          for d in */; do
-            arch="${d%/}"
-            tar -czf "$RUNNER_TEMP/release/sponsorblocktv-core-$arch.tar.gz" "$arch"
-          done
-          cp manifest.json SHA256SUMS "$RUNNER_TEMP/release/"
+          # Never overwrite an existing release/tag: a bad new core
+          # must not replace the last good one (rollback = keep old).
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "release $tag already exists; refusing to overwrite" >&2; exit 1
+          fi
+          # Draft first; only publish after exact asset verification.
+          # Any failure deletes the draft (and its tag if we created
+          # it), leaving the previous release untouched.
+          rollback() {
+            echo "rolling back draft release $tag" >&2
+            gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag || true
+          }
+          trap rollback ERR
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" \
+            --target "$GITHUB_SHA" --draft \
             --title "SponsorBlockTV core $tag" \
-            --notes "Static musl + static OpenSSL 3.5.10, 35 OpenWrt arches x 3 binaries (105), source $GITHUB_SHA. Init scripts must set OPENSSL_CONF=/dev/null." \
+            --notes "Static musl + static OpenSSL 3.5.10, 35 OpenWrt arches x 3 binaries (105), source $GITHUB_SHA. manifest.json/SHA256SUMS/tarballs carry a Sigstore build-provenance attestation: gh attestation verify manifest.json --repo $GITHUB_REPOSITORY. Init scripts must set OPENSSL_CONF=/dev/null." \
             "$RUNNER_TEMP"/release/*
+          expected=$(cd "$RUNNER_TEMP/release" && ls | sort)
+          actual=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | sort)
+          if [ "$expected" != "$actual" ]; then
+            echo "asset mismatch" >&2; diff <(echo "$expected") <(echo "$actual") >&2 || true; exit 1
+          fi
+          [ "$(echo "$actual" | wc -l)" -eq 37 ] || { echo "expected 37 assets" >&2; exit 1; }
+          trap - ERR
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest

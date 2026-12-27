@@ -33,6 +33,7 @@ fn boolean(s: &str) -> Result<bool> { match s { "true" | "1" | "on" => Ok(true),
 fn video(s: &str) -> Result<&str> { if s.len()==11 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)) { Ok(s) } else { Err(invalid("expected 11-character YouTube video ID")) } }
 fn typed_policy(k: &str, s: &str) -> Result<Value> { match k {
     "controller_mode" if matches!(s,"standard"|"passive"|"cooperative") => Ok(json!(s)),
+    "auto_mute_mode" if matches!(s,"off"|"normal"|"aggressive") => Ok(json!(s)),
     "minimum_skip_length" => Ok(json!(integer(s,0,604800)?)),
     "skip_categories" if s=="none" => Ok(json!("none")),
     "skip_categories" => { let mut cats=Vec::new(); for c in s.split(',') {
@@ -71,6 +72,9 @@ fn parse(args: &[&str]) -> Result<Command> { Ok(match args {
     ["policy","set",id,key,value] => Command::Rpc("policy.set",json!({"id":arg_id(id)?,"key":key,"value":typed_policy(key,value)?})),
     ["playback",id,tail @ ..] => return playback(id,tail),
     ["command","status",id,cmd] => Command::Rpc("command.status",json!({"id":arg_id(id)?,"command_id":arg_id(cmd)?})),
+    ["debug","events","start",id] => Command::Rpc("debug.events.start",json!({"id":arg_id(id)?})),
+    ["debug","events","read",id] => Command::Rpc("debug.events.read",json!({"id":arg_id(id)?})),
+    ["debug","events","stop",id] => Command::Rpc("debug.events.stop",json!({"id":arg_id(id)?})),
     ["scan"|"pair"|"config"|"stats"|"service",..] | ["devices","add"|"remove"|"rename",..] | ["policy","reset",..] => return Err(unsupported()),
     _ => return Err(invalid("unknown command or wrong argument count; see --help")),
 }) }
@@ -107,7 +111,7 @@ fn call(path:&Path, method:&str, params:Value)->Result<Value>{
     if !rustwrt_cast_core::ipc_peer::same_uid(&s){return Err(fail("PERMISSION_DENIED","Untrusted engine peer"));}
     exchange(s,method,params)
 }
-const HELP:&str="sponsorblocktvctl [--json] [--socket PATH] COMMAND\n  version | core-info | health | status | watch [COUNT]\n  devices list | devices show ID\n  policy get ID | policy set ID KEY VALUE\n  playback ID play|pause|next|previous|back10|forward10|skip_ad\n  playback ID volume N|mute BOOL|seek SECONDS|skip_segment N|dpad KEY\n  playback ID play_video|queue_add|queue_next|queue_remove VIDEO_ID\n  playback ID queue_move VIDEO_ID up|down\n  command status ID COMMAND_ID\n  scan/pair/config/stats/service and device mutations not supported in API v1.\n  watch polls every 2 seconds; --json requires finite COUNT 1..10.\n  Playback acceptance does not confirm execution; check command status.\n";
+const HELP:&str="sponsorblocktvctl [--json] [--socket PATH] COMMAND\n  version | core-info | health | status | watch [COUNT]\n  devices list | devices show ID\n  policy get ID | policy set ID KEY VALUE\n  playback ID play|pause|next|previous|back10|forward10|skip_ad\n  playback ID volume N|mute BOOL|seek SECONDS|skip_segment N|dpad KEY\n  playback ID play_video|queue_add|queue_next|queue_remove VIDEO_ID\n  playback ID queue_move VIDEO_ID up|down\n  command status ID COMMAND_ID\n  debug events start|read|stop ID (60s, 256 events, last 32 sanitized; same-UID Unix IPC, no token)\n  policy set ID auto_mute_mode off|normal|aggressive (mute_ads 1=normal 0=off)\n  scan/pair/config/stats/service and device mutations not supported in API v1.\n  watch polls every 2 seconds; --json requires finite COUNT 1..10.\n  Playback acceptance does not confirm execution; check command status.\n";
 fn local_success(result:Value)->Value{json!({"v":1,"id":null,"ok":true,"result":result})}
 fn execute(path:&Path,cmd:Command,machine:bool)->Result<Value>{match cmd{
     Command::Help=>Ok(local_success(json!({"help":HELP}))),
@@ -130,6 +134,7 @@ fn main()->std::process::ExitCode{
 }
 #[cfg(test)]mod tests{use super::*;
 #[test]fn typed(){let Command::Rpc(m,p)=parse(&["policy","set","dev","skip_ads","true"]).unwrap()else{panic!()};assert_eq!(m,"policy.set");assert_eq!(p["value"],true);assert!(parse(&["policy","set","dev","skip_categories","sponsor,sponsor"]).is_err());let Command::Rpc(_,p)=parse(&["policy","set","dev","skip_categories","sponsor,intro"]).unwrap()else{panic!()};assert_eq!(p["value"],json!(["sponsor","intro"]));}
+#[test]fn debug_and_auto_mute_parse(){let Command::Rpc(m,p)=parse(&["debug","events","start","dev"]).unwrap()else{panic!()};assert_eq!(m,"debug.events.start");assert_eq!(p,json!({"id":"dev"}));let Command::Rpc(m,_)=parse(&["debug","events","read","dev"]).unwrap()else{panic!()};assert_eq!(m,"debug.events.read");let Command::Rpc(m,_)=parse(&["debug","events","stop","dev"]).unwrap()else{panic!()};assert_eq!(m,"debug.events.stop");assert!(parse(&["debug","events","start"]).is_err());assert!(parse(&["debug","events","start","dev","token"]).is_err());let Command::Rpc(_,p)=parse(&["policy","set","dev","auto_mute_mode","aggressive"]).unwrap()else{panic!()};assert_eq!(p["value"],"aggressive");assert!(parse(&["policy","set","dev","auto_mute_mode","loud"]).is_err());}
 #[test]fn invalid_and_unsupported(){assert!(parse(&["playback","dev","volume","101"]).is_err());assert!(parse(&["playback","dev","seek","-1"]).is_err());assert!(parse(&["playback","dev","queue_add","x"]).is_err());assert_eq!(parse(&["pair","code"]).unwrap_err().code,"UNSUPPORTED");assert_eq!(exit_code("CONFLICT"),5);}
 #[test]fn bad_response(){assert_eq!(decode(br#"{"v":1,"id":"wrong","ok":true,"result":{}}"#,"correct").unwrap_err().code,"UNCONFIRMED");assert_eq!(decode(br#"{"v":1,"id":"correct","ok":false,"error":{"code":"BUSY","message":"busy","retryable":true}}"#,"correct").unwrap_err().code,"BUSY");assert!(decode(br#"{"v":1,"id":"correct","ok":true}"#,"correct").is_err());}
 #[test]fn socket_exchange(){let(c,mut s)=UnixStream::pair().unwrap();let worker=thread::spawn(move||{let mut b=Vec::new();s.read_to_end(&mut b).unwrap();let r:Value=serde_json::from_slice(&b).unwrap();assert_eq!(r["method"],"status");serde_json::to_writer(&mut s,&json!({"v":1,"id":r["id"],"ok":true,"result":{"devices":[]}})).unwrap();});let r=exchange(c,"status",json!({})).unwrap();assert_eq!(r["result"]["devices"],json!([]));worker.join().unwrap();}

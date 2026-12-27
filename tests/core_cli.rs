@@ -24,6 +24,17 @@ fn exact_identity_and_legacy_selftest(){
     assert_eq!(engine["ipc_protocols"],json!([0,1]));
     assert_eq!(bridge["ipc_protocols"],json!([]));
     assert_eq!(ctl["ipc_protocols"],json!([1]));
+    for info in [&engine,&ctl]{
+        assert_eq!(info["auto_mute_modes"],json!(["off","normal","aggressive"]));
+        assert_eq!(info["debug_events"]["window_seconds"],60);
+        assert_eq!(info["debug_events"]["max_events"],256);
+        assert_eq!(info["debug_events"]["retained_events"],32);
+        assert_eq!(info["debug_events"]["token_required"],false);
+        assert_eq!(info["debug_events"]["premium_dismiss"],false);
+        assert!(info["capabilities"].as_array().unwrap().iter().any(|c|c=="debug.events.start"));
+    }
+    assert_eq!(bridge["auto_mute_modes"],json!([]));
+    assert!(bridge["debug_events"].is_null());
     let e=output(ENGINE,&["self-test"]);let b=output(BRIDGE,&["self-test"]);
     assert_eq!(e,json!({"ok":true,"version":engine["core_version"]}));
     assert_eq!(b["ok"],true);assert_eq!(b["backend"],"rust");assert_eq!(b["version"],engine["core_version"]);
@@ -45,6 +56,12 @@ fn actual_daemon_cli_and_legacy_empty_fixture() {
     while !socket.exists(){assert!(daemon.0.try_wait().unwrap().is_none());assert!(Instant::now()<end);thread::sleep(Duration::from_millis(20));}
     let sock=socket.to_str().unwrap();
     let health=output(CTL,&["--json","--socket",sock,"health"]);assert_eq!(health["ok"],true);assert_eq!(health["result"]["service"],"running");
+    assert_eq!(health["result"]["limits"]["request_bytes"],8192);
+    assert_eq!(health["result"]["limits"]["response_bytes"],262144);
+    assert_eq!(health["result"]["limits"]["debug_window_seconds"],60);
+    // Debug IPC is same-UID Unix only, no token; unknown TV is NOT_FOUND.
+    let dbg=Command::new(CTL).args(["--json","--socket",sock,"debug","events","start","nope"]).output().unwrap();
+    assert_eq!(dbg.status.code(),Some(3));assert_eq!(serde_json::from_slice::<Value>(&dbg.stdout).unwrap()["error"]["code"],"NOT_FOUND");
     let status=output(CTL,&["--json","--socket",sock,"status"]);assert_eq!(status["result"]["devices"],json!([]));
     let v0=Command::new(ENGINE).args(["rpcd","call","status"]).env("SBTV_SOCKET",&socket).output().unwrap();
     assert!(v0.status.success());assert_eq!(serde_json::from_slice::<Value>(&v0.stdout).unwrap(),json!({"devices":[]}));

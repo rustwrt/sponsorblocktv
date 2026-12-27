@@ -59,6 +59,34 @@ class MatrixTest(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 build_arch.verify_elf(entry, path)
 
+    def test_gate_includes_mt7621_and_x86_64(self):
+        doc = build_arch.validate(quiet=True)
+        gate = {t["arch"]: t for t in doc["targets"] if t["gate"]}
+        self.assertIn("x86_64", gate)
+        self.assertIn("mipsel_24kc", gate)  # MT7621 class
+        # Exact CPU model, no FPU: 74Kf would hide hard-float ABI bugs.
+        self.assertEqual(gate["mipsel_24kc"]["qemu"],
+                         {"bin": "qemu-mipsel-static", "cpu": "24Kc"})
+        for arch, entry in gate.items():
+            if arch != "x86_64":
+                self.assertTrue(entry.get("qemu"), arch)
+
+    def test_mips_hard_float_rejected_soft_ok(self):
+        entry = {"arch": "mipsel_24kc",
+                 "elf": {"class": 32, "endian": "little", "machine": 8,
+                         "flags_mask": 0xF0001000, "flags_value": 0x70001000}}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bin"
+            path.write_bytes(fake_elf(32, "little", 8, 0x70001400))  # hard-float
+            with self.assertRaises(SystemExit):
+                build_arch.verify_elf(entry, path)
+            path.write_bytes(fake_elf(32, "little", 8, 0x70001800))  # soft-float
+            build_arch.verify_elf(entry, path)
+            # Wrong endian/machine/flags are rejected too (armeb/fa526 class).
+            path.write_bytes(fake_elf(32, "big", 8, 0x70001800))
+            with self.assertRaises(SystemExit):
+                build_arch.verify_elf(entry, path)
+
     def test_aggregate_requires_105(self):
         doc = build_arch.validate(quiet=True)
         source = "1" * 40

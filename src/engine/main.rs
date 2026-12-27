@@ -1,3 +1,5 @@
+#[cfg(test)]
+use std::os::unix::fs::PermissionsExt;
 mod ipc_v1;
 mod ipc_socket;
 mod lounge;
@@ -9,7 +11,7 @@ use std::{
     env, fs,
     io::{Read, Write},
     os::unix::{
-        fs::{OpenOptionsExt, PermissionsExt},
+        fs::OpenOptionsExt,
         net::UnixStream,
     },
     path::{Path, PathBuf},
@@ -76,11 +78,12 @@ fn valid(k: &str, v: &str) -> bool {
         "statistics" | "auto_play" | "mute_ads" | "skip_ads" | "skip_sponsorblock" => {
             matches!(v, "0" | "1")
         }
+        "auto_mute_mode" => matches!(v, "off" | "normal" | "aggressive"),
         _ => false,
     }
 }
 fn policy(cfg: &Value, d: &Value, path: &Path) -> Result<Value> {
-    let mut policy = json!({"controller_mode":"cooperative","minimum_skip_length":"1","skip_categories":"sponsor","statistics":"0","skip_ads":"1","mute_ads":"1","auto_play":"1","skip_sponsorblock":"1"});
+    let mut policy = json!({"controller_mode":"cooperative","minimum_skip_length":"1","skip_categories":"sponsor","statistics":"0","skip_ads":"1","mute_ads":"1","auto_mute_mode":"normal","auto_play":"1","skip_sponsorblock":"1"});
     let saved = if path.exists() {
         read(path)?
     } else {
@@ -104,7 +107,38 @@ fn policy(cfg: &Value, d: &Value, path: &Path) -> Result<Value> {
             }
         }
     }
+    // Auto Mute precedence per tier (global, device, saved): an
+    // explicit enum wins within its tier over the legacy mute_ads
+    // boolean; absent means inherit; malformed enum fails closed.
+    // mute_ads is kept in sync (1 only for normal) so an older binary
+    // downgrades to no-mute for aggressive instead of guessing.
+    let mut mode = "normal";
+    for src in [cfg, d, &saved] {
+        if let Some(v) = src.get("auto_mute_mode") {
+            mode = v.as_str().filter(|v| valid("auto_mute_mode", v)).ok_or("invalid auto mute mode")?;
+        } else if let Some(v) = src.get("mute_ads") {
+            match v {
+                Value::Bool(true) => mode = "normal",
+                Value::Bool(false) => mode = "off",
+                Value::String(x) if x == "1" => mode = "normal",
+                Value::String(x) if x == "0" => mode = "off",
+                _ => {}
+            }
+        }
+    }
+    policy["auto_mute_mode"] = json!(mode);
+    policy["mute_ads"] = json!(if mode == "normal" { "1" } else { "0" });
     Ok(policy)
+}
+/// Keep the legacy boolean and the enum consistent on every write,
+/// whichever key the backend used.
+fn synchronize_audio_policy(p: &mut Value, key: &str, value: &str) {
+    if key == "auto_mute_mode" {
+        p["mute_ads"] = json!(if value == "normal" { "1" } else { "0" });
+    }
+    if key == "mute_ads" {
+        p["auto_mute_mode"] = json!(if value == "1" { "normal" } else { "off" });
+    }
 }
 type State = Arc<Mutex<Value>>;
 struct Device {
@@ -131,6 +165,7 @@ fn rpc(devices: &[Device], mut req: Value, server: &mut ipc_v1::Server) -> Resul
             }
             let mut p = s["policy_overrides"].clone();
             p[key] = json!(val);
+            synchronize_audio_policy(&mut p, key, val);
             save(&d.policy, &p)?;
             s["policy_overrides"] = p.clone();
             return Ok(json!({"ok":true,"saved":true,"policies":p}));
@@ -317,10 +352,13 @@ fn run() -> Result<()> {
             cfg.clone(),
             d["offset"].as_f64().unwrap_or(0.0) / 1000.0,
         )?;
+        server.register_debug(id, player.debug_handle())?;
         thread::Builder::new()
             .name("lounge".into())
             .spawn(move || lounge::run(&mut player, rx, screen, controller))?;
     }
+    // Expire debug captures even if nobody reads them again.
+    rustwrt_cast_core::survey_diag::janitor(server.debug_weak_handles())?;
     for stream in listener.incoming().flatten() {
         let _ = serve(stream, &devices, &mut server);
     }
@@ -392,4 +430,26 @@ mod api_tests {
         fs::remove_file(path)?;
         Ok(())
     }
+    #[test]
+    fn auto_mute_policy_tiers_and_legacy_compat() -> Result<()> {
+        let missing = PathBuf::from("/nonexistent/sbtv-policy-test");
+        // Legacy only.
+        let p = policy(&json!({"mute_ads": "0"}), &json!({}), &missing)?;
+        assert_eq!(p["auto_mute_mode"], "off"); assert_eq!(p["mute_ads"], "0");
+        let p = policy(&json!({}), &json!({}), &missing)?;
+        assert_eq!(p["auto_mute_mode"], "normal"); assert_eq!(p["mute_ads"], "1");
+        // Explicit enum wins within its tier.
+        let p = policy(&json!({"mute_ads": "1", "auto_mute_mode": "aggressive"}), &json!({}), &missing)?;
+        assert_eq!(p["auto_mute_mode"], "aggressive"); assert_eq!(p["mute_ads"], "0");
+        // Higher tier legacy boolean overrides lower tier enum.
+        let p = policy(&json!({"auto_mute_mode": "aggressive"}), &json!({"mute_ads": true}), &missing)?;
+        assert_eq!(p["auto_mute_mode"], "normal"); assert_eq!(p["mute_ads"], "1");
+        // Higher tier enum overrides lower tier legacy.
+        let p = policy(&json!({"mute_ads": "0"}), &json!({"auto_mute_mode": "aggressive"}), &missing)?;
+        assert_eq!(p["auto_mute_mode"], "aggressive");
+        // Malformed enum fails closed.
+        assert!(policy(&json!({"auto_mute_mode": "loud"}), &json!({}), &missing).is_err());
+        Ok(())
+    }
+
 }

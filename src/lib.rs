@@ -11,6 +11,7 @@ pub mod discovery;
 
 pub mod identity;
 pub mod ipc_peer;
+pub mod survey_diag;
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 const PLATFORM: &str = "receiver-0";

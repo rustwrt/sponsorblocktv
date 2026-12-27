@@ -6,9 +6,15 @@ pub const CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const PROTOCOL_API: u32 = 1;
 pub const ENGINE_METHODS: &[&str] = &[
     "health", "status", "device.list", "device.show", "policy.get",
-    "policy.set", "playback.control", "command.status",
+    "policy.set", "debug.events.start", "debug.events.read",
+    "debug.events.stop", "playback.control", "command.status",
 ];
+/// Auto Mute policy values accepted by policy.set / legacy config.
+/// `mute_ads` stays as the legacy boolean: 1 = normal, 0 = off;
+/// aggressive is only reachable through the explicit enum.
+pub const AUTO_MUTE_MODES: &[&str] = &["off", "normal", "aggressive"];
 pub fn info(binary: &str, capabilities: &[&str]) -> Value {
+    let engine_side = binary != "sponsorblocktv-cast-bridge";
     json!({
         "schema":1,
         "binary":binary,
@@ -20,6 +26,18 @@ pub fn info(binary: &str, capabilities: &[&str]) -> Value {
         "supported_protocols":[0,1], // shared core contract baseline
         "ipc_protocols":if binary=="sponsorblocktv-cast-bridge"{json!([])}else if binary=="sponsorblocktvctl"{json!([1])}else{json!([0,1])},
         "capabilities":capabilities,
+        "auto_mute_modes":if engine_side{json!(AUTO_MUTE_MODES)}else{json!([])},
+        "debug_events":if engine_side{json!({
+            "methods":["debug.events.start","debug.events.read","debug.events.stop"],
+            "transport":"unix-same-uid",
+            "token_required":false,
+            "window_seconds":60,
+            "max_events":256,
+            "retained_events":32,
+            "raw_values":false,
+            "premium_dismiss":false,
+        })}else{Value::Null},
+        "connection_states":if engine_side{json!(["connected","checking","reconnecting","offline","auth_error"])}else{json!([])},
     })
 }
 pub fn engine_info() -> Value {

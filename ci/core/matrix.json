@@ -696,7 +696,7 @@
       },
       "qemu": {
         "bin": "qemu-mipsel-static",
-        "cpu": "74Kf"
+        "cpu": "24Kc"
       }
     },
     {

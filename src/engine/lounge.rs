@@ -12,6 +12,7 @@ fn disconnect_category(reason: Option<&str>) -> &'static str {
     }
 }
 struct Session {
+    debug_reader: Option<rustwrt_cast_core::survey_diag::ReaderEpoch>,
     sid: String,
     gsession: String,
     aid: i64,
@@ -69,9 +70,36 @@ impl Session {
         match e[1][0].as_str().ok_or("event name")? {
             "c" => self.sid = e[1][1].as_str().ok_or("sid")?.into(),
             "S" => self.gsession = e[1][1].as_str().ok_or("session")?.into(),
-            "loungeScreenDisconnected" => return Err(disconnect_category(e[1][1]["reason"].as_str()).into()),
-            "stop" => return Err("offline:stop".into()),
-            name => p.event(name, &e[1][1]),
+            "loungeScreenDisconnected" => {
+                drop(self.debug_reader.take());
+                return Err(disconnect_category(e[1][1]["reason"].as_str()).into());
+            }
+            "stop" => {
+                drop(self.debug_reader.take());
+                return Err("offline:stop".into());
+            }
+            name => {
+                let screen_was_here = p.screen_here();
+                if let Some(d) = &self.debug_reader {
+                    d.observe(name, &e[1][1]);
+                }
+                p.event(name, &e[1][1]);
+                // A full, newly sequenced roster removing the
+                // previously confirmed screen is stronger evidence
+                // than silence. Reconnect and recheck availability
+                // rather than claiming physical power is off on a
+                // transient roster change. Idle (valid state, no
+                // video) is connected, not disconnected.
+                if name == "loungeStatus" && screen_was_here && !p.screen_here() {
+                    drop(self.debug_reader.take());
+                    return Err("screen_missing".into());
+                }
+                if p.debug_confirmed(name, &e[1][1]) {
+                    if let Some(d) = &self.debug_reader {
+                        d.confirm();
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -131,6 +159,7 @@ fn bind(p: &mut Player, controller: &str, token: &str) -> Result<Session> {
         Some(&data),
     )?;
     let mut s = Session {
+        debug_reader: None,
         sid: String::new(),
         gsession: String::new(),
         aid: -1,
@@ -278,6 +307,16 @@ fn subscribe(epoch: u64, s: &Session, tx: mpsc::SyncSender<Input>) -> Result<Rea
         })?;
     Ok(guard)
 }
+fn screen_joined(p: &mut Player, was_here: bool) -> bool {
+    let joined = !was_here && p.screen_here();
+    // A first roster received after valid receiver data must not refresh
+    // the confirmed receiver timestamp. Preserve the existing initial
+    // bind grace.
+    if joined && !p.connected() {
+        p.last = Instant::now();
+    }
+    joined
+}
 fn stalled(age: Duration, urgent: bool, playing: bool) -> bool {
     age >= Duration::from_millis(if urgent {
         1900
@@ -311,6 +350,7 @@ fn session(p: &mut Player, commands: &mpsc::Receiver<Value>, mut s: Session) -> 
     let mut epoch = 0;
     let mut recovered = None;
     let mut reader = subscribe(epoch, &s, tx.clone())?;
+    s.debug_reader = rustwrt_cast_core::survey_diag::ReaderEpoch::begin(p.debug_handle());
     let mut poll = Instant::now();
     let mut retry = 0;
     let mut opened = Instant::now();
@@ -328,8 +368,7 @@ fn session(p: &mut Player, commands: &mpsc::Receiver<Value>, mut s: Session) -> 
                 let screen_was_here = p.screen_here();
                 s.apply(e, p)?;
                 retry = 0;
-                if !screen_was_here && p.screen_here() {
-                    p.last = Instant::now();
+                if screen_joined(p, screen_was_here) {
                     poll = Instant::now();
                     volume = true;
                 }
@@ -367,6 +406,7 @@ fn session(p: &mut Player, commands: &mpsc::Receiver<Value>, mut s: Session) -> 
                 }
             }
             Ok(Input::End(id, reason)) if id == epoch => {
+                drop(s.debug_reader.take());
                 if reason == "HTTP 401" {
                     eprintln!("Lounge 401 on event stream");
                 }
@@ -387,6 +427,8 @@ fn session(p: &mut Player, commands: &mpsc::Receiver<Value>, mut s: Session) -> 
                 reader.0.close();
                 epoch += 1;
                 reader = subscribe(epoch, &s, tx.clone())?;
+                s.debug_reader =
+                    rustwrt_cast_core::survey_diag::ReaderEpoch::begin(p.debug_handle());
                 opened = Instant::now();
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => return Err("reader".into()),
@@ -413,9 +455,12 @@ fn session(p: &mut Player, commands: &mpsc::Receiver<Value>, mut s: Session) -> 
             && opened.elapsed() >= Duration::from_millis(1500)
         {
             recovered = Some(p.last);
+            drop(s.debug_reader.take());
             reader.0.close();
             epoch += 1;
             reader = subscribe(epoch, &s, tx.clone())?;
+            s.debug_reader =
+                rustwrt_cast_core::survey_diag::ReaderEpoch::begin(p.debug_handle());
             opened = Instant::now();
             poll = opened;
             volume = true;
@@ -550,7 +595,7 @@ pub fn run(p: &mut Player, commands: mpsc::Receiver<Value>, screen: String, cont
             (200u64 << (failures - 1)).min(1500)
         };
         let category = match error.as_str() {
-            "auth" | "stale" | "stream" | "bind" | "connect" | "TLS handshake" | "offline"
+            "auth" | "stale" | "stream" | "screen_missing" | "bind" | "connect" | "TLS handshake" | "offline"
             | "offline:compromisedReceiver" | "offline:screenDisconnected" | "offline:stop" => {
                 error.as_str()
             }
@@ -574,6 +619,7 @@ fn resume_and_disconnect() -> Result<()> {
         0.,
     )?;
     let mut s = Session {
+        debug_reader: None,
         sid: "a".into(),
         gsession: "b".into(),
         aid: 1,
@@ -594,6 +640,64 @@ fn resume_and_disconnect() -> Result<()> {
         .unwrap_err().to_string(), "offline:stop");
     p.reset("offline");
     assert!(!p.connected());
+    Ok(())
+}
+
+#[test]
+fn full_roster_screen_loss_is_immediate_but_initial_or_bad_roster_is_not() -> Result<()> {
+    let mut p = Player::new(Arc::new(Mutex::new(json!({}))), PathBuf::from("/nonexistent/test"), json!({}), 0.)?;
+    p.reset("checking");
+    let mut s = Session { debug_reader: None, sid: "a".into(), gsession: "b".into(), aid: 0, rid: 1, offset: 1, token: "dummy".into(), name: "test".into() };
+    let event = |n, devices| json!([n, ["loungeStatus", {"devices": devices}]]);
+    s.apply(event(1, json!([])), &mut p)?;
+    assert!(p.waiting_for_screen());
+    assert!(!p.connected());
+    // Idle receiver data (state -1, no video) is connected, and a
+    // first roster after it does not replace its liveness timestamp.
+    s.apply(json!([2, ["nowPlaying", {"state": -1}]]), &mut p)?;
+    assert!(p.connected());
+    let old = Instant::now() - Duration::from_secs(10);
+    p.last = old;
+    s.apply(event(3, json!([{"type": "LOUNGE_SCREEN"}])), &mut p)?;
+    assert!(screen_joined(&mut p, false));
+    assert_eq!(p.last, old);
+    s.apply(event(4, json!([null])), &mut p)?;
+    s.apply(event(5, json!([{"type": "UNKNOWN"}])), &mut p)?;
+    s.apply(event(3, json!([])), &mut p)?; // stale AID cannot remove screen
+    assert!(p.screen_here());
+    assert!(p.connected());
+    assert_eq!(
+        s.apply(event(6, json!([{"type": "REMOTE_CONTROL"}])), &mut p).unwrap_err().to_string(),
+        "screen_missing"
+    );
+    assert!(!p.screen_here());
+    p.reset("reconnecting");
+    assert!(!p.connected());
+    Ok(())
+}
+
+#[test]
+fn debug_lounge_dedup_and_disconnect() -> Result<()> {
+    let mut p = Player::new(Arc::new(Mutex::new(json!({}))), PathBuf::from("/nonexistent/test"), json!({}), 0.)?;
+    let mut s = Session {
+        sid: "a".into(), gsession: "b".into(), aid: 0, rid: 1, offset: 1,
+        token: "dummy".into(), name: "test".into(),
+        debug_reader: rustwrt_cast_core::survey_diag::ReaderEpoch::begin(p.debug_handle()),
+    };
+    // Capture cannot start before confirmed receiver evidence.
+    assert!(p.debug_handle().lock().unwrap().start().is_err());
+    s.apply(json!([1, ["nowPlaying", {"state": 1}]]), &mut p)?;
+    let h = p.debug_handle();
+    assert!(h.lock().unwrap().start().is_ok());
+    s.apply(json!([1, ["unknownEvent", {"state": 1}]]), &mut p)?; // stale AID dedup
+    assert_eq!(h.lock().unwrap().read()["records"], json!([]));
+    // Premium/survey shape is recorded sanitized; nothing is dismissed.
+    s.apply(json!([2, ["onPremiumOfferStateChange", {"state": 23, "canDismiss": true, "secret": "secret"}]]), &mut p)?;
+    let read = h.lock().unwrap().read();
+    assert_eq!(read["records"].as_array().unwrap().len(), 1);
+    assert!(!read.to_string().contains("secret"));
+    assert!(s.apply(json!([3, ["loungeScreenDisconnected"]]), &mut p).is_err());
+    assert_eq!(h.lock().unwrap().read()["records"], json!([]));
     Ok(())
 }
 
@@ -722,6 +826,7 @@ fn early_control_completion_cannot_start_second_probe() {
 #[test]
 fn volume_verification_keeps_request_sequence() -> Result<()> {
     let mut s = Session {
+        debug_reader: None,
         sid: "a".into(),
         gsession: "b".into(),
         aid: 2,

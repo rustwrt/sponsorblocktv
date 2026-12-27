@@ -14,11 +14,12 @@ Package and binary names are unchanged.
 |---|---|
 | `sponsorblocktv-cast-bridge` | Cast V2 / YouTube MDX bridge: `self-test`, `interfaces`, `discover [path]`, `query host [name]`, `query-lan host`, `probe-lan host uuid path` |
 | `sponsorblocktv-engine` | Lounge playback and ad handling daemon |
-| `sponsorblocktvctl` | Local API v1 CLI (`--json core-info`, `health`, `status`, `devices`, `policy`, `playback`, `watch`) |
+| `sponsorblocktvctl` | Local API v1 CLI (`--json core-info`, `health`, `status`, `devices`, `policy`, `playback`, `watch`, `debug events start|read|stop ID`) |
 
 All three report a common identity via `core-info`: schema, binary role,
 core version, build revision, source SHA, build ID, protocol API and
-capabilities. The build ID is compiled in, not runtime environment data.
+capabilities (including `auto_mute_modes` and `debug_events` limits on
+engine/CLI). The build ID is compiled in, not runtime environment data.
 
 ## Local API v1
 
@@ -31,6 +32,44 @@ input fails closed.
 ```json
 {"v":1,"id":"client-unique-request","method":"status","params":{}}
 ```
+
+Methods: `health`, `status`, `device.list`, `device.show`, `policy.get`,
+`policy.set`, `debug.events.start|read|stop`, `playback.control`,
+`command.status`. `health` reports the IPC limits (request/response
+bytes, replay window, debug caps) so the backend can negotiate instead
+of guessing. Connection state is evidence-based: only a well-formed
+receiver event (idle state `-1` counts) marks a TV `connected`; a full
+roster removing the confirmed screen, `loungeScreenDisconnected` or
+`stop` drops it to `reconnecting`/`offline`, and malformed/unknown
+events never refresh liveness.
+
+## Auto Mute
+
+Per-TV policy `auto_mute_mode`: `off` | `normal` | `aggressive`
+(`sponsorblocktvctl policy set ID auto_mute_mode aggressive`). The
+legacy `mute_ads` boolean stays compatible (`1` = normal, `0` = off;
+explicit enum wins within each config tier, and writes keep both keys
+in sync, with `mute_ads=0` for aggressive so an older binary downgrades
+to no-mute). Normal mutes ads only. Aggressive also mutes confirmed
+idle/paused/buffering playback, but only with a confirmed roster,
+exactly one controller, fresh playback+audio samples and no manual or
+navigation conflict; a pre-muted TV is never acquired, external
+volume/unmute relinquishes ownership and suppresses re-mute until main
+playback resumes, and restore waits for confirmed main Playing. Each
+TV is independent (multi-TV safe). Anonymous `onVolumeChanged`
+matching is inferred ownership, not authenticated attribution.
+
+## Debug events
+
+`debug.events.start|read|stop {id}` (CLI: `debug events start ID`)
+captures TV event *shapes* for 60 s: at most 256 events seen, last 32
+sanitized records retained (allowlisted event names, field names/types
+only, unknown names as per-window keyed labels). No raw values, no
+token (exact `{id}` params; same-UID Unix IPC only), no disk log, no
+upload. Capture requires a confirmed current receiver stream and is
+cleared on disconnect/reader replacement/expiry. Survey/Premium
+overlays are recorded shape-only; there is no automatic dismissal
+until receiver controls are verified.
 
 ## Build: static, no SDK, 35 architectures
 
@@ -50,6 +89,17 @@ CI (`.github/workflows/core.yml`) builds all 35 OpenWrt 25.12 architectures
 - the aggregate job requires exactly 105 binaries, verifies ELF
   class/endian/machine/flags, no `PT_INTERP` and no `DT_NEEDED`, and emits
   `manifest.json` + `SHA256SUMS`,
+- cache keys cover `build.py`, `matrix.json`, target JSONs, toolchain
+  lock and `Cargo.lock`, so a build-logic change cannot reuse a stale
+  sysroot/target cache,
+- release (manual dispatch only) packs 35 per-arch tarballs, signs
+  `manifest.json`/`SHA256SUMS`/tarballs with a Sigstore build-provenance
+  attestation (`gh attestation verify manifest.json --repo
+  rustwrt/sponsorblocktv-core`), creates a draft, verifies the exact
+  37 assets, then publishes; any failure deletes the draft and leaves
+  the previous release untouched, and an existing tag is never
+  overwritten. Provenance signing does not replace the offline
+  production key for the package feed,
 - size profile: `opt-level = "z"`, fat LTO, stripped symbols.
 
 Static binaries run on OpenWrt 24.x and 25.x. The package init script must
