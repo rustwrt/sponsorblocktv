@@ -6,58 +6,78 @@
 #include <stdint.h>
 #include <string.h>
 
+#if defined(__arm__) && defined(__ARM_ARCH) && __ARM_ARCH < 6
+/* ARMv4/v5 have no ldrex/strex; musl pthread mutex + futex path
+ * recurses/overflows under qemu and old kernels. Use the kernel
+ * kuser cmpxchg helper directly as a spinlock. */
+static volatile int lock_word;
+static void sbtv_lock(void) {
+  typedef int (*kuser_cmpxchg_t)(int, int, volatile int *);
+  kuser_cmpxchg_t cmpxchg = (kuser_cmpxchg_t)0xffff0fc0;
+  while (cmpxchg(0, 1, &lock_word) != 0) { }
+}
+static void sbtv_unlock(void) {
+  typedef void (*kuser_barrier_t)(void);
+  ((kuser_barrier_t)0xffff0fa0)();
+  lock_word = 0;
+  ((kuser_barrier_t)0xffff0fa0)();
+}
+#else
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static void sbtv_lock(void) { pthread_mutex_lock(&lock); }
+static void sbtv_unlock(void) { pthread_mutex_unlock(&lock); }
+#endif
 
 #define ATOMIC_OPS(N, T)                                                     \
   T __atomic_load_##N(const volatile void *p, int mo) {                      \
-    (void)mo; T v; pthread_mutex_lock(&lock);                                \
+    (void)mo; T v; sbtv_lock();                                \
     memcpy(&v, (const void *)p, sizeof v);                                   \
-    pthread_mutex_unlock(&lock); return v; }                                 \
+    sbtv_unlock(); return v; }                                 \
   void __atomic_store_##N(volatile void *p, T v, int mo) {                   \
-    (void)mo; pthread_mutex_lock(&lock);                                     \
+    (void)mo; sbtv_lock();                                     \
     memcpy((void *)p, &v, sizeof v);                                         \
-    pthread_mutex_unlock(&lock); }                                           \
+    sbtv_unlock(); }                                           \
   T __atomic_exchange_##N(volatile void *p, T v, int mo) {                   \
-    (void)mo; T old; pthread_mutex_lock(&lock);                              \
+    (void)mo; T old; sbtv_lock();                              \
     memcpy(&old, (void *)p, sizeof old);                                     \
     memcpy((void *)p, &v, sizeof v);                                         \
-    pthread_mutex_unlock(&lock); return old; }                               \
+    sbtv_unlock(); return old; }                               \
   _Bool __atomic_compare_exchange_##N(volatile void *p, void *expected,       \
                                       T desired, _Bool weak, int s, int f) { \
     (void)weak; (void)s; (void)f; T cur;                                     \
-    pthread_mutex_lock(&lock);                                               \
+    sbtv_lock();                                               \
     memcpy(&cur, (void *)p, sizeof cur);                                     \
     _Bool ok = memcmp(&cur, expected, sizeof cur) == 0;                      \
     if (ok) memcpy((void *)p, &desired, sizeof desired);                     \
     else memcpy(expected, &cur, sizeof cur);                                 \
-    pthread_mutex_unlock(&lock); return ok; }                                \
+    sbtv_unlock(); return ok; }                                \
   T __atomic_fetch_add_##N(volatile void *p, T v, int mo) {                  \
-    (void)mo; T old; pthread_mutex_lock(&lock);                              \
+    (void)mo; T old; sbtv_lock();                              \
     memcpy(&old, (void *)p, sizeof old); T nv = old + v;                     \
     memcpy((void *)p, &nv, sizeof nv);                                       \
-    pthread_mutex_unlock(&lock); return old; }                               \
+    sbtv_unlock(); return old; }                               \
   T __atomic_fetch_sub_##N(volatile void *p, T v, int mo) {                  \
     return __atomic_fetch_add_##N(p, (T)-v, mo); }                           \
   T __atomic_fetch_and_##N(volatile void *p, T v, int mo) {                  \
-    (void)mo; T old; pthread_mutex_lock(&lock);                              \
+    (void)mo; T old; sbtv_lock();                              \
     memcpy(&old, (void *)p, sizeof old); T nv = old & v;                     \
     memcpy((void *)p, &nv, sizeof nv);                                       \
-    pthread_mutex_unlock(&lock); return old; }                               \
+    sbtv_unlock(); return old; }                               \
   T __atomic_fetch_or_##N(volatile void *p, T v, int mo) {                   \
-    (void)mo; T old; pthread_mutex_lock(&lock);                              \
+    (void)mo; T old; sbtv_lock();                              \
     memcpy(&old, (void *)p, sizeof old); T nv = old | v;                     \
     memcpy((void *)p, &nv, sizeof nv);                                       \
-    pthread_mutex_unlock(&lock); return old; }                               \
+    sbtv_unlock(); return old; }                               \
   T __atomic_fetch_xor_##N(volatile void *p, T v, int mo) {                  \
-    (void)mo; T old; pthread_mutex_lock(&lock);                              \
+    (void)mo; T old; sbtv_lock();                              \
     memcpy(&old, (void *)p, sizeof old); T nv = old ^ v;                     \
     memcpy((void *)p, &nv, sizeof nv);                                       \
-    pthread_mutex_unlock(&lock); return old; }                               \
+    sbtv_unlock(); return old; }                               \
   T __atomic_fetch_nand_##N(volatile void *p, T v, int mo) {                 \
-    (void)mo; T old; pthread_mutex_lock(&lock);                              \
+    (void)mo; T old; sbtv_lock();                              \
     memcpy(&old, (void *)p, sizeof old); T nv = ~(old & v);                  \
     memcpy((void *)p, &nv, sizeof nv);                                       \
-    pthread_mutex_unlock(&lock); return old; }
+    sbtv_unlock(); return old; }
 
 ATOMIC_OPS(1, uint8_t)
 ATOMIC_OPS(2, uint16_t)
@@ -77,22 +97,22 @@ void sbtv_atomic_load(unsigned size, const volatile void *src, void *dst,
                       int mo) __asm__("__atomic_load");
 void sbtv_atomic_load(unsigned size, const volatile void *src, void *dst,
                       int mo) {
-  (void)mo; pthread_mutex_lock(&lock);
-  memcpy(dst, (const void *)src, size); pthread_mutex_unlock(&lock);
+  (void)mo; sbtv_lock();
+  memcpy(dst, (const void *)src, size); sbtv_unlock();
 }
 void sbtv_atomic_store(unsigned size, volatile void *dst, void *src, int mo)
     __asm__("__atomic_store");
 void sbtv_atomic_store(unsigned size, volatile void *dst, void *src, int mo) {
-  (void)mo; pthread_mutex_lock(&lock);
-  memcpy((void *)dst, src, size); pthread_mutex_unlock(&lock);
+  (void)mo; sbtv_lock();
+  memcpy((void *)dst, src, size); sbtv_unlock();
 }
 void sbtv_atomic_exchange(unsigned size, volatile void *p, void *val,
                           void *old, int mo) __asm__("__atomic_exchange");
 void sbtv_atomic_exchange(unsigned size, volatile void *p, void *val,
                           void *old, int mo) {
-  (void)mo; pthread_mutex_lock(&lock);
+  (void)mo; sbtv_lock();
   memcpy(old, (void *)p, size); memcpy((void *)p, val, size);
-  pthread_mutex_unlock(&lock);
+  sbtv_unlock();
 }
 _Bool sbtv_atomic_compare_exchange(unsigned size, volatile void *p,
                                    void *expected, void *desired, _Bool weak,
@@ -102,11 +122,11 @@ _Bool sbtv_atomic_compare_exchange(unsigned size, volatile void *p,
                                    void *expected, void *desired, _Bool weak,
                                    int s, int f) {
   (void)weak; (void)s; (void)f;
-  pthread_mutex_lock(&lock);
+  sbtv_lock();
   _Bool ok = memcmp((void *)p, expected, size) == 0;
   if (ok) memcpy((void *)p, desired, size);
   else memcpy(expected, (void *)p, size);
-  pthread_mutex_unlock(&lock); return ok;
+  sbtv_unlock(); return ok;
 }
 
 #define SYNC_OPS(N, T)                                                       \
@@ -167,6 +187,6 @@ SYNC_OPS(8, uint64_t)
 
 void sbtv_sync_synchronize(void) __asm__("__sync_synchronize");
 void sbtv_sync_synchronize(void) {
-  pthread_mutex_lock(&lock);
-  pthread_mutex_unlock(&lock);
+  sbtv_lock();
+  sbtv_unlock();
 }
