@@ -60,8 +60,6 @@ jobs:
   plan:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    env:
-      SBTV_CACHE_DIR: ${{ runner.temp }}/sbtv-cache
     outputs:
       gate: ${{ steps.plan.outputs.gate }}
       rest: ${{ steps.plan.outputs.rest }}
@@ -77,12 +75,16 @@ jobs:
           python3 ci/trial_manifest.py --check-source
           python3 ci/test_release_gate.py
       - name: Pinned nightly toolchain (hash-verified)
+        env:
+          SBTV_CACHE_DIR: ${{ runner.temp }}/sbtv-cache
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y libssl-dev pkg-config zstd
           python3 ci/no-sdk/build-arch.py --setup-toolchain
       - name: Host tests (locked, discovery)
+        env:
+          SBTV_CACHE_DIR: ${{ runner.temp }}/sbtv-cache
         run: |
           set -euo pipefail
           export PATH="$SBTV_CACHE_DIR/rust/bin:$PATH"
@@ -101,8 +103,6 @@ jobs:
     needs: plan
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    env:
-      SBTV_CACHE_DIR: ${{ runner.temp }}/sbtv-cache
     strategy:
       fail-fast: false
       max-parallel: 10
@@ -136,6 +136,7 @@ jobs:
           restore-keys: sbtv-target-${{ matrix.arch }}-
       - name: Build static ${{ matrix.arch }} (musl + OpenSSL, qemu smoke)
         env:
+          SBTV_CACHE_DIR: ${{ runner.temp }}/sbtv-cache
           SBTV_SYSROOT_DIR: ${{ runner.temp }}/sbtv-sysroot
           SBTV_TARGET_DIR: ${{ runner.temp }}/sbtv-target
         run: |
@@ -171,8 +172,6 @@ jobs:
     if: github.event_name != 'workflow_dispatch' || github.event.inputs.scope == 'full'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    env:
-      SBTV_CACHE_DIR: ${{ runner.temp }}/sbtv-cache
     strategy:
       fail-fast: false
       max-parallel: 19
@@ -206,6 +205,7 @@ jobs:
           restore-keys: sbtv-target-${{ matrix.arch }}-
       - name: Build static ${{ matrix.arch }} (musl + OpenSSL)
         env:
+          SBTV_CACHE_DIR: ${{ runner.temp }}/sbtv-cache
           SBTV_SYSROOT_DIR: ${{ runner.temp }}/sbtv-sysroot
           SBTV_TARGET_DIR: ${{ runner.temp }}/sbtv-target
         run: |
