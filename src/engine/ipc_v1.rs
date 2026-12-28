@@ -372,6 +372,40 @@ mod tests {
         let legacy_status=super::super::rpc(&devices,json!({"method":"status"}),&mut srv).unwrap();
         assert!(legacy_status["devices"][0].get("_command_ticket").is_none());
     }
+    // Use the actual r4 server and its mutation queue. A discarded response
+    // is not evidence that no side effect occurred. Across a fresh epoch,
+    // leave the uncertain request unresolved; do not resubmit it.
+    #[test]
+    fn handoff_trial_lost_reply_is_not_replayed_after_epoch_change() {
+        use super::super::handoff_trial::may_retry_mutation;
+        let (d,rx)=fixture();let devices=[d];
+        let mut old=Server::with_epoch("old".into());
+        let q=request("lost","playback.control",json!({"id":"dev","action":"next"}));
+        let accepted=old.dispatch(&devices,q.clone());
+        assert_eq!(accepted["ok"],true);
+        let command=accepted["result"]["command_id"].as_str().unwrap().to_owned();
+        assert_eq!(rx.try_recv().unwrap()["_command_ticket"],command);
+        // Same epoch, same ID, same params: actual replay cache, no duplicate.
+        assert_eq!(old.dispatch(&devices,q.clone()),accepted);
+        assert!(rx.try_recv().is_err());
+        // The command finished but its acknowledgement was lost by the caller.
+        {let mut s=devices[0].state.lock().unwrap();s["command_pending"]=json!(false);s["command_status"]=json!("sent");}
+        let old_health=old.dispatch(&devices,request("h0","health",json!({})));
+        drop(old);
+        let mut new=Server::with_epoch("new".into());
+        let new_health=new.dispatch(&devices,request("h1","health",json!({})));
+        assert_eq!(new.dispatch(&devices,request("lookup","command.status",json!({"id":"dev","command_id":command})))["error"]["code"],"NOT_FOUND");
+        if may_retry_mutation(old_health["result"]["epoch"].as_str(),
+                              new_health["result"]["epoch"].as_str(),Some(1)) {
+            // Deliberately gated: without this rule, fresh Server replay state
+            // cannot recognize the old request and would enqueue it again.
+            let _=new.dispatch(&devices,q);
+        }
+        assert!(rx.try_recv().is_err());
+        // A separate explicit user request is not a retry.
+        assert_eq!(new.dispatch(&devices,request("new-command","playback.control",json!({"id":"dev","action":"next"})))["ok"],true);
+        assert_eq!(rx.try_recv().unwrap()["action"],"next");
+    }
     #[test]
     fn typed_policy_validation_and_bounded_replay(){
         assert_eq!(policy_value("skip_ads",&json!(true)).unwrap(),"1");

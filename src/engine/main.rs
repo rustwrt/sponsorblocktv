@@ -1,5 +1,7 @@
 #[cfg(test)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(test)]
+mod handoff_trial;
 mod ipc_v1;
 mod ipc_socket;
 mod lounge;
