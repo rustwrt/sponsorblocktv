@@ -859,11 +859,40 @@ impl Player {
                 }
             }
             "onVolumeChanged" => {
-                if let Some(vol) = num(&d["volume"]).filter(|v| (0. ..=100.).contains(v)) {
+                let volume = num(&d["volume"]).filter(|v| (0. ..=100.).contains(v));
+                if let Some(vol) = volume {
                     s["volume"] = json!(vol as i64)
                 }
-                if let Some(m) = flag(&d["muted"]) {
-                    self.volume_seq += 1;
+                let muted = flag(&d["muted"]);
+                if muted.is_none() {
+                    // A changed volume alone is still manual/shared
+                    // intervention against a pending restore (or
+                    // sample-exact Aggressive ownership): relinquish
+                    // now instead of waiting for a muted field. It
+                    // is not a complete sample, so it never advances
+                    // volume_seq or opens a restore retry.
+                    if let Some(vol) = volume.map(|v| v as i64) {
+                        let restore_intervention = self
+                            .restore
+                            .as_ref()
+                            .is_some_and(|r| vol != r.volume);
+                        let aggressive_intervention = self.owned
+                            && auto_mute_mode(&s["policy_overrides"]) == "aggressive"
+                            && self.owned_volume.is_some_and(|owned| vol != owned);
+                        if restore_intervention || aggressive_intervention {
+                            self.clear_owned();
+                            self.audio_suppressed = true;
+                        }
+                    }
+                }
+                if let Some(m) = muted {
+                    // Only a complete muted + valid-volume sample is
+                    // fresh evidence for a restore retry. A muted-only
+                    // ack still runs the bookkeeping below, but must
+                    // not let a retry reuse the stale stored volume.
+                    if volume.is_some() {
+                        self.volume_seq += 1;
+                    }
                     // Captured before ack bookkeeping clears it.
                     let our_unmute = !m
                         && (self.unmute_sent.is_some()
@@ -2372,6 +2401,51 @@ fn restore_retry_needs_fresh_volume_and_is_bounded() {
     assert!(p.tick().is_none());
     p.event("nowPlaying", &json!({"state": 1, "videoId": "abcdefghijk", "currentTime": 10}));
     assert_eq!(p.tick().unwrap().1["muted"], false);
+}
+#[test]
+fn restore_retry_ignores_partial_volume_events() {
+    let mut p = restore_dispatched();
+    backdate_restore(&mut p, 3000);
+    // Neither half of an audio sample is fresh restore evidence:
+    // volume-only must not open the retry gate, and muted-only must
+    // not let a retry reuse the stale stored volume.
+    p.event("onVolumeChanged", &json!({"volume": 40}));
+    assert!(p.owned && p.restore.is_some(), "same volume is not intervention");
+    assert!(p.awaiting_volume());
+    assert!(p.tick().is_none(), "volume-only event must not retry restore");
+    p.event("onVolumeChanged", &json!({"muted": true}));
+    assert!(p.awaiting_volume(), "muted-only event still needs getVolume");
+    assert!(p.tick().is_none(), "muted-only event must not retry restore");
+    p.event("onVolumeChanged", &json!({"volume": 101, "muted": true}));
+    assert!(p.awaiting_volume(), "invalid volume is not a complete sample");
+    assert!(p.tick().is_none(), "invalid volume must not retry restore");
+    // The next complete sample reveals manual intervention during
+    // the pending window: cancel ownership instead of unmuting.
+    p.event("onVolumeChanged", &json!({"volume": 25, "muted": true}));
+    assert!(!p.owned);
+    assert!(p.tick().is_none());
+    // A muted-only unmute ack is still an ack: it closes ownership
+    // even though it does not advance the fresh-sample sequence.
+    let mut p = restore_dispatched();
+    p.event("onVolumeChanged", &json!({"muted": false}));
+    assert!(!p.owned && p.restore.is_none());
+}
+#[test]
+fn volume_only_manual_change_cancels_restore_immediately() {
+    // A changed volume is manual intervention even without a muted
+    // field; do not wait for a later complete sample.
+    let mut p = restore_dispatched();
+    p.event("onVolumeChanged", &json!({"volume": 25}));
+    assert!(!p.owned && p.restore.is_none() && p.audio_suppressed);
+    assert!(p.tick().is_none(), "manual volume must not be unmuted over");
+    // Same rule for sample-exact Aggressive ownership before restore.
+    let mut p = aggressive_tv();
+    p.event("nowPlaying", &json!({"state": -1, "videoId": ""}));
+    assert_eq!(p.tick().unwrap().1["muted"], true);
+    p.event("onVolumeChanged", &json!({"volume": 42, "muted": true}));
+    assert!(p.owned);
+    p.event("onVolumeChanged", &json!({"volume": 30}));
+    assert!(!p.owned && p.audio_suppressed);
 }
 #[test]
 fn restore_cancelled_by_user_volume_passive_and_stale_evidence() {
