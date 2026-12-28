@@ -324,6 +324,14 @@ pub struct Player {
     manual_deadline: Option<Instant>,
     seek: Option<(f64, f64, Instant)>,
     lookup: Option<mpsc::Receiver<(String, Value, Value)>>,
+    #[cfg(test)]
+    trial_metadata_group: Option<Arc<super::teardown_trial::TaskGroup>>,
+    #[cfg(test)]
+    trial_metadata_task: Option<super::teardown_trial::Cancel>,
+    #[cfg(test)]
+    trial_audio_unresolved: bool,
+    #[cfg(test)]
+    trial_unmuted_serial: Option<u64>,
     lookup_key: String,
     retry: Instant,
 }
@@ -375,15 +383,29 @@ impl Player {
             manual_deadline: None,
             seek: None,
             lookup: None,
+            #[cfg(test)] trial_metadata_group: None,
+            #[cfg(test)] trial_metadata_task: None,
+            #[cfg(test)] trial_audio_unresolved: false,
+            #[cfg(test)] trial_unmuted_serial: None,
             lookup_key: String::new(),
             retry: now,
         })
+    }
+    #[cfg(test)]
+    pub(super) fn attach_trial_metadata(&mut self, group:Arc<super::teardown_trial::TaskGroup>) {
+        self.trial_metadata_group=Some(group);
     }
     /// Trial-only internal evidence, read both BEFORE reset/drain can
     /// erase command flags and AFTER teardown. Does not infer safety
     /// from the public 'disconnected' value or mutate pending ownership.
     #[cfg(test)]
     pub(super) fn handoff_trial_clean(&self) -> bool {
+        if self.trial_metadata_task.as_ref().is_some_and(|t|!t.joined()) {return false;}
+        if self.trial_audio_unresolved {
+            let proven=self.trial_unmuted_serial.is_some_and(|serial|
+                self.trial_metadata_group.as_ref().is_some_and(|g|g.drained() && g.write_serial()==Some(serial)));
+            if !proven {return false;}
+        }
         let Ok(s) = self.state.lock() else { return false; };
         s["connection"] == "disconnected" && s["muted"] != true
             && s["command_pending"] == false && s["ad_active"] != true
@@ -454,6 +476,13 @@ impl Player {
         self.ad.is_some()
     }
     fn clear_owned(&mut self) {
+        #[cfg(test)]
+        if self.trial_metadata_group.is_some() && (self.owned || self.mute_sent.is_some() || self.unmute_sent.is_some() || self.restore.is_some()) {
+            // Expiry, reset or a manual volume-only report are not evidence
+            // of restored audio; remember unresolved ownership.
+            self.trial_audio_unresolved=true;
+            self.trial_unmuted_serial=None;
+        }
         self.owned = false;
         self.owned_volume = None;
         self.mute_sent = None;
@@ -581,6 +610,12 @@ impl Player {
         self.pending_video.clear();
         self.nav = json!({});
         self.lookup_key.clear();
+        #[cfg(test)]
+        if self.trial_metadata_group.is_some() {
+            if let Some(task)=self.trial_metadata_task.as_ref() {task.stop();}
+            // Drop stale results, but keep the actual task token until joined.
+            self.lookup=None;
+        }
         self.mute_at = None;
         if !self.owned {
             self.mute_sent = None;
@@ -1001,6 +1036,15 @@ impl Player {
                     }
                     s["muted"] = json!(m);
                     s["mute_known"] = json!(true);
+                    #[cfg(test)]
+                    if self.trial_audio_unresolved && m { self.trial_unmuted_serial=None; }
+                    #[cfg(test)]
+                    if self.trial_audio_unresolved && !m && volume.is_some() && !self.owned &&
+                       self.mute_sent.is_none() && self.unmute_sent.is_none() && self.restore.is_none() {
+                        // This observation is only provisional until all tasks
+                        // join and no later write admission changes the serial.
+                        self.trial_unmuted_serial=self.trial_metadata_group.as_ref().and_then(|g|g.write_serial());
+                    }
                 }
             }
             "onPlaybackSpeedChanged" => s["speed"] = json!(num(&d["playbackSpeed"]).unwrap_or(1.)),
@@ -1442,6 +1486,8 @@ impl Player {
             }
             if mute_eligible {
                 self.owned = true;
+                #[cfg(test)]
+                if self.trial_metadata_group.is_some(){self.trial_audio_unresolved=true;self.trial_unmuted_serial=None;}
                 self.owned_volume = num(&s["volume"]).map(|v| v as i64);
                 if s["ad_dispatch_ms"].is_null() {
                     s["ad_dispatch_ms"] =
@@ -1478,6 +1524,8 @@ impl Player {
         {
             self.aggressive_attempts += 1;
             self.owned = true;
+            #[cfg(test)]
+            if self.trial_metadata_group.is_some(){self.trial_audio_unresolved=true;self.trial_unmuted_serial=None;}
             self.owned_volume = num(&s["volume"]).map(|v| v as i64);
             self.mute_sent = Some(Instant::now());
             self.unmute_sent = None;
@@ -1597,7 +1645,13 @@ impl Player {
         let cats = text(&p["skip_categories"]);
         let minimum = num(&p["minimum_skip_length"]).unwrap_or(1.);
         let key = format!("{id}:{cats}:{minimum}:{}", p["skip_sponsorblock"]);
-        if self.lookup_key != key && self.lookup.is_none() && Instant::now() >= self.retry {
+        #[cfg(test)]
+        if self.trial_metadata_task.as_ref().is_some_and(|t|t.joined()) {self.trial_metadata_task=None;}
+        #[cfg(test)]
+        let metadata_ready=self.trial_metadata_task.is_none();
+        #[cfg(not(test))]
+        let metadata_ready=true;
+        if self.lookup_key != key && self.lookup.is_none() && metadata_ready && Instant::now() >= self.retry {
             let id = id.to_owned();
             let cats = cats.to_owned();
             s["segments"] = json!([]);
@@ -1608,15 +1662,38 @@ impl Player {
             let cfg = self.cfg.clone();
             let fetch = fetch && cats != "none";
             let key = key.clone();
-            let _=thread::Builder::new().name("metadata".into()).spawn(move||{
- let mut data=if fetch{segments(&cfg,&id,&cats,minimum).unwrap_or_default()}else{json!([])};
- if let Some(list)=cfg["channel_whitelist"].as_array().filter(|v|!v.is_empty()){
- let chan=channel(&id);
- if chan.is_empty()||list.iter().any(|c|c["id"]==chan){data=json!([])}
- }
- let meta=net::json(&format!("https://www.youtube.com/oembed?url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3D{id}&format=json"),None).unwrap_or_default();
- let _=tx.send((key,data,meta));
- });
+            let lookup=move |#[cfg(test)] stop:Option<super::teardown_trial::Cancel>|{
+                #[cfg(test)]
+                if stop.as_ref().is_some_and(|t|t.stopped()){return;}
+                let mut data=if fetch{segments(&cfg,&id,&cats,minimum).unwrap_or_default()}else{json!([])};
+                #[cfg(test)]
+                if stop.as_ref().is_some_and(|t|t.stopped()){return;}
+                if let Some(list)=cfg["channel_whitelist"].as_array().filter(|v|!v.is_empty()){
+                    let chan=channel(&id);
+                    if chan.is_empty()||list.iter().any(|c|c["id"]==chan){data=json!([])}
+                }
+                #[cfg(test)]
+                if stop.as_ref().is_some_and(|t|t.stopped()){return;}
+                let meta=net::json(&format!("https://www.youtube.com/oembed?url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3D{id}&format=json"),None).unwrap_or_default();
+                #[cfg(test)]
+                if stop.as_ref().is_some_and(|t|t.stopped()){return;}
+                let _=tx.send((key,data,meta));
+            };
+            #[cfg(not(test))]
+            let _=thread::Builder::new().name("metadata".into()).spawn(lookup);
+            #[cfg(test)]
+            if let Some(group)=self.trial_metadata_group.as_ref(){
+                let child_group=group.clone();
+                match group.spawn("metadata-trial",move |stop|{
+                    let _scope=net::trial_scope(child_group,Some(stop.clone()));
+                    lookup(Some(stop));
+                }){
+                    Ok(task)=>self.trial_metadata_task=Some(task),
+                    Err(_)=>{/* rx disconnect reports failure on the next read */}
+                }
+            } else {
+                let _=thread::Builder::new().name("metadata".into()).spawn(move || lookup(None));
+            }
         }
         if let Some(rx) = &self.lookup {
             match rx.try_recv() {
@@ -1716,6 +1793,56 @@ mod tests {
         p.reset();
         p.retry = Instant::now() + Duration::from_secs(300);
         p
+    }
+    #[test]
+    fn transport_trial_audio_expiry_requires_complete_unmuted_sample_and_no_later_write() {
+        let mut p=player();
+        let group=super::super::teardown_trial::TaskGroup::new(1);
+        p.attach_trial_metadata(group.clone());
+        p.owned=true;
+        p.restore_until=Some(Instant::now()-Duration::from_secs(1));
+        p.expire_restore();
+        p.reset();
+        assert!(!p.owned);
+        assert!(!p.handoff_trial_clean());
+        p.event("onVolumeChanged",&json!({"muted":false}));
+        p.reset();
+        assert!(!p.handoff_trial_clean());
+        p.event("onVolumeChanged",&json!({"muted":false,"volume":31}));
+        p.reset();
+        assert!(p.handoff_trial_clean());
+        group.note_write();
+        assert!(!p.handoff_trial_clean());
+    }
+    #[test]
+    fn transport_trial_metadata_reset_retains_task_until_join() {
+        let mut p=player();
+        let group=super::super::teardown_trial::TaskGroup::new(1);
+        p.attach_trial_metadata(group.clone());
+        let (tx,rx)=mpsc::channel();
+        let (finish,wait)=mpsc::channel();
+        let (started,seen)=mpsc::channel();
+        p.lookup=Some(rx);
+        let token=group.spawn("metadata-without-network",move |stop|{
+            started.send(()).unwrap();
+            wait.recv().unwrap();
+            assert!(stop.stopped());
+            assert!(tx.send(("stale".into(),json!([]),json!({}))).is_err());
+        }).unwrap();
+        p.trial_metadata_task=Some(token.clone());
+        seen.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(!p.handoff_trial_clean());
+        p.reset();
+        assert!(p.lookup.is_none());
+        assert!(token.stopped());
+        assert!(!p.handoff_trial_clean());
+        finish.send(()).unwrap();
+        let deadline=Instant::now()+Duration::from_secs(2);
+        while !token.joined() {
+            group.reap_finished();assert!(Instant::now()<deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(p.handoff_trial_clean());
     }
     #[test]
     fn skip_only_when_enabled() {

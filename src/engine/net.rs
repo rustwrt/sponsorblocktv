@@ -45,6 +45,33 @@ pub(super) fn take_idle() -> Option<(std::time::Instant, Transport)> {
 pub(super) fn accept_idle(t: Option<(std::time::Instant, Transport)>) {
     IDLE.with(|c| *c.borrow_mut() = t);
 }
+// Optional test scope covers nested TLS dial tasks as well as the outer
+// writer/reader or metadata task. None is the normal runtime path.
+#[cfg(test)]
+type TrialContext = (std::sync::Arc<super::teardown_trial::TaskGroup>, Option<super::teardown_trial::Cancel>);
+#[cfg(test)]
+thread_local! {
+    static TRIAL_CONTEXT: std::cell::RefCell<Option<TrialContext>>=const {std::cell::RefCell::new(None)};
+}
+#[cfg(test)]
+pub(super) struct TrialScope(Option<TrialContext>);
+#[cfg(test)]
+impl Drop for TrialScope {
+    fn drop(&mut self) { TRIAL_CONTEXT.with(|c|*c.borrow_mut()=self.0.take()); }
+}
+#[cfg(test)]
+pub(super) fn trial_scope(group:std::sync::Arc<super::teardown_trial::TaskGroup>,
+                         cancel:Option<super::teardown_trial::Cancel>)->TrialScope {
+    TrialScope(TRIAL_CONTEXT.with(|c|c.replace(Some((group,cancel)))))
+}
+#[cfg(test)]
+fn trial_group()->Option<std::sync::Arc<super::teardown_trial::TaskGroup>> {
+    TRIAL_CONTEXT.with(|c|c.borrow().as_ref().map(|(g,_)|g.clone()))
+}
+#[cfg(test)]
+fn trial_cancelled()->bool {
+    TRIAL_CONTEXT.with(|c|c.borrow().as_ref().and_then(|(_,s)|s.as_ref()).is_some_and(|s|s.stopped()))
+}
 fn command_timeout(payload: &str) -> Duration {
     if payload.ends_with("req0__sc=getVolume") || payload.ends_with("req0__sc=getNowPlaying") {
         Duration::from_millis(850)
@@ -155,6 +182,8 @@ pub fn request_bound(
     attach: impl FnOnce(&TcpStream) -> Result<()>,
 ) -> Result<()> {
     #[cfg(test)]
+    if trial_cancelled() { return Err("cancelled".into()); }
+    #[cfg(test)]
     if url.contains("loungeIdToken=fixture")
         || post.is_some_and(|b| b.contains("loungeIdToken=fixture"))
     {
@@ -181,6 +210,8 @@ pub fn request_bound(
         Some((_, c)) => c,
         None => open_tls(host, lounge)?,
     };
+    #[cfg(test)]
+    if trial_cancelled() { return Err("cancelled".into()); }
     attach(conn.get_ref())?;
     if stream {
         conn.get_ref()
@@ -198,6 +229,8 @@ pub fn request_bound(
     let mut receive = receive;
     let mut seen = false;
     let mut exchange = |conn: &mut Transport| -> Result<bool> {
+        #[cfg(test)]
+        if trial_cancelled() { return Err("cancelled".into()); }
         conn.write_all(req.as_bytes())?;
         written();
         let mut r = BufReader::new(conn);
@@ -214,7 +247,11 @@ pub fn request_bound(
     // Retry only read-only calls on a closed idle socket, never next/previous.
     let keep = match first {
         Err(e) if warmed && !seen && is_query && !e.to_string().starts_with("HTTP ") => {
+            #[cfg(test)]
+            if trial_cancelled() { return Err("cancelled".into()); }
             conn = open_tls(host, lounge)?;
+            #[cfg(test)]
+            if trial_cancelled() { return Err("cancelled".into()); }
             conn.write_all(req.as_bytes())?;
             let mut r = BufReader::new(&mut conn);
             response(&mut r, stream, receive)? && r.buffer().is_empty()
@@ -248,6 +285,8 @@ fn candidates(mut list: Vec<SocketAddr>, recent: Option<SocketAddr>) -> Vec<Sock
     selected
 }
 fn open_tls(host: &str, lounge: bool) -> Result<Transport> {
+    #[cfg(test)]
+    if trial_cancelled() { return Err("cancelled".into()); }
     static TLS: OnceLock<SslConnector> = OnceLock::new();
     if TLS.get().is_none() {
         let mut tls = SslConnector::builder(SslMethod::tls())?;
@@ -269,12 +308,18 @@ fn open_tls(host: &str, lounge: bool) -> Result<Transport> {
         .to_socket_addrs()
         .map(|v| v.collect())
         .unwrap_or_default();
+    #[cfg(test)]
+    if trial_cancelled() { return Err("cancelled".into()); }
     let addrs = candidates(list, cached);
     if !lounge {
         for addr in addrs {
+            #[cfg(test)]
+            if trial_cancelled() { return Err("cancelled".into()); }
             if let Ok(sock) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) {
                 sock.set_read_timeout(Some(Duration::from_secs(5)))?;
                 sock.set_write_timeout(Some(Duration::from_secs(5)))?;
+                #[cfg(test)]
+                if trial_cancelled() { return Err("cancelled".into()); }
                 return tls.connect(host, sock).map_err(|_| "TLS handshake".into());
             }
         }
@@ -287,13 +332,15 @@ fn open_tls(host: &str, lounge: bool) -> Result<Transport> {
     let mut active = 0;
     let mut last = "connect";
     loop {
+        #[cfg(test)]
+        if trial_cancelled() { return Err("cancelled".into()); }
         if active < 2 {
             if let Some(addr) = remaining.next() {
                 let tx = tx.clone();
-                std::thread::Builder::new()
-                    .name("lounge-tls".into())
-                    .spawn(move || {
+                let dial=move || {
                         let result = (|| {
+                            #[cfg(test)]
+                            if trial_cancelled() { return Err("cancelled"); }
                             let socket =
                                 TcpStream::connect_timeout(&addr, Duration::from_millis(950))
                                     .map_err(|_| "connect")?;
@@ -303,11 +350,25 @@ fn open_tls(host: &str, lounge: bool) -> Result<Transport> {
                             socket
                                 .set_write_timeout(Some(Duration::from_millis(1900)))
                                 .map_err(|_| "timeout")?;
+                            #[cfg(test)]
+                            if trial_cancelled() { return Err("cancelled"); }
                             tls.connect("www.youtube.com", socket)
                                 .map_err(|_| "TLS handshake")
                         })();
                         let _ = tx.send((addr, result));
+                    };
+                #[cfg(not(test))]
+                std::thread::Builder::new().name("lounge-tls".into()).spawn(dial)?;
+                #[cfg(test)]
+                if let Some(group)=trial_group() {
+                    let child_group=group.clone();
+                    group.spawn("lounge-tls-trial",move |token| {
+                        let _scope=trial_scope(child_group,Some(token));
+                        dial();
                     })?;
+                } else {
+                    std::thread::Builder::new().name("lounge-tls".into()).spawn(dial)?;
+                }
                 active += 1;
             }
         }
@@ -343,6 +404,27 @@ fn open_tls(host: &str, lounge: bool) -> Result<Transport> {
             }
         }
     }
+}
+#[test]
+fn transport_trial_scope_is_restored_and_cancel_precedes_io() {
+    use super::teardown_trial::{TaskGroup,Cancel};
+    let group=TaskGroup::new(2);
+    let other=TaskGroup::new(1);
+    assert!(trial_group().is_none());
+    let _outer=trial_scope(group.clone(),None);
+    assert!(std::sync::Arc::ptr_eq(&trial_group().unwrap(),&group));
+    let cancel=Cancel::default();
+    {
+        let _inner=trial_scope(other.clone(),Some(cancel.clone()));
+        assert!(std::sync::Arc::ptr_eq(&trial_group().unwrap(),&other));
+        cancel.stop();
+        assert!(trial_cancelled());
+        // Invalid URL ensures this test cannot perform network I/O even if
+        // the cancellation check regresses.
+        assert_eq!(request_bound("",None,false,|_|Ok(()),||{},|_|Ok(())).unwrap_err().to_string(),"cancelled");
+    }
+    assert!(!trial_cancelled());
+    assert!(std::sync::Arc::ptr_eq(&trial_group().unwrap(),&group));
 }
 #[test]
 fn reuse_verified_address_and_keep_family_fallback() {

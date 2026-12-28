@@ -248,7 +248,9 @@ fn writer(events: mpsc::SyncSender<Input>) -> Result<mpsc::SyncSender<Post>> {
 fn writer_trial(events: mpsc::SyncSender<Input>, tasks: &Arc<super::teardown_trial::TaskGroup>) -> Result<mpsc::SyncSender<Post>> {
     let (send,recv)=mpsc::sync_channel::<Post>(1);
     let warm=net::take_idle();
+    let child_group=tasks.clone();
     tasks.spawn("lounge-post-trial", move |cancel| {
+        let _scope=net::trial_scope(child_group.clone(),Some(cancel.clone()));
         net::accept_idle(warm);
         while !cancel.stopped() {
             let job=match recv.recv_timeout(Duration::from_millis(20)) {
@@ -257,6 +259,7 @@ fn writer_trial(events: mpsc::SyncSender<Input>, tasks: &Arc<super::teardown_tri
                 Err(mpsc::RecvTimeoutError::Disconnected)=>break,
             };
             let Some(_permit)=cancel.admit() else { break; };
+            child_group.note_write();
             // Already admitted writes may partially deliver. Cancellation
             // never resubmits or claims an unknown POST is safe.
             let result=net::request_observed(&job.url,Some(&job.body),false,|_|Ok(()),|| {
@@ -372,7 +375,9 @@ fn subscribe_trial(epoch:u64,s:&Session,tx:mpsc::SyncSender<Input>,tasks:&Arc<su
     let url=format!("{}&CI=0&TYPE=xmlhttp",s.url("rpc"));
     let stop=Arc::new(ReadControl::default());
     let attached=stop.clone();
+    let child_group=tasks.clone();
     let token=tasks.spawn("events-trial",move |cancel| {
+        let _scope=net::trial_scope(child_group,Some(cancel.clone()));
         let mut frames=Frames::default();
         let r=net::request_bound(&url,None,true,|part| {
             if cancel.stopped() || attached.cancelled.load(Ordering::Acquire) { return Err("cancelled".into()); }
@@ -465,6 +470,8 @@ fn session_inner(p:&mut Player,commands:&mpsc::Receiver<Value>,mut s:Session,
     // Probe an unconfirmed bind promptly instead of waiting for a playback timeout.
     let mut waiting_for_playback = !p.connected();
     loop {
+        #[cfg(test)]
+        if let Some(group)=tasks.as_ref() { group.reap_finished(); }
         match rx.recv_timeout(Duration::from_millis(80)) {
             Ok(Input::Event(id, e)) if id == epoch => {
                 let was_ad = p.in_ad();
@@ -725,6 +732,11 @@ pub fn run(p: &mut Player, commands: mpsc::Receiver<Value>, screen: String, cont
 }
 fn run_loop(p: &mut Player, commands: mpsc::Receiver<Value>, screen: String, controller: String,
             #[cfg(test)] mut trial: Option<super::quiesce_trial::Worker>) {
+    #[cfg(test)]
+    let _scope=trial.as_ref().map(|t|{
+        p.attach_trial_metadata(t.tasks.clone());
+        net::trial_scope(t.tasks.clone(),None)
+    });
     let mut renewed = Instant::now();
     let mut token = String::new();
     let mut failures = 0u32;
@@ -820,6 +832,10 @@ fn run_loop(p: &mut Player, commands: mpsc::Receiver<Value>, screen: String, con
         }
         #[cfg(test)]
         if let Some(t)=trial.as_mut() {
+            // The outer worker's own cached TLS stream would otherwise stay
+            // live after a matching negative availability observation.
+            drop(net::take_idle());
+            t.tasks.reap_finished();
             t.finish(explicit_offline,clean_before_reset,p.handoff_trial_clean(),trial_discarded);
         }
         #[cfg(test)]

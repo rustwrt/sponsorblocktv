@@ -7,7 +7,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 #[derive(Default)]
-struct CancelState { stopped: bool, in_flight: usize }
+struct CancelState { stopped: bool, in_flight: usize, joined: bool }
 #[derive(Clone, Default)]
 pub(super) struct Cancel(Arc<(Mutex<CancelState>, Condvar)>);
 
@@ -27,6 +27,8 @@ impl Cancel {
         changed.notify_all();
     }
     pub(super) fn stopped(&self) -> bool { self.0.0.lock().unwrap().stopped }
+    pub(super) fn joined(&self) -> bool { self.0.0.lock().unwrap().joined }
+    fn mark_joined(&self) { self.0.0.lock().unwrap().joined=true; }
     // After dequeue: cancellation and admission serialize. An admitted write
     // may already have reached the receiver and is never replayed.
     pub(super) fn admit(&self) -> Option<JobPermit> {
@@ -54,7 +56,7 @@ impl Cancel {
 
 struct Task { token: Cancel, handle: JoinHandle<()> }
 #[derive(Default)]
-struct State { reserved: Vec<Cancel>, joining: usize, tasks: Vec<Task>, poisoned: bool }
+struct State { reserved: Vec<Cancel>, joining: usize, tasks: Vec<Task>, poisoned: bool, write_serial: u64 }
 pub(super) struct TaskGroup { limit: usize, state: Mutex<State> }
 
 impl TaskGroup {
@@ -103,17 +105,28 @@ impl TaskGroup {
             let mut i=0;
             while i<s.tasks.len() {
                 if s.tasks[i].handle.is_finished() {
-                    completed.push(s.tasks.swap_remove(i).handle);
+                    completed.push(s.tasks.swap_remove(i));
                     s.joining+=1;
                 } else { i+=1; }
             }
         }
-        for handle in completed {
-            let failed=handle.join().is_err();
+        for task in completed {
+            let failed=task.handle.join().is_err();
+            task.token.mark_joined();
             let mut s=self.state.lock().unwrap();
             s.joining-=1;
             s.poisoned|=failed;
         }
+    }
+    // Monotonic admission evidence; even a canceled or failed admitted
+    // request invalidates a prior audio sample. It never proves delivery.
+    pub(super) fn note_write(&self) {
+        let mut s=self.state.lock().unwrap();
+        match s.write_serial.checked_add(1) { Some(n)=>s.write_serial=n, None=>s.poisoned=true }
+    }
+    pub(super) fn write_serial(&self) -> Option<u64> {
+        let s=self.state.lock().unwrap();
+        (!s.poisoned).then_some(s.write_serial)
     }
     pub(super) fn drained(&self) -> bool {
         let s=self.state.lock().unwrap();
@@ -184,6 +197,19 @@ mod tests {
         until(|| { group.reap_finished(); group.state.lock().unwrap().tasks.len()==1 });
         assert!(!group.drained());b.send(()).unwrap();
         until(|| {group.reap_finished();group.drained()});
+    }
+    #[test]
+    fn teardown_trial_result_before_thread_exit_is_not_join_evidence() {
+        let group=TaskGroup::new(1);
+        let (tx,rx)=mpsc::channel();let (exit,wait)=mpsc::channel();
+        let token=group.spawn("metadata-synthetic",move |_| {
+            tx.send("result").unwrap();wait.recv().unwrap();
+        }).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(),"result");
+        group.reap_finished();assert!(!token.joined());assert!(!group.drained());
+        exit.send(()).unwrap();
+        until(|| {group.reap_finished();group.drained()});
+        assert!(token.joined());
     }
     #[test]
     fn teardown_trial_panic_never_awards_drain_proof() {
