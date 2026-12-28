@@ -232,7 +232,7 @@ impl Server {
             "position_known","seek_start","seek_end","video_id","title","author","volume","muted","mute_known",
             "has_next","has_previous","queue","queue_complete","up_next","autoplay","quality","speed",
             "ad_active","ad_can_skip","ad_skip_pending","ad_position","ad_duration","ad_skip_at","ad_skip_in",
-            "ad_skip_estimated","ad_skippable","auto_seek_pending","command_pending","command_status",
+            "ad_skip_estimated","ad_skippable","ad_first_event","ad_dispatch_ms","ad_mute_ms","ad_mute_attempts","ad_restore_ms","ad_mute_reason","ad_mute_blocked_count","ad_mute_eligible_ms","ad_skip_dispatch_ms","ad_volume_age_ms","ad_playback_age_ms","auto_seek_pending","command_pending","command_status",
             "command_action","controller_count","policy_ready"];
         // Same strict two-state rule as legacy RPC, even if an
         // internal writer ever stored something else.

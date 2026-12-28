@@ -186,6 +186,7 @@ fn bind(p: &mut Player, controller: &str, token: &str) -> Result<Session> {
 enum Kind {
     Manual,
     Auto,
+    AutoVolume,
     Probe,
 }
 struct Post {
@@ -379,7 +380,17 @@ fn session(p: &mut Player, commands: &mpsc::Receiver<Value>, mut s: Session) -> 
                 }
                 poll = poll.min(Instant::now() + p.probe_period());
                 if was_ad != p.in_ad() {
-                    poll = Instant::now() + Duration::from_millis(500)
+                    // Ad exit: confirm main content now, not after a
+                    // fixed delay, so an owned-mute restore is not
+                    // gated on the next periodic probe. Ad entry:
+                    // refresh volume immediately; a long main video
+                    // makes the last sample stale exactly when an
+                    // Aggressive mute decision is due.
+                    poll = Instant::now();
+                    if p.in_ad() {
+                        volume = true;
+                        volume_retry = Instant::now();
+                    }
                 }
             }
             Ok(Input::ProbeWritten(t)) => {
@@ -389,6 +400,9 @@ fn session(p: &mut Player, commands: &mpsc::Receiver<Value>, mut s: Session) -> 
                 gate.finish(kind);
                 if matches!(kind, Kind::Manual) {
                     p.delivered(err.is_none());
+                }
+                if matches!(kind, Kind::AutoVolume) && err.is_some() {
+                    p.auto_command_failed("setVolume");
                 }
                 if let Some(reason) = err {
                     if reason == "HTTP 401" {
@@ -480,7 +494,16 @@ fn session(p: &mut Player, commands: &mpsc::Receiver<Value>, mut s: Session) -> 
             continue;
         }
         if let Some((cmd, args)) = p.select_action(gate.probe) {
-            dispatch(&mut s, &cmd, &args, Kind::Auto)?;
+            dispatch(
+                &mut s,
+                &cmd,
+                &args,
+                if cmd == "setVolume" {
+                    Kind::AutoVolume
+                } else {
+                    Kind::Auto
+                },
+            )?;
             gate.control = true;
             if cmd == "setVolume" {
                 // Wait briefly for a pushed acknowledgement before querying.
@@ -495,6 +518,17 @@ fn session(p: &mut Player, commands: &mpsc::Receiver<Value>, mut s: Session) -> 
         if gate.probe {
             continue;
         }
+        // A stale/unknown volume sample at ad start outranks queued
+        // manual work for one read-only probe; otherwise the mute
+        // decision can starve behind unrelated commands.
+        if p.in_ad() && p.awaiting_volume() && Instant::now() >= volume_retry {
+            dispatch(&mut s, "getVolume", &json!({}), Kind::Probe)?;
+            gate.probe = true;
+            last_was_volume = true;
+            volume = false;
+            volume_retry = Instant::now() + Duration::from_millis(550);
+            continue;
+        }
         if let Ok(req) = commands.try_recv() {
             if let Some((name, args)) = p.manual(req) {
                 dispatch(&mut s, &name, &args, Kind::Manual)?;
@@ -507,8 +541,10 @@ fn session(p: &mut Player, commands: &mpsc::Receiver<Value>, mut s: Session) -> 
         } else {
             let audio_check = p.audio_waiting() && Instant::now() >= volume_retry;
             if audio_check || volume || Instant::now() >= poll {
-                let ask_volume =
-                    (audio_check || volume) && (!last_was_volume || Instant::now() < poll);
+                let ask_volume = (audio_check || volume)
+                    && (!last_was_volume
+                        || Instant::now() < poll
+                        || p.awaiting_volume());
                 last_was_volume = ask_volume;
                 let query = if ask_volume {
                     "getVolume"
