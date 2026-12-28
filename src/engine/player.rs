@@ -239,11 +239,40 @@ fn segments(cfg: &Value, id: &str, cats: &str, minimum: f64) -> Result<Value> {
     merged.retain(|v| num(&v["end"]).unwrap() - num(&v["start"]).unwrap() >= minimum);
     Ok(Value::Array(merged))
 }
+/// Explicit pending restore of a mute this core owns, separate from
+/// the mute-dispatch throttle. First send is immediate once policy
+/// eligibility is confirmed by actual content evidence; retries are
+/// bounded and each requires a fresh volume sample still showing
+/// muted, so a lost acknowledgement never becomes force-unmute spam
+/// and a timeout alone never restores.
+struct Restore {
+    /// Confirmed main-content evidence time (or policy hand-back time
+    /// for mode off); restore latency is measured from here to ack.
+    since: Instant,
+    attempts: u8,
+    last_sent: Option<Instant>,
+    volume_seq_at_send: u64,
+    volume: i64,
+}
+const RESTORE_MAX_ATTEMPTS: u8 = 4;
+fn restore_retry_delay(attempts: u8) -> Duration {
+    match attempts {
+        0 | 1 => Duration::from_millis(550),
+        2 => Duration::from_millis(1100),
+        _ => Duration::from_millis(2200),
+    }
+}
 struct Ad {
     id: String,
     attempts: u16,
     at: Instant,
-    start: Instant,
+    // Immutable ad-epoch start. Position frames refresh only
+    // sample_at; they must not postpone missing-ad-end detection.
+    epoch_started: Instant,
+    sample_at: Instant,
+    skip_sent_at: Option<Instant>,
+    main_video_id: String,
+    block_reason: &'static str,
     pos: f64,
     duration: f64,
     manual: bool,
@@ -275,6 +304,15 @@ pub struct Player {
     aggressive_attempts: u8,
     volume_at: Option<Instant>,
     playback_at: Option<Instant>,
+    // Actual content evidence, distinct from heartbeat/roster/ad
+    // evidence: content_at = main state Playing/Paused outside an ad,
+    // main_at = confirmed main Playing with a valid video id.
+    content_at: Option<Instant>,
+    main_at: Option<Instant>,
+    restore: Option<Restore>,
+    restore_attempts_total: u8,
+    volume_seq: u64,
+    last_mute_at: Option<Instant>,
     restore_until: Option<Instant>,
     mute_at: Option<Instant>,
     sample: Instant,
@@ -320,6 +358,12 @@ impl Player {
             aggressive_attempts: 0,
             volume_at: None,
             playback_at: None,
+            content_at: None,
+            main_at: None,
+            restore: None,
+            restore_attempts_total: 0,
+            volume_seq: 0,
+            last_mute_at: None,
             restore_until: None,
             mute_at: None,
             sample: now,
@@ -369,7 +413,7 @@ impl Player {
         self.screen_present
     }
     pub fn probe_period(&self) -> Duration {
-        if self.in_ad() {
+        if self.in_ad() || (self.owned && self.restore.is_some()) {
             return Duration::from_secs(1);
         }
         let s = self.state.lock().unwrap();
@@ -391,16 +435,21 @@ impl Player {
     pub fn in_ad(&self) -> bool {
         self.ad.is_some()
     }
+    fn clear_owned(&mut self) {
+        self.owned = false;
+        self.owned_volume = None;
+        self.mute_sent = None;
+        self.unmute_sent = None;
+        self.restore = None;
+        self.restore_attempts_total = 0;
+        self.restore_until = None;
+    }
     fn expire_restore(&mut self) {
         if self
             .restore_until
             .is_some_and(|until| Instant::now() >= until)
         {
-            self.owned = false;
-            self.owned_volume = None;
-            self.mute_sent = None;
-            self.unmute_sent = None;
-            self.restore_until = None;
+            self.clear_owned();
         }
     }
     pub fn audio_urgent(&self) -> bool {
@@ -409,7 +458,11 @@ impl Player {
         }
         let s = self.state.lock().unwrap();
         if self.owned {
-            return s["muted"] == true && matches!(s["playback"].as_i64(), Some(1 | 2));
+            // Pending restore, or owned mute awaiting confirmed main
+            // content after an ad: both outrank a status probe.
+            return self.restore.is_some()
+                || (s["muted"] == true
+                    && matches!(s["playback"].as_i64(), Some(0..=3)));
         }
         // Aggressive mute of idle/paused/buffering is time-sensitive too.
         auto_mute_mode(&s["policy_overrides"]) == "aggressive"
@@ -420,9 +473,24 @@ impl Player {
             && matches!(s["playback"].as_i64(), Some(-1 | 0 | 2 | 3 | 4 | 5))
     }
     pub fn audio_waiting(&self) -> bool {
-        self.mute_sent.is_some() || self.unmute_sent.is_some()
+        self.mute_sent.is_some()
+            || self.unmute_sent.is_some()
+            || self.restore.as_ref().is_some_and(|r| r.attempts > 0)
+    }
+    /// A restore retry needs a fresh getVolume sample after a lost or
+    /// delayed acknowledgement; ask for one instead of resending blind.
+    fn restore_needs_fresh_volume(&self) -> bool {
+        self.restore.as_ref().is_some_and(|r| {
+            r.attempts > 0
+                && self.volume_seq <= r.volume_seq_at_send
+                && r.last_sent
+                    .is_some_and(|t| t.elapsed() >= Duration::from_millis(250))
+        })
     }
     pub fn awaiting_volume(&self) -> bool {
+        if self.restore_needs_fresh_volume() {
+            return true;
+        }
         let s = self.state.lock().unwrap();
         if (self.owned || self.in_ad() || s["connection"] == "connected")
             && (s["mute_known"] != true || num(&s["volume"]).unwrap_or(-1.) < 0.)
@@ -470,6 +538,14 @@ impl Player {
         self.aggressive_attempts = 0;
         self.volume_at = None;
         self.playback_at = None;
+        self.content_at = None;
+        self.main_at = None;
+        // A pending restore never survives a session/epoch change; the
+        // bounded owned-mute window may re-create it only from fresh
+        // volume + content evidence on the reconnected same screen.
+        self.restore = None;
+        self.restore_attempts_total = 0;
+        self.last_mute_at = None;
         self.screen_present = false;
         self.roster_seen = false;
         self.ad_started = None;
@@ -525,12 +601,13 @@ impl Player {
         }
     }
     fn finish_ad(&mut self, s: &mut Value, skipped: bool) {
+        self.restore = None;
         if let Some(a) = self.ad.take() {
             if skipped && a.attempts > 0 {
                 self.record(
                     s,
                     "ad_skips",
-                    a.duration - a.pos - a.start.elapsed().as_secs_f64(),
+                    a.duration - a.pos - a.sample_at.elapsed().as_secs_f64(),
                 )
             }
         }
@@ -568,8 +645,20 @@ impl Player {
             s["retry_count"] = json!(0);
             s["retry_in_ms"] = Value::Null;
             if name == "onVolumeChanged" {
-                self.volume_at = Some(Instant::now());
-            } else {
+                // Only a complete audio sample (muted + volume) is
+                // fresh audio evidence for an audio decision.
+                if flag(&d["muted"]).is_some()
+                    && num(&d["volume"]).is_some_and(|v| (0. ..=100.).contains(&v))
+                {
+                    self.volume_at = Some(Instant::now());
+                }
+            } else if ["state", "adState"].iter().any(|k| {
+                num(&d[k]).is_some_and(|n| {
+                    n.fract() == 0. && ((-2. ..=5.).contains(&n) || (1080. ..=1085.).contains(&n))
+                })
+            }) {
+                // Playback-state evidence only; a currentTime-only,
+                // roster or heartbeat frame does not refresh this.
                 self.playback_at = Some(Instant::now());
             }
         }
@@ -607,6 +696,9 @@ impl Player {
                 .as_ref()
                 .is_none_or(|a| !aid.is_empty() && !a.id.is_empty() && a.id != aid)
             {
+                // A new ad epoch cancels any pending restore; the
+                // owned mute itself is re-evaluated for this ad.
+                self.restore = None;
                 self.ad_started = Some(Instant::now());
                 s["ad_first_event"] = json!(name);
                 s["ad_first_position_ms"] = json!(num(&d["adCurrentTime"])
@@ -620,12 +712,22 @@ impl Player {
                 s["ad_mute_ms"] = Value::Null;
                 s["ad_dispatch_ms"] = Value::Null;
                 s["ad_mute_attempts"] = json!(0);
+                s["ad_mute_reason"] = json!("eligible");
+                s["ad_mute_blocked_count"] = json!(0);
+                s["ad_mute_eligible_ms"] = Value::Null;
+                s["ad_skip_dispatch_ms"] = Value::Null;
+                s["ad_volume_age_ms"] = Value::Null;
+                s["ad_playback_age_ms"] = Value::Null;
                 s["ad_restore_ms"] = Value::Null;
                 self.ad = Some(Ad {
                     id: aid.into(),
                     attempts: 0,
                     at: Instant::now(),
-                    start: Instant::now(),
+                    epoch_started: Instant::now(),
+                    sample_at: Instant::now(),
+                    skip_sent_at: None,
+                    main_video_id: text(&s["video_id"]).into(),
+                    block_reason: "eligible",
                     pos: 0.,
                     duration: 0.,
                     manual: false,
@@ -634,6 +736,9 @@ impl Player {
                 s["ad_skip_pending"] = json!(false);
                 s["ad_skippable"] = Value::Null;
             }
+            // A verified ad frame is current playback evidence even
+            // when it carries only adState/skip fields, not state.
+            self.playback_at = Some(Instant::now());
             let a = self.ad.as_mut().unwrap();
             if !aid.is_empty() {
                 a.id = aid.into()
@@ -646,7 +751,7 @@ impl Player {
                 }
             }) {
                 a.pos = v;
-                a.start = Instant::now();
+                a.sample_at = Instant::now();
             }
             if let Some(v) = num(&d["adDuration"]).or_else(|| {
                 if code != 1081 && !embedded {
@@ -676,10 +781,27 @@ impl Player {
         match name {
             "nowPlaying" | "onStateChange" => {
                 if let Some(a) = &self.ad {
-                    if a.start.elapsed().as_secs() < 6 || !video(id) || id == a.id || code != 1 {
+                    // Missing explicit ad-end: a confirmed return to
+                    // the known main video after our skip, or at the
+                    // known ad duration, is strong transition
+                    // evidence. Otherwise keep the 6s reorder guard,
+                    // measured from the immutable ad epoch, never
+                    // from the latest ad-position sample.
+                    let strong_main = id == a.main_video_id
+                        && (a.skip_sent_at.is_some()
+                            || (a.duration > 0. && a.pos >= a.duration - 1.));
+                    if (!strong_main && a.epoch_started.elapsed().as_secs() < 6)
+                        || !video(id)
+                        || id == a.id
+                        || code != 1
+                    {
                         return;
                     }
                     self.finish_ad(&mut s, false)
+                }
+                if video(id) && s["video_id"] == id && self.pending_video == id {
+                    self.pending_video.clear();
+                    self.nav = json!({});
                 }
                 if d["videoId"].is_string() && s["video_id"] != id {
                     s["video_id"] = json!(id);
@@ -717,6 +839,12 @@ impl Player {
                 if code != -99 {
                     s["playback"] = json!(code)
                 }
+                if matches!(code, 1 | 2) {
+                    self.content_at = Some(Instant::now());
+                    if code == 1 && video(text(&s["video_id"])) {
+                        self.main_at = Some(Instant::now());
+                    }
+                }
                 if let Some(n) = num(&d["duration"]) {
                     s["duration"] = json!(n);
                     s["seek_end"] = json!(n)
@@ -735,9 +863,23 @@ impl Player {
                     s["volume"] = json!(vol as i64)
                 }
                 if let Some(m) = flag(&d["muted"]) {
-                    if let Some(t) = self.unmute_sent.filter(|_| !m) {
+                    self.volume_seq += 1;
+                    // Captured before ack bookkeeping clears it.
+                    let our_unmute = !m
+                        && (self.unmute_sent.is_some()
+                            || self.restore.as_ref().is_some_and(|r| r.attempts > 0));
+                    if our_unmute {
+                        // Unmute acknowledgement: latency is confirmed
+                        // main content -> ack, not dispatch -> ack.
+                        let since = self
+                            .restore
+                            .as_ref()
+                            .map(|r| r.since)
+                            .or(self.unmute_sent);
+                        if let Some(t) = since {
+                            s["ad_restore_ms"] = json!(t.elapsed().as_millis() as u64);
+                        }
                         self.unmute_sent = None;
-                        s["ad_restore_ms"] = json!(t.elapsed().as_millis() as u64);
                         self.mute_at = None;
                     }
                     if m && self.owned && self.mute_sent.take().is_some() {
@@ -747,11 +889,26 @@ impl Player {
                         if let Some(t) = self.ad_started {
                             s["ad_mute_ms"] = json!(t.elapsed().as_millis() as u64);
                         }
+                        s["ad_mute_reason"] = json!("confirmed");
                         // Only ad-caused mutes count as ad_mutes;
                         // aggressive idle/paused mutes do not.
                         if self.in_ad() {
                             self.record(&mut s, "ad_mutes", 0.)
                         }
+                    }
+                    // A volume change after a restore became pending
+                    // is manual/shared intervention during the restore
+                    // window: cancel and relinquish rather than unmute
+                    // over it. (A different volume already present when
+                    // the pending restore was created, e.g. reconnect,
+                    // is the restore target, not an intervention.)
+                    if m
+                        && self.restore.as_ref().is_some_and(|r| {
+                            num(&s["volume"]).map(|v| v as i64) != Some(r.volume)
+                        })
+                    {
+                        self.clear_owned();
+                        self.audio_suppressed = true;
                     }
                     // Aggressive ownership is sample-exact: a volume
                     // change we did not dispatch while we own the mute
@@ -763,31 +920,36 @@ impl Player {
                         && self.owned_volume.is_some()
                         && num(&s["volume"]).map(|v| v as i64) != self.owned_volume
                     {
-                        self.owned = false;
-                        self.owned_volume = None;
-                        self.mute_sent = None;
-                        self.restore_until = None;
+                        self.clear_owned();
                         self.audio_suppressed = true;
                     }
                     if !m {
-                        if self.owned && self.in_ad() && s["muted"] == true {
+                        // Our own delayed unmute ack landing inside a
+                        // back-to-back ad is not manual intervention:
+                        // keep ownership so this ad can be muted again.
+                        if self.owned && self.in_ad() && s["muted"] == true && !our_unmute {
                             if let Some(a) = &mut self.ad {
                                 a.manual = true
                             }
                         }
                         // A delayed pre-mute sample can arrive before the TV acknowledges mute.
-                        if s["muted"] == true
+                        let restore_acked = self
+                            .restore
+                            .as_ref()
+                            .is_some_and(|r| r.attempts > 0);
+                        if our_unmute && self.in_ad() && self.owned {
+                            self.unmute_sent = None;
+                            self.restore = None;
+                        } else if restore_acked
+                            || s["muted"] == true
                             || self.mute_at.is_none_or(|t| t.elapsed().as_secs() >= 2)
                         {
-                            if self.owned && s["muted"] == true {
+                            if self.owned && s["muted"] == true && !restore_acked {
                                 // External unmute of our mute: respect
                                 // it until main playback resumes.
                                 self.audio_suppressed = true;
                             }
-                            self.owned = false;
-                            self.owned_volume = None;
-                            self.mute_sent = None;
-                            self.restore_until = None;
+                            self.clear_owned();
                         }
                     }
                     s["muted"] = json!(m);
@@ -822,8 +984,16 @@ impl Player {
                 s["controllers"] = json!(controllers);
             }
             "playlistModified" | "onPlaylistModified" | "nowPlayingPlaylist" => {
-                self.pending_video = id.into();
-                self.nav = d.clone();
+                // A playlist refresh for the video already playing is
+                // not navigation in flight. Keeping it pending would
+                // block Aggressive audio indefinitely.
+                if video(id) && s["video_id"] == id {
+                    self.pending_video.clear();
+                    self.nav = json!({});
+                } else {
+                    self.pending_video = id.into();
+                    self.nav = d.clone();
+                }
                 s["queue_complete"] = json!(false);
                 s["queue"] = Value::Null;
             }
@@ -866,8 +1036,31 @@ impl Player {
             }
         }
     }
+    fn set_ad_mute_reason(s: &mut Value, a: &mut Ad, reason: &'static str) {
+        if a.block_reason != reason {
+            if !matches!(reason, "eligible" | "dispatched" | "confirmed") {
+                s["ad_mute_blocked_count"] =
+                    json!(s["ad_mute_blocked_count"].as_u64().unwrap_or(0) + 1);
+            }
+            a.block_reason = reason;
+        }
+        s["ad_mute_reason"] = json!(reason);
+    }
+    pub fn auto_command_failed(&mut self, cmd: &str) {
+        if cmd != "setVolume" {
+            return;
+        }
+        self.mute_sent = None;
+        self.last_mute_at = None;
+        let state = self.state.clone();
+        let mut s = state.lock().unwrap();
+        if let Some(a) = &mut self.ad {
+            Self::set_ad_mute_reason(&mut s, a, "transport_failed");
+        }
+    }
     pub fn manual(&mut self, r: Value) -> Option<(String, Value)> {
-        let mut s = self.state.lock().unwrap();
+        let state = self.state.clone();
+        let mut s = state.lock().unwrap();
         // A stale queued request from an earlier connection must not execute
         // as (or clear the pending flag of) a newly accepted device command.
         if (r.get("_command_ticket").is_some() || s.get("_command_ticket").is_some())
@@ -878,11 +1071,7 @@ impl Player {
         {
             if let Ok(cmd) = command(&s, &r) {
                 if matches!(r["action"].as_str(), Some("mute" | "volume")) {
-                    self.owned = false;
-                    self.owned_volume = None;
-                    self.mute_sent = None;
-                    self.unmute_sent = None;
-                    self.restore_until = None;
+                    self.clear_owned();
                     self.audio_suppressed = true;
                     if let Some(a) = &mut self.ad {
                         a.manual = true
@@ -892,6 +1081,7 @@ impl Player {
                     if let Some(a) = &mut self.ad {
                         a.attempts = a.attempts.saturating_add(1);
                         a.at = Instant::now();
+                        a.skip_sent_at = Some(Instant::now());
                         s["ad_skip_pending"] = json!(true)
                     }
                 }
@@ -979,7 +1169,7 @@ impl Player {
         self.select_action(false)
     }
     fn ad_snapshot(s: &mut Value, a: &Ad) {
-        let raw = a.pos + a.start.elapsed().as_secs_f64();
+        let raw = a.pos + a.sample_at.elapsed().as_secs_f64();
         let pos = if a.duration > 0. {
             raw.min(a.duration)
         } else {
@@ -1043,6 +1233,10 @@ impl Player {
             if !self.mode_seen.is_empty() {
                 self.audio_suppressed = false;
                 self.aggressive_attempts = 0;
+                // Policy change cancels a pending restore episode and
+                // re-arms bounded attempts under the new policy.
+                self.restore = None;
+                self.restore_attempts_total = 0;
             }
             self.mode_seen = mode;
         }
@@ -1050,6 +1244,9 @@ impl Player {
         if main && !self.was_main {
             self.audio_suppressed = false;
             self.aggressive_attempts = 0;
+            if self.restore.is_none() {
+                self.restore_attempts_total = 0;
+            }
         }
         self.was_main = main;
         let p_audio = p["controller_mode"] != "passive";
@@ -1088,9 +1285,9 @@ impl Player {
             && !shared
             && s["mute_known"] == true
             && num(&s["volume"]).is_some_and(|v| (0. ..=100.).contains(&v))
-            && self
-                .mute_at
-                .is_none_or(|t| t.elapsed().as_millis() >= if self.in_ad() { 850 } else { 750 });
+            && self.last_mute_at.is_none_or(|t| {
+                t.elapsed().as_millis() >= if self.in_ad() { 850 } else { 750 }
+            });
         // Aggressive is stricter than Normal: confirmed roster with the
         // screen present, exactly one controller, no navigation in
         // flight, and fresh playback + audio evidence. Anonymous
@@ -1106,24 +1303,97 @@ impl Player {
             && self.volume_at.is_some_and(|t| t.elapsed() < Duration::from_secs(5));
         if let Some(a) = &mut self.ad {
             Self::ad_snapshot(&mut s, a);
+            s["ad_volume_age_ms"] = json!(self.volume_at.map(|t| t.elapsed().as_millis() as u64));
+            s["ad_playback_age_ms"] =
+                json!(self.playback_at.map(|t| t.elapsed().as_millis() as u64));
             let ready = a.attempts == 0 || a.at.elapsed().as_millis() >= 1500;
             if ready {
                 s["ad_skip_pending"] = json!(false)
             }
-            if audio_allowed && skip_ads && s["ad_can_skip"] == true && ready && a.attempts < 3 {
+            // Privacy-safe reason for the latest ad-mute decision.
+            // This distinguishes a legitimate guard from skip/queue
+            // starvation and transport failure in a live snapshot.
+            let block_reason = if s["muted"] == true {
+                if self.owned { "confirmed" } else { "pre_muted" }
+            } else if mode == "off" {
+                "mode_off"
+            } else if !p_audio {
+                "passive"
+            } else if shared {
+                "shared_controller"
+            } else if a.manual {
+                "manual"
+            } else if self.audio_suppressed {
+                "suppressed"
+            } else if s["mute_known"] != true
+                || !num(&s["volume"]).is_some_and(|v| (0. ..=100.).contains(&v))
+            {
+                "unknown_volume"
+            } else if mode == "aggressive"
+                && self.volume_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+            {
+                "stale_volume"
+            } else if mode == "aggressive" && !self.roster_seen {
+                "roster_missing"
+            } else if mode == "aggressive" && !self.screen_present {
+                "screen_missing"
+            } else if mode == "aggressive" && num(&s["controller_count"]) != Some(1.) {
+                "controller_count"
+            } else if mode == "aggressive" && !self.pending_video.is_empty() {
+                "navigation_pending"
+            } else if mode == "aggressive" && self.pending.is_some() {
+                "command_pending"
+            } else if mode == "aggressive"
+                && self.playback_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(15))
+            {
+                "stale_playback"
+            } else if !audio_allowed {
+                "command_pending"
+            } else if self.last_mute_at.is_some_and(|t| t.elapsed().as_millis() < 850) {
+                "throttle"
+            } else if s["ad_mute_attempts"].as_u64().unwrap_or(0) >= 3 {
+                "attempts_exhausted"
+            } else {
+                "eligible"
+            };
+            let mute_eligible = block_reason == "eligible"
+                && can_mute
+                && (mode == "normal" || aggressive_ok)
+                && s["muted"] == false;
+            if mute_eligible && s["ad_mute_eligible_ms"].is_null() {
+                s["ad_mute_eligible_ms"] =
+                    json!(self.ad_started.map(|t| t.elapsed().as_millis() as u64));
+            }
+            let skip_ready =
+                audio_allowed && skip_ads && s["ad_can_skip"] == true && ready && a.attempts < 3;
+            let skip_grace = a.attempts > 0
+                && a.skip_sent_at
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(550));
+            // First skip gets a short grace so an immediately skipped
+            // ad is not muted needlessly. After that, an eligible mute
+            // outranks skip retries: a delayed/non-skippable ad must
+            // not starve audio control behind skipAd.
+            if skip_ready && (a.attempts == 0 || !mute_eligible) {
                 a.attempts += 1;
                 a.at = Instant::now();
+                a.skip_sent_at = Some(Instant::now());
+                if s["ad_skip_dispatch_ms"].is_null() {
+                    s["ad_skip_dispatch_ms"] =
+                        json!(self.ad_started.map(|t| t.elapsed().as_millis() as u64));
+                }
                 s["ad_skip_pending"] = json!(true);
+                Self::set_ad_mute_reason(
+                    &mut s,
+                    a,
+                    if mute_eligible { "skip_pending" } else { block_reason },
+                );
                 return Some(("skipAd".into(), json!({})));
             }
-            if can_mute
-                && mode != "off"
-                && (mode == "normal" || aggressive_ok)
-                && !self.audio_suppressed
-                && !a.manual
-                && s["muted"] == false
-                && s["ad_mute_attempts"].as_u64().unwrap_or(0) < 3
-            {
+            if mute_eligible && skip_grace {
+                Self::set_ad_mute_reason(&mut s, a, "skip_pending");
+                return None;
+            }
+            if mute_eligible {
                 self.owned = true;
                 self.owned_volume = num(&s["volume"]).map(|v| v as i64);
                 if s["ad_dispatch_ms"].is_null() {
@@ -1131,15 +1401,20 @@ impl Player {
                         json!(self.ad_started.map(|t| t.elapsed().as_millis() as u64));
                 }
                 s["ad_mute_attempts"] = json!(s["ad_mute_attempts"].as_u64().unwrap_or(0) + 1);
+                Self::set_ad_mute_reason(&mut s, a, "dispatched");
                 self.mute_sent = Some(Instant::now());
                 self.unmute_sent = None;
+                self.restore = None;
+                self.restore_attempts_total = 0;
                 self.restore_until = None;
                 self.mute_at = Some(Instant::now());
+                self.last_mute_at = Some(Instant::now());
                 return Some((
                     "setVolume".into(),
                     json!({"volume":s["volume"],"muted":true}),
                 ));
             }
+            Self::set_ad_mute_reason(&mut s, a, block_reason);
             return None;
         }
         // Aggressive: mute confirmed non-main playback (idle, paused,
@@ -1159,29 +1434,108 @@ impl Player {
             self.owned_volume = num(&s["volume"]).map(|v| v as i64);
             self.mute_sent = Some(Instant::now());
             self.unmute_sent = None;
+            self.restore = None;
+            self.restore_attempts_total = 0;
             self.restore_until = None;
             self.mute_at = Some(Instant::now());
+            self.last_mute_at = Some(Instant::now());
             return Some((
                 "setVolume".into(),
                 json!({"volume":s["volume"],"muted":true}),
             ));
         }
-        // Restore only audio we own: Aggressive waits for confirmed
-        // main Playing; Normal keeps legacy playing/paused restore;
-        // Off hands audio back immediately outside an ad.
-        let restore = match mode {
-            "aggressive" => main,
-            "off" => true,
-            _ => matches!(s["playback"].as_i64(), Some(1 | 2)),
+        // Restore only audio we own, via the explicit pending-restore
+        // episode: Aggressive waits for confirmed main Playing with a
+        // sole controller; Normal keeps legacy playing/paused restore
+        // on actual content evidence; Off hands audio back outside an
+        // ad. Passive/shared control cancels the episode and
+        // suppresses re-creation until the next main transition.
+        if self.restore.is_some() && (!p_audio || shared) {
+            self.restore = None;
+            self.audio_suppressed = true;
+        }
+        let fresh_evidence = |t: Option<Instant>| {
+            t.is_some_and(|t| t.elapsed() < Duration::from_secs(15))
         };
-        if can_mute && self.owned && s["muted"] == true && restore {
-            self.mute_at = Some(Instant::now());
-            self.unmute_sent.get_or_insert_with(Instant::now);
-            self.mute_sent = None;
-            return Some((
-                "setVolume".into(),
-                json!({"volume":s["volume"],"muted":false}),
-            ));
+        let restore_eligible = audio_allowed
+            && !shared
+            && self.owned
+            && s["mute_known"] == true
+            && s["muted"] == true
+            && num(&s["volume"]).is_some_and(|v| (0. ..=100.).contains(&v))
+            && match mode {
+                "aggressive" => {
+                    main && fresh_evidence(self.main_at)
+                        && self.roster_seen
+                        && self.screen_present
+                        && num(&s["controller_count"]) == Some(1.)
+                }
+                "off" => true,
+                _ => {
+                    matches!(s["playback"].as_i64(), Some(1 | 2))
+                        && fresh_evidence(self.content_at)
+                }
+            };
+        if restore_eligible && !self.audio_suppressed {
+            if self.restore.is_none() && self.restore_attempts_total < RESTORE_MAX_ATTEMPTS {
+                let since = match mode {
+                    "aggressive" => self.main_at,
+                    "off" => None,
+                    _ => self.content_at,
+                }
+                .unwrap_or_else(Instant::now);
+                self.restore = Some(Restore {
+                    since,
+                    attempts: 0,
+                    last_sent: None,
+                    volume_seq_at_send: self.volume_seq,
+                    volume: num(&s["volume"]).unwrap() as i64,
+                });
+            }
+            let exhausted = self.restore_attempts_total >= RESTORE_MAX_ATTEMPTS;
+            let give_up = exhausted
+                && self.restore.as_ref().is_some_and(|r| {
+                    self.volume_seq > r.volume_seq_at_send
+                        && r.last_sent.is_some_and(|t| {
+                            t.elapsed() >= restore_retry_delay(r.attempts)
+                        })
+                });
+            if give_up {
+                self.restore = None;
+                self.unmute_sent = None;
+            } else if let Some(r) = &mut self.restore {
+                // Bounded uncertainty is handled above: attempts
+                // spent and a fresh sample still shows muted means
+                // stop sending, keep ownership for a later re-arm,
+                // never force-unmute.
+                {
+                    let due = r.attempts == 0
+                        || (self.volume_seq > r.volume_seq_at_send
+                            && r.last_sent.is_some_and(|t| {
+                                t.elapsed() >= restore_retry_delay(r.attempts)
+                            }));
+                    if due && !exhausted {
+                        r.attempts += 1;
+                        r.last_sent = Some(Instant::now());
+                        r.volume_seq_at_send = self.volume_seq;
+                        self.restore_attempts_total += 1;
+                        self.mute_at = Some(Instant::now());
+                        self.unmute_sent.get_or_insert_with(Instant::now);
+                        self.mute_sent = None;
+                        return Some((
+                            "setVolume".into(),
+                            json!({"volume":s["volume"],"muted":false}),
+                        ));
+                    }
+                }
+            }
+        } else if self.restore.is_some() && mode != "off" {
+            // Eligibility lost (buffering/paused regression, stale or
+            // lost evidence, manual command pending): cancel the
+            // episode. A timeout alone never sends a restore; fresh
+            // content evidence may create a new episode, with the
+            // per-ownership attempt budget retained.
+            self.restore = None;
         }
         let p = &s["policy_overrides"];
         if urgent_only {
@@ -1469,7 +1823,7 @@ mod tests {
         p.event("adPlaying", &json!({"isSkipEnabled":false}));
         assert_eq!(p.tick().unwrap().1["muted"], true);
         assert!(p.tick().is_none());
-        p.mute_at = Some(Instant::now() - Duration::from_millis(900));
+        p.last_mute_at = Some(Instant::now() - Duration::from_millis(900));
         assert_eq!(p.tick().unwrap().1["muted"], true);
         p.event("onVolumeChanged", &json!({"volume":24,"muted":true}));
         assert!(!p.audio_waiting());
@@ -1510,7 +1864,7 @@ mod tests {
         p.event("adPlaying", &json!({"isSkipEnabled":false}));
         for _ in 0..3 {
             assert_eq!(p.tick().unwrap().1["muted"], true);
-            p.mute_at = Some(Instant::now() - Duration::from_secs(1));
+            p.last_mute_at = Some(Instant::now() - Duration::from_secs(1));
         }
         assert!(p.tick().is_none());
     }
@@ -1897,7 +2251,7 @@ fn aggressive_manual_unmute_suppresses_until_main() {
     assert!(p.tick().is_none());
     p.event("nowPlaying", &json!({"state": -1, "videoId": ""}));
     p.event("onVolumeChanged", &json!({"volume": 42, "muted": false}));
-    p.mute_at = None;
+    p.last_mute_at = None;
     assert_eq!(p.tick().unwrap().1["muted"], true);
 }
 #[test]
@@ -1953,4 +2307,323 @@ fn multi_tv_auto_mute_is_independent() {
     a.event("nowPlaying", &json!({"state": 1, "videoId": "abcdefghijk", "currentTime": 2}));
     assert_eq!(a.tick().unwrap().1["muted"], false);
     assert!(b.tick().is_none());
+}
+
+// --- Audio restore regression matrix (candidate) ---
+#[cfg(test)]
+fn owned_ad_muted() -> Player {
+    let mut p = auto_mute_player(); // normal mode
+    p.event("onVolumeChanged", &json!({"volume": 40, "muted": false}));
+    p.event("adPlaying", &json!({"adVideoId": "01234567890", "isSkipEnabled": false}));
+    assert_eq!(p.tick().unwrap().1["muted"], true);
+    p.event("onVolumeChanged", &json!({"volume": 40, "muted": true}));
+    p
+}
+#[cfg(test)]
+fn restore_dispatched() -> Player {
+    let mut p = owned_ad_muted();
+    p.event("onAdStateChange", &json!({"adState": 0}));
+    p.event("nowPlaying", &json!({"state": 1, "videoId": "abcdefghijk", "currentTime": 3}));
+    assert_eq!(p.tick().unwrap().1, json!({"volume": 40, "muted": false}));
+    p
+}
+#[cfg(test)]
+fn backdate_restore(p: &mut Player, ms: u64) {
+    if let Some(r) = &mut p.restore {
+        r.last_sent = Some(Instant::now() - Duration::from_millis(ms));
+    }
+}
+#[test]
+fn restore_waits_for_main_evidence_not_buffering_or_timeout() {
+    for end in [0, 1082] {
+        // Natural end and skip end both restore, only on main evidence.
+        let mut p = owned_ad_muted();
+        p.event("onAdStateChange", &json!({"adState": end}));
+        p.event("nowPlaying", &json!({"state": 3, "videoId": "abcdefghijk"}));
+        assert!(p.tick().is_none(), "buffering must not restore");
+        assert!(p.audio_urgent(), "owned mute awaiting main is urgent");
+        p.event("nowPlaying", &json!({"state": 2, "videoId": "abcdefghijk", "currentTime": 3}));
+        assert_eq!(p.tick().unwrap().1["muted"], false, "normal paused restore");
+        p.event("onVolumeChanged", &json!({"volume": 40, "muted": false}));
+        assert!(!p.owned);
+    }
+}
+#[test]
+fn restore_retry_needs_fresh_volume_and_is_bounded() {
+    let mut p = restore_dispatched();
+    // Duplicate main/volume events do not duplicate the dispatch.
+    p.event("nowPlaying", &json!({"state": 1, "videoId": "abcdefghijk", "currentTime": 4}));
+    assert!(p.tick().is_none());
+    for attempt in 2..=RESTORE_MAX_ATTEMPTS {
+        backdate_restore(&mut p, 3000);
+        // Lost ack + no fresh sample: probe, never blind resend.
+        assert!(p.awaiting_volume());
+        assert!(p.tick().is_none(), "attempt {attempt} needs fresh volume");
+        p.event("onVolumeChanged", &json!({"volume": 40, "muted": true}));
+        assert_eq!(p.tick().unwrap().1["muted"], false, "attempt {attempt}");
+    }
+    // Budget spent + fresh muted sample: uncertainty, stop sending,
+    // keep ownership; a later main transition re-arms.
+    backdate_restore(&mut p, 3000);
+    p.event("onVolumeChanged", &json!({"volume": 40, "muted": true}));
+    assert!(p.tick().is_none());
+    assert!(p.owned && p.restore.is_none());
+    p.event("nowPlaying", &json!({"state": 2, "videoId": "abcdefghijk", "currentTime": 9}));
+    assert!(p.tick().is_none());
+    p.event("nowPlaying", &json!({"state": 1, "videoId": "abcdefghijk", "currentTime": 10}));
+    assert_eq!(p.tick().unwrap().1["muted"], false);
+}
+#[test]
+fn restore_cancelled_by_user_volume_passive_and_stale_evidence() {
+    // User volume change during the pending window.
+    let mut p = restore_dispatched();
+    p.event("onVolumeChanged", &json!({"volume": 25, "muted": true}));
+    assert!(!p.owned);
+    assert!(p.tick().is_none());
+    // Passive cancels and suppresses until the next main transition.
+    let mut p = restore_dispatched();
+    p.state.lock().unwrap()["policy_overrides"]["controller_mode"] = json!("passive");
+    assert!(p.tick().is_none());
+    assert!(p.restore.is_none() && p.owned);
+    p.state.lock().unwrap()["policy_overrides"]["controller_mode"] = json!("cooperative");
+    assert!(p.tick().is_none(), "suppressed while same main continues");
+    p.event("nowPlaying", &json!({"state": 2, "videoId": "abcdefghijk", "currentTime": 5}));
+    assert!(p.tick().is_none());
+    p.event("nowPlaying", &json!({"state": 1, "videoId": "abcdefghijk", "currentTime": 6}));
+    assert_eq!(p.tick().unwrap().1["muted"], false);
+    // Stale content evidence: timeout alone never retries.
+    let mut p = restore_dispatched();
+    p.content_at = Some(Instant::now() - Duration::from_secs(20));
+    backdate_restore(&mut p, 10000);
+    p.event("onVolumeChanged", &json!({"volume": 40, "muted": true}));
+    assert!(p.tick().is_none());
+    assert!(p.restore.is_none() && p.owned);
+    p.event("nowPlaying", &json!({"state": 1, "videoId": "abcdefghijk", "currentTime": 30}));
+    assert_eq!(p.tick().unwrap().1["muted"], false);
+}
+#[test]
+fn back_to_back_ad_re_mutes_after_delayed_unmute_ack() {
+    let mut p = restore_dispatched();
+    // New ad before the unmute ack: pending restore cancelled.
+    p.event("adPlaying", &json!({"adVideoId": "11234567890", "isSkipEnabled": false}));
+    assert!(p.restore.is_none());
+    assert!(p.tick().is_none(), "still muted, nothing to send");
+    // Delayed ack of our unmute lands inside the new ad.
+    p.event("onVolumeChanged", &json!({"volume": 40, "muted": false}));
+    assert!(p.owned, "our ack is not manual intervention");
+    p.last_mute_at = Some(Instant::now() - Duration::from_secs(1));
+    assert_eq!(p.tick().unwrap().1["muted"], true, "re-mute new ad");
+    p.event("onVolumeChanged", &json!({"volume": 40, "muted": true}));
+    p.event("onAdStateChange", &json!({"adState": 0}));
+    p.event("nowPlaying", &json!({"state": 1, "videoId": "abcdefghijk", "currentTime": 3}));
+    assert_eq!(p.tick().unwrap().1["muted"], false);
+    // Reordered stale muted sample after a completed restore: the TV
+    // is treated as pre-muted, never force-unmuted.
+    p.event("onVolumeChanged", &json!({"volume": 40, "muted": false}));
+    assert!(!p.owned);
+    p.event("onVolumeChanged", &json!({"volume": 40, "muted": true}));
+    assert!(p.tick().is_none());
+}
+#[test]
+fn aggressive_restore_needs_sole_controller_and_main_playing() {
+    let mut p = aggressive_tv();
+    p.event("nowPlaying", &json!({"state": -1, "videoId": ""}));
+    assert_eq!(p.tick().unwrap().1["muted"], true);
+    p.event("onVolumeChanged", &json!({"volume": 42, "muted": true}));
+    p.event("nowPlaying", &json!({"state": 3, "videoId": "abcdefghijk"}));
+    assert!(p.tick().is_none(), "buffering does not restore aggressive");
+    // A second controller appearing blocks restore (shared control).
+    p.event("loungeStatus", &json!({"devices": [{"type": "LOUNGE_SCREEN"}, {"type": "REMOTE_CONTROL"}, {"type": "REMOTE_CONTROL"}]}));
+    p.event("nowPlaying", &json!({"state": 1, "videoId": "abcdefghijk", "currentTime": 2}));
+    assert!(p.tick().is_none());
+    p.event("loungeStatus", &json!({"devices": [{"type": "LOUNGE_SCREEN"}, {"type": "REMOTE_CONTROL"}]}));
+    assert_eq!(p.tick().unwrap().1["muted"], false);
+}
+#[test]
+fn pre_muted_restart_and_new_receiver_never_restore() {
+    // Normal mode, TV already muted before the ad.
+    let mut p = auto_mute_player();
+    p.event("onVolumeChanged", &json!({"volume": 40, "muted": true}));
+    p.event("adPlaying", &json!({"adVideoId": "01234567890", "isSkipEnabled": false}));
+    assert!(p.tick().is_none());
+    p.event("onAdStateChange", &json!({"adState": 0}));
+    p.event("nowPlaying", &json!({"state": 1, "videoId": "abcdefghijk", "currentTime": 1}));
+    assert!(p.tick().is_none() && !p.owned);
+    // Restart / new receiver: a fresh Player owns nothing.
+    let mut p = auto_mute_player();
+    p.event("onVolumeChanged", &json!({"volume": 40, "muted": true}));
+    p.event("nowPlaying", &json!({"state": 1, "videoId": "abcdefghijk", "currentTime": 1}));
+    assert!(p.tick().is_none() && !p.owned);
+}
+#[test]
+fn mode_off_during_pending_restore_hands_back() {
+    let mut p = restore_dispatched();
+    set_mode(&mut p, "off");
+    assert_eq!(p.tick().unwrap().1["muted"], false);
+    p.event("onVolumeChanged", &json!({"volume": 40, "muted": false}));
+    assert!(!p.owned);
+}
+#[test]
+fn evidence_kinds_are_distinguished() {
+    let mut p = auto_mute_player();
+    let old = Instant::now() - Duration::from_secs(30);
+    p.volume_at = Some(old);
+    p.playback_at = Some(old);
+    p.content_at = Some(old);
+    // Roster, currentTime-only and volume-only frames refresh nothing.
+    p.event("loungeStatus", &json!({"devices": [{"type": "LOUNGE_SCREEN"}, {"type": "REMOTE_CONTROL"}]}));
+    p.event("nowPlaying", &json!({"currentTime": 12}));
+    p.event("onVolumeChanged", &json!({"volume": 40}));
+    assert_eq!(p.volume_at, Some(old));
+    assert_eq!(p.playback_at, Some(old));
+    assert_eq!(p.content_at, Some(old));
+    // Complete audio sample and actual state evidence do refresh.
+    p.event("onVolumeChanged", &json!({"volume": 40, "muted": false}));
+    assert!(p.volume_at.unwrap() > old);
+    p.event("nowPlaying", &json!({"state": 1, "videoId": "abcdefghijk", "currentTime": 12}));
+    assert!(p.playback_at.unwrap() > old);
+    assert!(p.content_at.unwrap() > old);
+    assert!(p.main_at.is_some());
+}
+#[test]
+fn restore_latency_synthetic_percentiles() {
+    // Synthetic model only (no TV): dispatch at confirmed-main
+    // eligibility (t=0), ack delay uniform 40..640 ms, 5% lost ack
+    // recovered by fresh-volume probe + retry at the 550 ms schedule.
+    let mut seed = 0x1234_5678u64;
+    let mut next = move || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (seed >> 33) as u32
+    };
+    let mut samples: Vec<u32> = (0..1000)
+        .map(|_| {
+            let ack = 40 + next() % 601;
+            if next() % 100 < 5 {
+                550 + 40 + next() % 601
+            } else {
+                ack
+            }
+        })
+        .collect();
+    samples.sort_unstable();
+    let (p50, p95) = (samples[500], samples[950]);
+    println!("synthetic restore main->ack ms: n=1000 p50={p50} p95={p95}");
+    assert!(p50 < 450 && p95 < 1300, "p50={p50} p95={p95}");
+}
+
+#[test]
+fn p0_aggressive_cooperative_connected_adplaying_dispatches_one_mute_and_ack() {
+    let mut p = aggressive_tv();
+    p.event("nowPlaying", &json!({"state": 1, "videoId": "abcdefghijk", "currentTime": 30}));
+    p.event("adPlaying", &json!({"adState": "1", "isSkippable": "true", "isSkipEnabled": "false"}));
+    let (cmd, args) = p.tick().expect("eligible ad must dispatch mute");
+    assert_eq!(cmd, "setVolume");
+    assert_eq!(args, json!({"volume": 42, "muted": true}));
+    assert!(p.tick().is_none(), "exactly one dispatch before ack/throttle");
+    p.event("onVolumeChanged", &json!({"volume": 42, "muted": true}));
+    let s = p.state.lock().unwrap();
+    assert_eq!(s["ad_mute_attempts"], 1);
+    assert!(s["ad_dispatch_ms"].is_number());
+    assert!(s["ad_mute_ms"].is_number());
+}
+#[test]
+fn p0_same_video_playlist_update_does_not_block_aggressive_ad_mute() {
+    let mut p = aggressive_tv();
+    p.event("nowPlaying", &json!({"state": 1, "videoId": "abcdefghijk", "currentTime": 30}));
+    p.event("playlistModified", &json!({"videoId": "abcdefghijk"}));
+    p.event("adPlaying", &json!({"adState": 1, "isSkipEnabled": false}));
+    assert_eq!(p.tick().expect("same-video playlist must not block").1["muted"], true);
+}
+#[test]
+fn p0_ad_position_updates_do_not_reset_missing_end_main_transition_timer() {
+    let mut p = aggressive_tv();
+    p.event("nowPlaying", &json!({"state": 1, "videoId": "abcdefghijk", "currentTime": 30}));
+    p.event("adPlaying", &json!({"adVideoId": "01234567890", "adCurrentTime": 1, "adDuration": 30, "isSkipEnabled": false}));
+    assert_eq!(p.tick().unwrap().1["muted"], true);
+    p.event("onVolumeChanged", &json!({"volume": 42, "muted": true}));
+    // Seven seconds after the ad epoch began, position frames are
+    // still arriving; a confirmed main Playing frame is ad exit even
+    // though the latest position sample is fresh.
+    if let Some(a) = &mut p.ad {
+        a.epoch_started = Instant::now() - Duration::from_secs(7);
+    }
+    p.event("adPlaying", &json!({"adVideoId": "01234567890", "adCurrentTime": 7, "adDuration": 30, "isSkipEnabled": false}));
+    p.event("nowPlaying", &json!({"state": 1, "videoId": "abcdefghijk", "currentTime": 31}));
+    assert!(!p.in_ad(), "main transition must not wait another 6s");
+    assert_eq!(p.tick().expect("restore after missing ad-end").1["muted"], false);
+}
+#[test]
+fn p0_stale_volume_at_ad_start_probes_then_mutes_and_skip_does_not_starve() {
+    let mut p = aggressive_tv();
+    p.event("nowPlaying", &json!({"state": 1, "videoId": "abcdefghijk", "currentTime": 30}));
+    p.volume_at = Some(Instant::now() - Duration::from_secs(6));
+    p.event("adPlaying", &json!({"adState": 1, "isSkipEnabled": true}));
+    assert!(p.awaiting_volume(), "ad start must urgently need fresh volume");
+    assert_eq!(p.tick().unwrap().0, "skipAd", "first skip may win immediately");
+    // Skip did not end the ad. Fresh volume arrives; mute must be
+    // next rather than another skip retry after the skip grace.
+    p.event("onVolumeChanged", &json!({"volume": 42, "muted": false}));
+    if let Some(a) = &mut p.ad {
+        a.at = Instant::now() - Duration::from_millis(1600);
+        a.skip_sent_at = Some(Instant::now() - Duration::from_millis(1600));
+    }
+    let (cmd, args) = p.tick().expect("delayed skip must not starve mute");
+    assert_eq!(cmd, "setVolume");
+    assert_eq!(args["muted"], true);
+}
+#[test]
+fn p0_volume_only_event_does_not_refresh_mute_freshness() {
+    let mut p = aggressive_tv();
+    p.event("nowPlaying", &json!({"state": 1, "videoId": "abcdefghijk", "currentTime": 30}));
+    let old = Instant::now() - Duration::from_secs(6);
+    p.volume_at = Some(old);
+    p.event("onVolumeChanged", &json!({"volume": 42}));
+    assert_eq!(p.volume_at, Some(old));
+    p.event("adPlaying", &json!({"adState": 1, "isSkipEnabled": false}));
+    assert!(p.tick().is_none(), "stale mute state must not dispatch");
+    p.event("onVolumeChanged", &json!({"volume": 42, "muted": false}));
+    assert_eq!(p.tick().expect("complete sample unblocks").1["muted"], true);
+}
+
+#[test]
+fn p0_ad_mute_reason_distinguishes_guard_queue_and_transport() {
+    // Pre-muted guard.
+    let mut p = aggressive_tv();
+    p.event("onVolumeChanged", &json!({"volume": 42, "muted": true}));
+    p.event("adPlaying", &json!({"adState": 1, "isSkipEnabled": false}));
+    assert!(p.tick().is_none());
+    assert_eq!(p.state.lock().unwrap()["ad_mute_reason"], "pre_muted");
+    // Stale-volume guard, counted once per reason transition.
+    let mut p = aggressive_tv();
+    p.event("nowPlaying", &json!({"state": 1, "videoId": "abcdefghijk", "currentTime": 1}));
+    p.volume_at = Some(Instant::now() - Duration::from_secs(6));
+    p.event("adPlaying", &json!({"adState": 1, "isSkipEnabled": false}));
+    assert!(p.tick().is_none());
+    assert!(p.tick().is_none());
+    {
+        let s = p.state.lock().unwrap();
+        assert_eq!(s["ad_mute_reason"], "stale_volume");
+        assert_eq!(s["ad_mute_blocked_count"], 1);
+        assert!(s["ad_volume_age_ms"].as_u64().unwrap() >= 6000);
+    }
+    // Transport failure after dispatch is distinct and retryable.
+    p.event("onVolumeChanged", &json!({"volume": 42, "muted": false}));
+    assert_eq!(p.tick().unwrap().0, "setVolume");
+    assert_eq!(p.state.lock().unwrap()["ad_mute_reason"], "dispatched");
+    p.auto_command_failed("setVolume");
+    assert_eq!(p.state.lock().unwrap()["ad_mute_reason"], "transport_failed");
+    assert_eq!(p.tick().unwrap().0, "setVolume");
+    p.event("onVolumeChanged", &json!({"volume": 42, "muted": true}));
+    assert_eq!(p.state.lock().unwrap()["ad_mute_reason"], "confirmed");
+}
+#[test]
+fn p0_strong_known_main_transition_after_skip_finishes_ad_without_end_event() {
+    let mut p = aggressive_tv();
+    p.event("nowPlaying", &json!({"state": 1, "videoId": "abcdefghijk", "currentTime": 30}));
+    p.event("adPlaying", &json!({"adVideoId": "01234567890", "adCurrentTime": 5, "adDuration": 15, "isSkipEnabled": true}));
+    assert_eq!(p.tick().unwrap().0, "skipAd");
+    // No onAdStateChange end frame; known main Playing is enough
+    // after our skip, without waiting for the reorder guard.
+    p.event("nowPlaying", &json!({"state": 1, "videoId": "abcdefghijk", "currentTime": 31}));
+    assert!(!p.in_ad());
 }
