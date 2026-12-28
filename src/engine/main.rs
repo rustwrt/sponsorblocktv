@@ -7,6 +7,7 @@ mod quiesce_trial;
 #[cfg(test)]
 mod teardown_trial;
 mod ipc_v1;
+mod signed_candidate;
 mod ipc_socket;
 mod lounge;
 mod net;
