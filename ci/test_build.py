@@ -96,7 +96,9 @@ class MatrixTest(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 build_arch.verify_elf(entry, path)
 
-    def make_artifacts(self, root, source, revision=2):
+    def make_artifacts(self, root, source, revision=None):
+        if revision is None:
+            revision = build_arch.release_config()["revision"]
         doc = build_arch.validate(quiet=True)
         for entry in build_arch.active_targets(doc):
             folder = root / f"sponsorblocktv-core-{entry['arch']}-{source}"
@@ -142,7 +144,8 @@ class MatrixTest(unittest.TestCase):
             for arch, target in manifest["targets"].items():
                 archive = out / target["archive"]["name"]
                 self.assertEqual(target["archive"]["name"],
-                                 f"sponsorblocktv-core_{build_arch.core_version()}-r2_{arch}.tar.gz")
+                                 f"sponsorblocktv-core_{build_arch.core_version()}"
+                                 f"-r{build_arch.release_config()['revision']}_{arch}.tar.gz")
                 self.assertEqual(target["archive"]["size"], archive.stat().st_size)
                 self.assertEqual(target["archive"]["sha256"],
                                  build_arch.sha256_file(archive))
@@ -153,7 +156,7 @@ class MatrixTest(unittest.TestCase):
         tag = "stable"
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "artifacts"; root.mkdir()
-            self.make_artifacts(root, source, revision=2)
+            self.make_artifacts(root, source)
             out = Path(tmp) / "out"
             build_arch.aggregate(root, out, source, release_tag=tag,
                                  sequence=1, issued_at=1800000000)
@@ -163,7 +166,8 @@ class MatrixTest(unittest.TestCase):
                  "release_tag", "build_revision", "protocol_api",
                  "arch_count", "binary_count")},
                 {"schema": 2, "channel": "stable", "sequence": 1,
-                 "release_tag": tag, "build_revision": 2, "protocol_api": 1,
+                 "release_tag": tag, "protocol_api": 1,
+                 "build_revision": build_arch.release_config()["revision"],
                  "arch_count": 35, "binary_count": 105})
             self.assertEqual(manifest["unsupported_arches"], [])
             self.assertEqual(manifest["expires_at"] - manifest["issued_at"],
@@ -220,7 +224,7 @@ class MatrixTest(unittest.TestCase):
         source = "4" * 40
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "artifacts"; root.mkdir()
-            self.make_artifacts(root, source, revision=2)
+            self.make_artifacts(root, source)
             out = Path(tmp) / "out"; renewed = Path(tmp) / "renewed"
             build_arch.aggregate(root, out, source, release_tag="stable",
                                  sequence=1, issued_at=1800000000)
@@ -230,7 +234,8 @@ class MatrixTest(unittest.TestCase):
             self.assertEqual(new["sequence"], 2)
             for arch in old["targets"]:
                 self.assertEqual(new["targets"][arch]["archive"]["name"],
-                                 f"sponsorblocktv-core_0.2.0-r2_{arch}.tar.gz")
+                                 f"sponsorblocktv-core_{build_arch.core_version()}"
+                                 f"-r{build_arch.release_config()['revision']}_{arch}.tar.gz")
                 self.assertEqual(new["targets"][arch]["archive"]["sha256"],
                                  old["targets"][arch]["archive"]["sha256"])
                 self.assertEqual(new["targets"][arch]["binaries"],
