@@ -1,4 +1,7 @@
 import unittest
+from pathlib import Path
+import tempfile
+from unittest.mock import patch
 import build
 
 class LegacyArmTrialTests(unittest.TestCase):
@@ -18,6 +21,25 @@ class LegacyArmTrialTests(unittest.TestCase):
         t=next(t for t in build.matrix()["targets"] if t["arch"]=="x86_64")
         with self.assertRaises(SystemExit):
             build.legacy_arm_trial_entry(t)
+
+    def test_probe_links_exact_musl_and_rust_builtins(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)
+            built=root/"built"
+            (built/"deps").mkdir(parents=True)
+            archive=built/"deps"/"libcompiler_builtins-fixture.rlib"
+            archive.touch()
+            with patch("build.run") as cmd, patch("build.verify_elf"), patch("build.subprocess.run") as qemu:
+                qemu.return_value.returncode=0
+                qemu.return_value.stdout="PASS"
+                qemu.return_value.stderr=""
+                e=build.legacy_arm_trial_entry(next(t for t in build.matrix()["targets"] if t["arch"]=="arm_fa526"))
+                build.legacy_arm_runtime_probe(e,root/"cc",root,root/"sysroot",built)
+                argv=cmd.call_args.args[0]
+                self.assertIn("-nostdlib",argv)
+                self.assertIn(str(archive),argv)
+                self.assertNotIn("-lgcc",argv)
+                self.assertEqual(qemu.call_count,3)
 
     def test_deferred_default_fails_before_toolchain(self):
         with self.assertRaises(SystemExit):

@@ -710,12 +710,20 @@ def legacy_arm_trial_entry(entry):
     return trial
 
 
-def legacy_arm_runtime_probe(entry, wrapper, work):
-    """C libc/clock/thread/atomic qualification before expensive Rust build."""
+def legacy_arm_runtime_probe(entry, wrapper, work, sysroot, built):
+    """Use exactly the musl CRT and Rust-built compiler runtime, not GCC SDK."""
     probe = work / "legacy-arm-runtime-probe"
-    run([str(wrapper), "-O2", "-static", "-pthread",
+    deps = sorted((built / "deps").glob("libcompiler_builtins-*.rlib"))
+    if len(deps) != 1:
+        fail(f"expected one exact target compiler_builtins archive, got {deps}")
+    libs = sysroot / "usr/lib"
+    run([str(wrapper), "-O2", "-static", "-nostdlib", "-pthread",
+         str(libs / "crt1.o"), str(libs / "crti.o"), str(libs / "crtbegin.o"),
          str(ROOT / "ci/core/legacy_arm_runtime_probe.c"),
-         "-latomic", "-o", str(probe)])
+         "-Wl,--start-group", str(libs / "libatomic.a"),
+         str(libs / "libc.a"), str(deps[0]), str(libs / "libunwind.a"),
+         "-Wl,--end-group", str(libs / "crtend.o"), str(libs / "crtn.o"),
+         "-o", str(probe)])
     verify_elf(entry, probe)
     qemu = entry["qemu"]
     for mode in ("clock", "threads", "atomic"):
@@ -752,8 +760,6 @@ def build(arch, output, do_smoke, deferred_trial=False):
     work = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / f"sbtv-build-{arch}"
     work.mkdir(parents=True, exist_ok=True)
     wrapper = clang_wrapper(entry, llvm_prefix, sysroot, work / "cc")
-    if deferred_trial:
-        legacy_arm_runtime_probe(entry, wrapper, work)
     target_arg = entry["target"]
     stem = Path(target_arg).stem
     if target_arg.endswith(".json"):
@@ -807,6 +813,8 @@ def build(arch, output, do_smoke, deferred_trial=False):
          "--target", target_arg, "--target-dir", str(target_dir)],
         env=env, cwd=ROOT)
     built = target_dir / stem / "release"
+    if deferred_trial:
+        legacy_arm_runtime_probe(entry, wrapper, work, sysroot, built)
     output = Path(output)
     shutil.rmtree(output, ignore_errors=True)
     output.mkdir(parents=True)
