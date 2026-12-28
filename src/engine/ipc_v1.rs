@@ -81,6 +81,8 @@ pub struct Server {
     commands:VecDeque<CommandRecord>,
     replay:VecDeque<Replay>,
     debug:HashMap<String,rustwrt_cast_core::survey_diag::Handle>,
+    #[cfg(test)]
+    trial_gate: Option<std::sync::Arc<super::quiesce_trial::Coordinator>>,
 }
 impl Server {
     pub fn new()->super::Result<Self> {
@@ -88,7 +90,20 @@ impl Server {
         Ok(Self::with_epoch(bytes.iter().map(|b|format!("{b:02x}")).collect()))
     }
     fn with_epoch(epoch:String)->Self {
-        Self{epoch,sequence:0,active:HashMap::new(),commands:VecDeque::new(),replay:VecDeque::new(),debug:HashMap::new()}
+        Self{epoch,sequence:0,active:HashMap::new(),commands:VecDeque::new(),replay:VecDeque::new(),debug:HashMap::new(),
+            #[cfg(test)] trial_gate: None,
+        }
+    }
+    #[cfg(test)]
+    pub(super) fn attach_trial_gate(&mut self, gate: std::sync::Arc<super::quiesce_trial::Coordinator>) {
+        self.trial_gate = Some(gate);
+    }
+    #[cfg(test)]
+    pub(super) fn trial_mutation(&self) -> std::result::Result<Option<super::quiesce_trial::MutationLease>, ()> {
+        match &self.trial_gate {
+            Some(g) => g.mutation().map(Some).ok_or(()),
+            None => Ok(None),
+        }
     }
     pub(super) fn register_debug(&mut self,id:String,h:rustwrt_cast_core::survey_diag::Handle)->super::Result<()> {
         if !safe_id(&id,128)||self.debug.len()>=64||self.debug.contains_key(&id){return Err("invalid debug capture registry".into())}
@@ -145,6 +160,15 @@ impl Server {
         }
         let mutation=matches!(method,"policy.set"|"playback.control"|"debug.events.start"|"debug.events.stop");
         if mutation && self.replay.len()>=MAX_HISTORY {return reply(&id,Err(ApiError::limit()))}
+        // Test-only guard: replay hits above are read-only, but every NEW
+        // mutation must hold admission through call and replay bookkeeping.
+        #[cfg(test)]
+        let _trial_mutation = if mutation {
+            match self.trial_mutation() {
+                Ok(lease) => lease,
+                Err(()) => return reply(&id,Err(ApiError::new("BUSY","Upgrade preparation in progress",false))),
+            }
+        } else { None };
         let response=reply(&id,self.call(devices,method,params));
         if mutation {self.replay.push_back(Replay{id,method:method.into(),params:req["params"].clone(),response:response.clone(),at:Instant::now()});}
         response
@@ -405,6 +429,41 @@ mod tests {
         // A separate explicit user request is not a retry.
         assert_eq!(new.dispatch(&devices,request("new-command","playback.control",json!({"id":"dev","action":"next"})))["ok"],true);
         assert_eq!(rx.try_recv().unwrap()["action"],"next");
+    }
+    #[test]
+    fn quiesce_trial_actual_legacy_and_v1_mutations_are_blocked_together() {
+        use super::super::quiesce_trial::Coordinator;
+        let (mut d,rx)=fixture();
+        let path=std::env::temp_dir().join(format!("sbtv-quiesce-policy-{}-{}.json",std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        assert!(!path.exists());
+        d.policy=path.clone();let devices=[d];
+        let mut srv=Server::with_epoch("trial".into());
+        let gate=Coordinator::new([1]);
+        srv.attach_trial_gate(gate.clone());
+        let g=gate.prepare(Duration::from_secs(2)).unwrap();
+        let v1=request("p","policy.set",json!({"id":"dev","key":"skip_ads","value":false}));
+        assert_eq!(srv.dispatch(&devices,v1.clone())["error"]["code"],"BUSY");
+        for method in ["debug.events.start","debug.events.stop"] {
+            assert_eq!(srv.dispatch(&devices,request(method,method,json!({"id":"dev"})))["error"]["code"],"BUSY");
+        }
+        let v1_control=request("c","playback.control",json!({"id":"dev","action":"next"}));
+        assert_eq!(srv.dispatch(&devices,v1_control.clone())["error"]["code"],"BUSY");
+        let legacy=json!({"method":"policy","id":"dev","key":"skip_ads","value":"0"});
+        assert!(super::super::rpc(&devices,legacy.clone(),&mut srv).is_err());
+        assert!(super::super::rpc(&devices,json!({"method":"control","id":"dev","action":"next"}),&mut srv).is_err());
+        assert!(!path.exists());assert!(rx.try_recv().is_err());
+        assert_eq!(devices[0].state.lock().unwrap()["policy_overrides"]["skip_ads"],"1");
+        assert_eq!(srv.dispatch(&devices,request("h","health",json!({})))["ok"],true);
+        assert!(gate.abort(g));
+        // None of the denied requests was queued or cached. A subsequent
+        // explicit operation after abort uses the actual normal path.
+        assert_eq!(srv.dispatch(&devices,v1)["ok"],true);
+        assert!(path.exists());
+        assert_eq!(srv.dispatch(&devices,v1_control)["ok"],true);
+        assert_eq!(rx.try_recv().unwrap()["action"],"next");
+        assert!(rx.try_recv().is_err());
+        let _=std::fs::remove_file(path);
     }
     #[test]
     fn typed_policy_validation_and_bounded_replay(){

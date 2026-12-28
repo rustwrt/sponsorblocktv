@@ -122,18 +122,39 @@ pub fn auth(screen: &str) -> Result<String> {
         .ok_or("auth")?;
     Ok(token.into())
 }
-pub fn online(screen: &str, token: &str) -> Result<bool> {
-    let v = net::json(
+fn availability_response(token: &str) -> Result<Value> {
+    net::json(
         &format!("{BASE}/pairing/get_screen_availability"),
         Some(&form(&[("lounge_token", token)])),
-    )?;
-    Ok(v["screens"].as_array().is_some_and(|a| {
+    )
+}
+fn available(v: &Value, screen: &str, token: &str) -> bool {
+    v["screens"].as_array().is_some_and(|a| {
         a.iter().any(|s| {
             s["status"] == "online"
                 && (s["screenId"].is_null() || s["screenId"] == screen)
                 && (s["loungeToken"].is_null() || s["loungeToken"] == token)
         })
-    }))
+    })
+}
+pub fn online(screen: &str, token: &str) -> Result<bool> {
+    Ok(available(&availability_response(token)?, screen, token))
+}
+/// A false legacy availability result is NOT offline proof: missing,
+/// malformed, wrong-target and unknown-status responses also return
+/// false. Trial demands one explicit offline response tied to the exact
+/// requested receiver (at least one identity field, no conflicting field).
+#[cfg(test)]
+fn trial_explicit_offline(v: &Value, screen: &str, token: &str) -> bool {
+    if screen.is_empty() || token.is_empty() { return false; }
+    let Some(rows) = v["screens"].as_array() else { return false; };
+    if rows.len() != 1 { return false; }
+    let row=&rows[0];
+    let screen_matches=row["screenId"].as_str()==Some(screen);
+    let token_matches=row["loungeToken"].as_str()==Some(token);
+    row["status"]=="offline" && (screen_matches || token_matches)
+        && (row["screenId"].is_null() || screen_matches)
+        && (row["loungeToken"].is_null() || token_matches)
 }
 fn bind(p: &mut Player, controller: &str, token: &str) -> Result<Session> {
     let name = p.cfg["join_name"]
@@ -621,6 +642,13 @@ fn retry_plan(
     RetryPlan { reason, wait_ms, retry_count: *retry_count, clear_token, direct_bind }
 }
 pub fn run(p: &mut Player, commands: mpsc::Receiver<Value>, screen: String, controller: String) {
+    #[cfg(not(test))]
+    run_loop(p, commands, screen, controller);
+    #[cfg(test)]
+    run_loop(p, commands, screen, controller, None);
+}
+fn run_loop(p: &mut Player, commands: mpsc::Receiver<Value>, screen: String, controller: String,
+            #[cfg(test)] mut trial: Option<super::quiesce_trial::Worker>) {
     let mut renewed = Instant::now();
     let mut token = String::new();
     let mut failures = 0u32;
@@ -630,6 +658,14 @@ pub fn run(p: &mut Player, commands: mpsc::Receiver<Value>, screen: String, cont
     let mut last_error = String::new();
     let mut last_refresh: Option<Instant> = None;
     loop {
+        // Test-only admission for THIS actual auth -> availability -> bind
+        // -> session attempt. The worker owns the lease until cleanup is
+        // complete. No trial gate is attached in normal engine startup.
+        #[cfg(test)]
+        let trial_lease = trial.as_mut().map(|t| t.enter(p.handoff_trial_clean())
+            .expect("trial worker admission"));
+        #[cfg(test)]
+        let mut explicit_offline = None;
         let outcome = (|| -> Result<()> {
             if token.is_empty() || renewed.elapsed().as_secs() > 1800 {
                 token = auth(&screen)?;
@@ -637,13 +673,30 @@ pub fn run(p: &mut Player, commands: mpsc::Receiver<Value>, screen: String, cont
             }
             // A recent successful bind already proved availability. Retry once
             // with the same token before paying for another availability lookup.
-            if !std::mem::take(&mut direct_bind) && !online(&screen, &token)? {
-                if renewed.elapsed().as_secs() > 120 {
-                    token.clear()
+            if !std::mem::take(&mut direct_bind) {
+                #[cfg(not(test))]
+                let available_now = online(&screen, &token)?;
+                #[cfg(test)]
+                let available_now = if trial.is_some() {
+                    let response=availability_response(&token)?;
+                    if trial_explicit_offline(&response,&screen,&token) {
+                        explicit_offline=Some(Instant::now());
+                    }
+                    available(&response,&screen,&token)
+                } else { online(&screen,&token)? };
+                if !available_now {
+                    if renewed.elapsed().as_secs() > 120 {
+                        token.clear()
+                    }
+                    return Err("offline".into());
                 }
-                return Err("offline".into());
             }
             p.reset();
+            // r4 detaches writer/reader threads. Once a bind starts, this
+            // trial refuses future safe-point proof until actual join/drain
+            // evidence is implemented, rather than assuming drop == join.
+            #[cfg(test)]
+            if let Some(t)=trial.as_mut() { t.started_bind(); }
             let s = bind(p, &controller, &token)?;
             p.last = Instant::now();
             session(p, &commands, s)
@@ -670,9 +723,22 @@ pub fn run(p: &mut Player, commands: mpsc::Receiver<Value>, screen: String, cont
             direct_bind = true;
         }
         // Disconnected immediately, with reason/counter/timer apart.
+        #[cfg(test)]
+        let clean_before_reset=p.handoff_trial_clean();
         p.reset();
         p.set_retry(plan.retry_count, plan.wait_ms, plan.reason);
-        while commands.try_recv().is_ok() {}
+        #[cfg(test)]
+        let mut trial_discarded=false;
+        while commands.try_recv().is_ok() {
+            #[cfg(test)]
+            {trial_discarded=true;}
+        }
+        #[cfg(test)]
+        if let Some(t)=trial.as_mut() {
+            t.finish(explicit_offline,clean_before_reset,p.handoff_trial_clean(),trial_discarded);
+        }
+        #[cfg(test)]
+        drop(trial_lease);
         let wait = plan.wait_ms;
         let category = match error.as_str() {
             "auth" | "stale" | "stream" | "screen_missing" | "bind" | "connect" | "TLS handshake" | "offline"
@@ -693,6 +759,57 @@ pub fn run(p: &mut Player, commands: mpsc::Receiver<Value>, screen: String, cont
         thread::sleep(Duration::from_millis(wait));
     }
 }
+#[test]
+fn quiesce_trial_availability_requires_explicit_matching_offline_response() {
+    let screen="screen";
+    let token="token";
+    let proof=|v:&Value| trial_explicit_offline(v,screen,token);
+    assert!(proof(&json!({"screens":[{"status":"offline","screenId":screen,"loungeToken":token}]})));
+    assert!(proof(&json!({"screens":[{"status":"offline","loungeToken":token}]})));
+    for v in [
+        json!({}),json!({"screens":[]}),json!({"screens":null}),
+        json!({"screens":[{"status":"offline"}]}),
+        json!({"screens":[{"status":"offline","screenId":screen,"loungeToken":"wrong"}]}),
+        json!({"screens":[{"status":"online","screenId":screen}]}),
+        json!({"screens":[{"status":"unknown","screenId":screen}]}),
+        json!({"screens":[{"status":"offline","screenId":screen},{"status":"online","loungeToken":token}]}),
+    ] { assert!(!proof(&v)); }
+    // Preserve legacy semantics, but never use its false result as proof.
+    assert!(!available(&json!({}),screen,token));
+    assert!(available(&json!({"screens":[{"status":"online"}]}),screen,token));
+}
+
+// Exercise the same trial Player predicate, negative-response parser and
+// Worker enter/finish hooks as run_loop, with synthetic availability only.
+// No auth, actual network, socket, or exec is exercised.
+#[test]
+fn quiesce_trial_combined_offline_boundary_parks_without_new_attempt() -> Result<()> {
+    use super::quiesce_trial::{Coordinator, Worker};
+    let gate=Coordinator::new([1]);
+    let mut worker=Worker::new(gate.clone(),1);
+    let state=Arc::new(Mutex::new(json!({"connection":"disconnected","command_pending":false})));
+    let mut p=Player::new(state,PathBuf::from("/nonexistent/test"),json!({}),0.)?;
+    let lease=worker.enter(p.handoff_trial_clean()).unwrap();
+    let response=json!({"screens":[{"status":"offline","screenId":"screen","loungeToken":"token"}]});
+    let offline=trial_explicit_offline(&response,"screen","token").then(Instant::now);
+    let clean_before=p.handoff_trial_clean();
+    p.reset();p.set_retry(1,1000,"offline");
+    worker.finish(offline,clean_before,p.handoff_trial_clean(),false);
+    drop(lease);
+    let g=gate.prepare(Duration::from_secs(2)).unwrap();
+    let (tx,rx)=mpsc::channel();
+    let join=thread::spawn(move||{
+        let _next=worker.enter(p.handoff_trial_clean()).unwrap();
+        tx.send(()).unwrap();
+    });
+    assert!(gate.wait_ready(g));
+    assert!(rx.try_recv().is_err());
+    assert!(gate.abort(g));
+    join.join().unwrap();
+    assert!(rx.try_recv().is_ok());
+    Ok(())
+}
+
 #[test]
 fn resume_and_disconnect() -> Result<()> {
     let mut p = Player::new(

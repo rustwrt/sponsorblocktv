@@ -2,6 +2,8 @@
 use std::os::unix::fs::PermissionsExt;
 #[cfg(test)]
 mod handoff_trial;
+#[cfg(test)]
+mod quiesce_trial;
 mod ipc_v1;
 mod ipc_socket;
 mod lounge;
@@ -167,6 +169,11 @@ pub fn normalize_connection(s: &mut Value) {
     }
 }
 fn rpc(devices: &[Device], mut req: Value, server: &mut ipc_v1::Server) -> Result<Value> {
+    // Test-only admission guard around the actual legacy mutation path.
+    #[cfg(test)]
+    let _trial_mutation = if matches!(req["method"].as_str(), Some("policy" | "control")) {
+        server.trial_mutation().map_err(|_| "upgrade preparation in progress")?
+    } else { None };
     if req["method"] == "status" {
         return Ok(
             json!({"devices":devices.iter().map(|d|{let mut snapshot=d.state.lock().unwrap().clone();if let Some(o)=snapshot.as_object_mut(){o.remove("_command_ticket");}normalize_connection(&mut snapshot);snapshot}).collect::<Vec<_>>() }),

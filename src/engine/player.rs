@@ -379,6 +379,24 @@ impl Player {
             retry: now,
         })
     }
+    /// Trial-only internal evidence, read both BEFORE reset/drain can
+    /// erase command flags and AFTER teardown. Does not infer safety
+    /// from the public 'disconnected' value or mutate pending ownership.
+    #[cfg(test)]
+    pub(super) fn handoff_trial_clean(&self) -> bool {
+        let Ok(s) = self.state.lock() else { return false; };
+        s["connection"] == "disconnected" && s["muted"] != true
+            && s["command_pending"] == false && s["ad_active"] != true
+            && s["ad_skip_pending"] != true && s["auto_seek_pending"] != true
+            && !self.owned && self.owned_volume.is_none() && self.restore.is_none()
+            && self.restore_until.is_none() && self.mute_sent.is_none()
+            && self.unmute_sent.is_none() && self.mute_at.is_none()
+            && self.ad.is_none() && self.ad_started.is_none()
+            && self.pending.is_none() && self.pending_video.is_empty()
+            && self.seek.is_none() && self.lookup.is_none()
+            // Active debug capture occurs only on a confirmed stream.
+            // The trial worker also forbids prior bind/session transports.
+    }
     pub fn playing(&self) -> bool {
         self.state.lock().unwrap()["playback"] == 1
     }
@@ -2700,4 +2718,35 @@ fn p0_strong_known_main_transition_after_skip_finishes_ad_without_end_event() {
     // after our skip, without waiting for the reorder guard.
     p.event("nowPlaying", &json!({"state": 1, "videoId": "abcdefghijk", "currentTime": 31}));
     assert!(!p.in_ad());
+}
+
+#[test]
+fn quiesce_trial_player_private_ownership_survives_reset_and_blocks_park() -> Result<()> {
+    let state=Arc::new(Mutex::new(json!({"connection":"disconnected","command_pending":false})));
+    let mut p=Player::new(state.clone(),PathBuf::from("/nonexistent/test"),json!({}),0.)?;
+    assert!(p.handoff_trial_clean());
+    p.owned=true;
+    p.owned_volume=Some(42);
+    p.mute_sent=Some(Instant::now());
+    p.restore=Some(Restore{since:Instant::now(),attempts:1,last_sent:Some(Instant::now()),
+        volume_seq_at_send:0,volume:42});
+    assert!(!p.handoff_trial_clean());
+    p.reset(); // public mute flag cleared, but owned-mute recovery retained
+    assert_eq!(state.lock().unwrap()["muted"],false);
+    assert!(p.owned && p.restore_until.is_some());
+    assert!(!p.handoff_trial_clean());
+    p.clear_owned();
+    assert!(p.handoff_trial_clean());
+    state.lock().unwrap()["command_pending"]=json!(true);
+    assert!(!p.handoff_trial_clean());
+    p.reset();
+    assert_eq!(state.lock().unwrap()["command_status"],"failed");
+    assert!(p.handoff_trial_clean()); // caller MUST retain pre-reset failure
+    let (_tx,rx)=mpsc::channel();
+    p.lookup=Some(rx);
+    assert!(!p.handoff_trial_clean());
+    p.lookup=None;
+    p.pending_video="example".into();
+    assert!(!p.handoff_trial_clean());
+    Ok(())
 }
