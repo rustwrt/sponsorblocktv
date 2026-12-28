@@ -8,6 +8,8 @@ mod quiesce_trial;
 mod teardown_trial;
 mod ipc_v1;
 mod signed_candidate;
+#[cfg(feature = "handoff-runtime")]
+mod handoff_runtime;
 mod ipc_socket;
 mod lounge;
 mod net;
@@ -221,7 +223,11 @@ fn rpc(devices: &[Device], mut req: Value, server: &mut ipc_v1::Server) -> Resul
     }
     Err("Unknown device".into())
 }
-fn serve(mut socket: UnixStream, devices: &[Device], server: &mut ipc_v1::Server) -> Result<()> {
+#[cfg(any(test, not(feature = "handoff-runtime")))]
+fn serve(socket: UnixStream, devices: &[Device], server: &mut ipc_v1::Server) -> Result<()> {
+    serve_inner(socket,devices,server,None)
+}
+fn serve_inner(mut socket: UnixStream, devices: &[Device], server: &mut ipc_v1::Server, handoff:Option<&dyn Fn(&Value)->Value>) -> Result<()> {
     if !ipc_socket::same_peer(&socket) {
         let body=serde_json::to_vec(&ipc_v1::failure(Value::Null,"PERMISSION_DENIED","Unauthorized local peer",false))?;
         ipc_socket::write_reply(&mut socket,&body,true)?;
@@ -242,7 +248,9 @@ fn serve(mut socket: UnixStream, devices: &[Device], server: &mut ipc_v1::Server
         }
     };
     let v1=req.get("v").is_some();
-    let reply=if v1 {server.dispatch(devices,req)}else{rpc(devices,req,server).unwrap_or_else(|e|json!({"error":e.to_string()}))};
+    let reply=if v1 && req["method"]=="handoff.apply" && handoff.is_some(){
+        handoff.unwrap()(&req)
+    }else if v1 {server.dispatch(devices,req)}else{rpc(devices,req,server).unwrap_or_else(|e|json!({"error":e.to_string()}))};
     let body=if v1 {
         struct Bounded(Vec<u8>);
         impl Write for Bounded {
@@ -339,9 +347,21 @@ fn run() -> Result<()> {
         return Ok(());
     }
     let dir = PathBuf::from(args.get(1).ok_or("data directory")?);
+    let cfg_bytes=fs::read(dir.join("config.json"))?;
+    #[cfg(feature = "handoff-runtime")]
+    let (listener,_daemon_lock)={
+        let inherited=ipc_socket::take_handoff_owner(&socket)?;
+        handoff_runtime::check_inherited_config(&dir,inherited.is_some(),&cfg_bytes)?;
+        env::remove_var("SBTV_HANDOFF_OWNER");
+        env::remove_var("SBTV_HANDOFF_CONFIG");
+        match inherited { Some(owner)=>owner,None=>ipc_socket::bind(&socket)? }
+    };
+    #[cfg(not(feature = "handoff-runtime"))]
     let (listener,_daemon_lock)=ipc_socket::bind(&socket)?;
     let mut server=ipc_v1::Server::new()?;
-    let cfg = read(&dir.join("config.json"))?;
+    let cfg:Value=serde_json::from_slice(&cfg_bytes)?;
+    #[cfg(feature = "handoff-runtime")]
+    let config_digest=handoff_runtime::config_digest(&cfg_bytes);
     let seedpath = dir.join("controller-id");
     if !seedpath.exists() {
         let mut random = [0; 16];
@@ -402,7 +422,14 @@ fn run() -> Result<()> {
     }
     // Expire debug captures even if nobody reads them again.
     rustwrt_cast_core::survey_diag::janitor(server.debug_weak_handles())?;
+    #[cfg(feature = "handoff-runtime")]
+    let upgrade=handoff_runtime::Runtime{dir:&dir,path:&socket,listener:&listener,lock:&_daemon_lock,gate:&gate,config:&config_digest};
+    #[cfg(feature = "handoff-runtime")]
+    let handler=|req:&Value|upgrade.handle(req);
     for stream in listener.incoming().flatten() {
+        #[cfg(feature = "handoff-runtime")]
+        let _ = serve_inner(stream, &devices, &mut server,Some(&handler));
+        #[cfg(not(feature = "handoff-runtime"))]
         let _ = serve(stream, &devices, &mut server);
     }
     Ok(())

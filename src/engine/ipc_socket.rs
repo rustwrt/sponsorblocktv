@@ -59,6 +59,68 @@ pub fn bind(path:&Path)->Result<(UnixListener,File)>{
     fs::set_permissions(&path,fs::Permissions::from_mode(0o600))?;
     Ok((listener,lock))
 }
+// Validate the inherited ownership metadata before the new image is allowed
+// to serve. The caller must supply the real listener and daemon lock objects;
+// a public status flag, path string or arbitrary descriptor is not ownership.
+#[cfg(feature = "handoff-runtime")]
+pub(super) fn validate_handoff_owner(path:&Path,listener:&UnixListener,lock:&File)->Result<()> {
+    let folder=path.parent().filter(|p|p.is_absolute()&&p.parent().is_some()).ok_or("invalid socket directory")?;
+    let parent=folder.parent().ok_or("invalid socket parent")?.canonicalize()?;
+    trusted_ancestors(&parent)?;
+    let folder=parent.join(folder.file_name().ok_or("invalid socket directory")?);
+    let entry=folder.join(path.file_name().ok_or("invalid socket path")?);
+    let dir=fs::symlink_metadata(&folder)?;
+    if !dir.is_dir()||dir.uid()!=uid()||dir.mode()&0o7777!=0o700{return Err("invalid inherited socket directory".into());}
+    let s=fs::symlink_metadata(&entry)?;
+    if !s.file_type().is_socket()||s.uid()!=uid()||s.mode()&0o7777!=0o600{return Err("invalid inherited socket entry".into());}
+    if listener.local_addr()?.as_pathname()!=Some(entry.as_path()){return Err("inherited socket path mismatch".into());}
+    let mut accepting:libc::c_int=0;
+    let mut len=std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    if unsafe{libc::getsockopt(listener.as_raw_fd(),libc::SOL_SOCKET,libc::SO_ACCEPTCONN,(&mut accepting as *mut libc::c_int).cast(),&mut len)}!=0||accepting!=1{return Err("inherited socket not listening".into());}
+    let path_meta=fs::symlink_metadata(folder.join("daemon.lock"))?;
+    let fd_meta=lock.metadata()?;
+    if !path_meta.is_file()||!fd_meta.is_file()||path_meta.uid()!=uid()||fd_meta.uid()!=uid()||
+       path_meta.mode()&0o7777!=0o600||fd_meta.mode()&0o7777!=0o600||
+       path_meta.dev()!=fd_meta.dev()||path_meta.ino()!=fd_meta.ino(){return Err("inherited daemon lock mismatch".into());}
+    if unsafe{libc::flock(lock.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}!=0{return Err("inherited daemon lock unavailable".into());}
+    Ok(())
+}
+// Duplicate exclusively for the handoff transaction. Ordinary service ownership
+// remains unchanged if a candidate cannot start.
+#[cfg(feature = "handoff-runtime")]
+pub(super) fn duplicate_handoff_owner(path:&Path,listener:&UnixListener,lock:&File)->Result<(UnixListener,File)> {
+    use std::os::fd::FromRawFd;
+    validate_handoff_owner(path,listener,lock)?;
+    let l=unsafe{libc::fcntl(listener.as_raw_fd(),libc::F_DUPFD_CLOEXEC,7)};
+    if l<0{return Err("cannot duplicate listener".into());}
+    let listener=unsafe{UnixListener::from_raw_fd(l)};
+    let f=unsafe{libc::fcntl(lock.as_raw_fd(),libc::F_DUPFD_CLOEXEC,7)};
+    if f<0{return Err("cannot duplicate daemon lock".into());}
+    let lock=unsafe{File::from_raw_fd(f)};
+    validate_handoff_owner(path,&listener,&lock)?;
+    Ok((listener,lock))
+}
+// Adopt only the two descriptors handed over by an earlier engine image.
+// Missing marker means a conventional startup; malformed ownership fails closed.
+#[cfg(feature = "handoff-runtime")]
+pub(super) fn take_handoff_owner(path:&Path)->Result<Option<(UnixListener,File)>> {
+    use std::os::fd::FromRawFd;
+    let Some(raw)=std::env::var_os("SBTV_HANDOFF_OWNER") else{return Ok(None);};
+    let raw=raw.to_str().ok_or("invalid handoff marker")?;
+    let (left,right)=raw.split_once(':').ok_or("invalid handoff marker")?;
+    let listener_fd=left.parse::<libc::c_int>()?;
+    let lock_fd=right.parse::<libc::c_int>()?;
+    if listener_fd<7||lock_fd<7||listener_fd==lock_fd{return Err("invalid inherited descriptor pair".into());}
+    for fd in [listener_fd,lock_fd]{
+        let flags=unsafe{libc::fcntl(fd,libc::F_GETFD)};
+        if flags<0{return Err("missing inherited descriptor".into());}
+        if unsafe{libc::fcntl(fd,libc::F_SETFD,flags|libc::FD_CLOEXEC)}<0{return Err("cannot protect inherited descriptor".into());}
+    }
+    let listener=unsafe{UnixListener::from_raw_fd(listener_fd)};
+    let lock=unsafe{File::from_raw_fd(lock_fd)};
+    validate_handoff_owner(path,&listener,&lock)?;
+    Ok(Some((listener,lock)))
+}
 // EOF framing remains compatible with existing rpcd clients. Bound total
 // request bytes and total time, not a resettable read timeout per chunk.
 pub fn read_request(s:&mut UnixStream)->io::Result<Vec<u8>>{

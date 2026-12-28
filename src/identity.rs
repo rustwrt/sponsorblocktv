@@ -8,6 +8,8 @@ pub const ENGINE_METHODS: &[&str] = &[
     "health", "status", "device.list", "device.show", "policy.get",
     "policy.set", "debug.events.start", "debug.events.read",
     "debug.events.stop", "playback.control", "command.status",
+    #[cfg(feature = "handoff-runtime")]
+    "handoff.apply",
 ];
 /// Auto Mute policy values accepted by policy.set / legacy config.
 /// `mute_ads` stays as the legacy boolean: 1 = normal, 0 = off;
@@ -22,6 +24,8 @@ pub fn info(binary: &str, capabilities: &[&str]) -> Value {
         "build_revision":option_env!("SBTV_BUILD_REVISION").and_then(|s| s.parse::<u32>().ok()),
         "source_sha":option_env!("SBTV_BUILD_SOURCE_SHA"),
         "build_id":option_env!("SBTV_BUILD_ID"),
+        "build_arch":option_env!("SBTV_BUILD_ARCH"),
+        "handoff_api":if binary=="sponsorblocktv-engine" && cfg!(feature="handoff-runtime"){json!(1)}else{Value::Null},
         "protocol_api":PROTOCOL_API,
         "supported_protocols":[0,1], // shared core contract baseline
         "ipc_protocols":if binary=="sponsorblocktv-cast-bridge"{json!([])}else if binary=="sponsorblocktvctl"{json!([1])}else{json!([0,1])},

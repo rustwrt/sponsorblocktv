@@ -196,7 +196,6 @@ impl Coordinator {
         self.changed.notify_all();
         Some(CommitLease{gate:self.clone(),generation})
     }
-    #[cfg(test)]
     pub(super) fn wait_ready(&self, generation: u64) -> bool {
         let Ok(mut s) = self.state.lock() else { return false; };
         loop {

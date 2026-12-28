@@ -844,6 +844,7 @@ def build(arch, output, do_smoke):
         "SBTV_BUILD_SOURCE_SHA": source_sha,
         "SBTV_BUILD_ID": build_id,
         "SBTV_BUILD_REVISION": str(revision),
+        "SBTV_BUILD_ARCH": arch,
     }
     if epoch.isdigit():
         env["SOURCE_DATE_EPOCH"] = epoch

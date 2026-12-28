@@ -137,7 +137,11 @@ fn verify_engine(mut f:File,id:&Identity)->Result<File> {
 /// Called only from a future manager transaction holding the update lock.
 /// Re-check exact signed highwater and fixed-root engine bytes immediately
 /// before handing the opened file to the quiescence coordinator.
-pub(super) fn verify_staged(arch:&str,candidate_id:&str,running_version:&str,running_revision:u32)->Result<(Identity,File)> {
+pub(super) fn verify_staged(candidate_id:&str)->Result<(Identity,File)> {
+    // The manifest target must match the running image, never a request parameter.
+    let arch=option_env!("SBTV_BUILD_ARCH").ok_or("missing running architecture")?;
+    let running_version=rustwrt_cast_core::identity::CORE_VERSION;
+    let running_revision=option_env!("SBTV_BUILD_REVISION").and_then(|s|s.parse::<u32>().ok()).ok_or("missing running build revision")?;
     if !hex(candidate_id,64){return Err("candidate id invalid".into());}
     let root=Path::new(ROOT); let releases=root.join("releases"); let dir=releases.join(candidate_id);
     for p in [root,&releases,&dir]{private_directory(p)?;}
