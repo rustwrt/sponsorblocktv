@@ -35,6 +35,7 @@ import re
 import shutil
 import struct
 import subprocess
+import tempfile
 import sys
 import tarfile
 import time
@@ -711,6 +712,67 @@ def smoke(entry, out_dir):
     return {"status": "pass", "qemu": qemu, "checks": results}
 
 
+def legacy_arm_ipc_probe(entry, out_dir):
+    """Exercise the real engine, CLI and rpcd on the exact QEMU CPU.
+    Empty device configuration means no TV or external network activity.
+    """
+    qemu = entry["qemu"]
+    prefix = [qemu["bin"], "-cpu", qemu["cpu"]]
+    engine = str(out_dir / "sponsorblocktv-engine")
+    ctl = str(out_dir / "sponsorblocktvctl")
+    with tempfile.TemporaryDirectory(prefix="sbtv-arm-ipc-") as scratch:
+        folder = Path(scratch)
+        sock = folder / "engine.sock"
+        (folder / "config.json").write_text('{"devices":[]}')
+        env = {**os.environ, "SBTV_SOCKET": str(sock), "OPENSSL_CONF": "/dev/null"}
+        log = folder / "engine.log"
+        def call(args, expected=0):
+            result = subprocess.run(prefix + args, env=env, capture_output=True, text=True, timeout=15)
+            if result.returncode != expected:
+                fail(f"legacy ARM IPC {args[1:]} rc={result.returncode}: {result.stderr[-500:]}")
+            try:
+                return json.loads(result.stdout)
+            except ValueError:
+                fail(f"legacy ARM IPC invalid JSON: {result.stdout[:300]}")
+        with log.open("w") as fp:
+            child = subprocess.Popen(prefix + [engine, str(folder)], env=env, stdout=fp, stderr=fp)
+            try:
+                deadline = time.monotonic() + 15
+                while not sock.is_socket() or not (folder / "controller-id").is_file():
+                    if child.poll() is not None or time.monotonic() >= deadline:
+                        fail("legacy ARM engine did not become ready")
+                    time.sleep(.05)
+                if sock.stat().st_mode & 0o777 != 0o600 or (folder / "controller-id").stat().st_mode & 0o777 != 0o600:
+                    fail("legacy ARM IPC socket/seed permissions incorrect")
+                health = call([ctl, "--json", "--socket", str(sock), "health"])
+                if health.get("ok") is not True or health["result"].get("service") != "running" or health["result"].get("limits", {}).get("request_bytes") != 8192:
+                    fail("legacy ARM IPC health mismatch")
+                status = call([ctl, "--json", "--socket", str(sock), "status"])
+                if status.get("ok") is not True or status["result"].get("devices") != []:
+                    fail("legacy ARM IPC status mismatch")
+                if call([engine, "rpcd", "call", "status"]) != {"devices": []}:
+                    fail("legacy ARM rpcd status mismatch")
+                rejected = call([ctl, "--json", "--socket", str(sock), "debug", "events", "start", "nope"], 3)
+                if rejected.get("error", {}).get("code") != "NOT_FOUND":
+                    fail("legacy ARM IPC unknown device mismatch")
+                duplicate = subprocess.run(prefix + [engine, str(folder)], env=env, capture_output=True, text=True, timeout=15)
+                if duplicate.returncode == 0 or child.poll() is not None:
+                    fail("legacy ARM daemon lock failed")
+                if call([ctl, "--json", "--socket", str(sock), "status"])["result"].get("devices") != []:
+                    fail("legacy ARM original daemon status failed")
+                print(f"legacy ARM IPC {entry['arch']}: health/status/rpcd/debug guard/duplicate lock PASS")
+                return {"status": "pass", "checks": ["health", "status", "rpcd", "debug_unknown", "duplicate_lock", "original_daemon"]}
+            finally:
+                if child.poll() is None:
+                    child.terminate()
+                    try:
+                        child.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        child.kill()
+                        child.wait(timeout=5)
+                print("legacy ARM engine log:", log.read_text(errors="replace")[-4000:])
+
+
 def legacy_arm_trial_entry(entry):
     """Isolated unsigned research only; leave production matrix deferred."""
     if entry["arch"] not in DEFERRED_ARCHES:
@@ -957,6 +1019,8 @@ def build(arch, output, do_smoke, deferred_trial=False):
               f"ELF{info['class']} {info['endian']} machine={info['machine']}")
     if do_smoke:
         identity["smoke"] = smoke(entry, output)
+    if deferred_trial:
+        identity["ipc_smoke"] = legacy_arm_ipc_probe(entry, output)
     (output / "build-identity.json").write_text(
         json.dumps(identity, indent=2) + "\n")
     total = sum(b["size"] for b in identity["binaries"].values())
