@@ -526,6 +526,23 @@ def build_sysroot_musl(entry, llvm_prefix, src_dir, sysroot, work, env,
     musl_archive = src_dir / Path(lk["musl"]["url"]).name
     extract_tar(musl_archive, work)
     musl_src = find_one(work, "musl-*")
+    if entry["arch"] in DEFERRED_ARCHES:
+        # QEMU old CPU traces enter an incompatible Thumb VDSO clock
+        # trampoline. Use musl's existing time64 syscall path on only
+        # these two unsigned trial targets; preserve its ENOSYS fallback.
+        header = musl_src / "arch/arm/syscall_arch.h"
+        raw = header.read_bytes()
+        lines = (b'#define VDSO_CGT32_SYM "__vdso_clock_gettime"\n',
+                 b'#define VDSO_CGT32_VER "LINUX_2.6"\n',
+                 b'#define VDSO_CGT_SYM "__vdso_clock_gettime64"\n',
+                 b'#define VDSO_CGT_VER "LINUX_2.6"\n',
+                 b'#define VDSO_CGT_WORKAROUND 1\n')
+        if not all(raw.count(line) == 1 for line in lines):
+            fail("unexpected pinned musl ARM VDSO definitions")
+        for line in lines:
+            raw = raw.replace(line, b"")
+        header.write_bytes(raw)
+        print("legacy ARM: clock_gettime uses musl time64 syscall path")
     if entry["arch"] == "arm_fa526":
         # FA526 is ARMv4 without Thumb/BX; musl arm asm returns via bx.
         for asm in list(musl_src.rglob("*.s")) + list(musl_src.rglob("*.S")):
