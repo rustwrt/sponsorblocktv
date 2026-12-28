@@ -780,9 +780,9 @@ fn run_loop(p: &mut Player, commands: mpsc::Receiver<Value>, screen: String, con
                 }
             }
             p.reset();
-            // r4 detaches writer/reader threads. Once a bind starts, this
-            // trial refuses future safe-point proof until actual join/drain
-            // evidence is implemented, rather than assuming drop == join.
+            // Prior bind invalidates the earlier offline proof. The trial
+            // can restore it only with fresh explicit offline and complete
+            // retained-task/audio/idle-close evidence, never drop == join.
             #[cfg(test)]
             if let Some(t)=trial.as_mut() {
                 // Never initiate a new binding while a retained old writer
@@ -836,7 +836,7 @@ fn run_loop(p: &mut Player, commands: mpsc::Receiver<Value>, screen: String, con
             // live after a matching negative availability observation.
             drop(net::take_idle());
             t.tasks.reap_finished();
-            t.finish(explicit_offline,clean_before_reset,p.handoff_trial_clean(),trial_discarded);
+            t.finish_certified(explicit_offline,clean_before_reset,p.handoff_trial_clean(),trial_discarded,true);
         }
         #[cfg(test)]
         drop(trial_lease);

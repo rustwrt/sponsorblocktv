@@ -21,11 +21,27 @@ impl OfflineProof {
     fn fresh(self, now: Instant) -> bool { now >= self.observed && now < self.expires() }
 }
 
+/// Candidate identity is only a model of the manager-verified immutable
+/// manifest, executable and config snapshot. No path or executable selector.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Candidate {
+    manifest: String, engine: String, source: String, config: String, revision: u32, api: u32,
+}
+impl Candidate {
+    pub(super) fn new(manifest:&str,engine:&str,source:&str,config:&str,revision:u32,api:u32)->Option<Self> {
+        let hex=|s:&str,n| s.len()==n && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        (hex(manifest,64)&&hex(engine,64)&&hex(source,40)&&hex(config,64)&&revision>0&&api==1)
+            .then(||Self{manifest:manifest.into(),engine:engine.into(),source:source.into(),config:config.into(),revision,api})
+    }
+}
+
 #[derive(Debug)]
 struct Preparation {
     generation: u64,
     until: Instant,
     parked: BTreeMap<u32, OfflineProof>,
+    candidate: Option<Candidate>,
+    committing: bool,
 }
 #[derive(Debug)]
 struct State {
@@ -59,12 +75,18 @@ impl Coordinator {
             .fold(p.until, |a,b| a.min(b))
     }
     fn expire(&self, s: &mut State) {
-        if s.preparation.as_ref().is_some_and(|p| Instant::now() >= Self::deadline(p)) {
+        if s.preparation.as_ref().is_some_and(|p| !p.committing && Instant::now() >= Self::deadline(p)) {
             s.preparation = None;
             self.changed.notify_all();
         }
     }
     pub(super) fn prepare(&self, wait: Duration) -> Option<u64> {
+        self.prepare_inner(wait,None)
+    }
+    pub(super) fn prepare_candidate(&self, wait: Duration, candidate: Candidate) -> Option<u64> {
+        self.prepare_inner(wait,Some(candidate))
+    }
+    fn prepare_inner(&self, wait: Duration, candidate: Option<Candidate>) -> Option<u64> {
         if wait.is_zero() || wait > MAX_PREPARE { return None; }
         let mut s = self.state.lock().ok()?;
         self.expire(&mut s);
@@ -75,6 +97,7 @@ impl Coordinator {
             generation,
             until: Instant::now() + wait,
             parked: BTreeMap::new(),
+            candidate, committing:false,
         });
         self.changed.notify_all();
         Some(generation)
@@ -111,6 +134,11 @@ impl Coordinator {
             // worker is parked. A worker released from an older generation
             // must perform a new attempt, not acknowledge a newer prepare.
             if parked_generation.is_none() && p.parked.contains_key(&id) { return None; }
+            if p.committing {
+                if parked_generation!=Some(p.generation) {return None;}
+                s=self.changed.wait(s).ok()?;
+                continue;
+            }
             if parked_generation.is_some_and(|old| old != p.generation) {
                 s.preparation = None;
                 self.changed.notify_all();
@@ -134,22 +162,39 @@ impl Coordinator {
     }
     /// True only for this generation with every registered worker actually
     /// parked, no network leases and no mutation lease. Caller must still
-    /// atomically commit authorization in a future implementation; this
-    /// fixture has no commit operation, so readiness is just an observation.
+    /// atomically commit the exact verified candidate using the separate
+    /// one-shot lease. Readiness itself remains only an observation.
     pub(super) fn ready(&self, generation: u64) -> bool {
         let Ok(mut s) = self.state.lock() else { return false; };
         self.expire(&mut s);
-        s.preparation.as_ref().is_some_and(|p| p.generation == generation
+        s.preparation.as_ref().is_some_and(|p| p.generation == generation && !p.committing
             && p.parked.len() == s.workers.len()
             && s.active.is_empty() && !s.mutation_active)
     }
     pub(super) fn abort(&self, generation: u64) -> bool {
         let Ok(mut s) = self.state.lock() else { return false; };
         self.expire(&mut s);
-        if !s.preparation.as_ref().is_some_and(|p| p.generation == generation) { return false; }
+        if !s.preparation.as_ref().is_some_and(|p| p.generation == generation && !p.committing) { return false; }
         s.preparation = None;
         self.changed.notify_all();
         true
+    }
+    /// Final one-shot admission under the same mutex. All slow signature,
+    /// file and config checks must be complete BEFORE this call; identity is
+    /// compared again against the prepared identity. There is no exec here.
+    /// While the returned lease exists, workers cannot reconnect even if the
+    /// earlier preparation deadline passes. A failed operation drops the
+    /// lease and restores admission; do not hold it for slow work.
+    pub(super) fn commit(self:&Arc<Self>,generation:u64,checked:&Candidate)->Option<CommitLease> {
+        let mut s=self.state.lock().ok()?;
+        self.expire(&mut s);
+        if s.mutation_active || !s.active.is_empty() {return None;}
+        let count=s.workers.len();
+        let p=s.preparation.as_mut()?;
+        if p.generation!=generation || p.committing || p.parked.len()!=count || p.candidate.as_ref()!=Some(checked) {return None;}
+        p.committing=true;
+        self.changed.notify_all();
+        Some(CommitLease{gate:self.clone(),generation})
     }
     #[cfg(test)]
     pub(super) fn wait_ready(&self, generation: u64) -> bool {
@@ -158,12 +203,24 @@ impl Coordinator {
             self.expire(&mut s);
             let Some(p) = s.preparation.as_ref().filter(|p| p.generation == generation)
                 else { return false; };
+            if p.committing {return false;}
             if p.parked.len() == s.workers.len() && s.active.is_empty() && !s.mutation_active {
                 return true;
             }
             let wait = Self::deadline(p).saturating_duration_since(Instant::now());
             let Ok((next, _)) = self.changed.wait_timeout(s, wait) else { return false; };
             s = next;
+        }
+    }
+}
+pub(super) struct CommitLease{gate:Arc<Coordinator>,generation:u64}
+impl Drop for CommitLease {
+    fn drop(&mut self) {
+        if let Ok(mut s)=self.gate.state.lock() {
+            if s.preparation.as_ref().is_some_and(|p|p.committing&&p.generation==self.generation) {
+                s.preparation=None;
+                self.gate.changed.notify_all();
+            }
         }
     }
 }
@@ -191,9 +248,9 @@ impl Drop for NetworkLease {
 
 /// Test-only context wired at the real Lounge attempt boundary. Prior
 /// session I/O workers in r4 are detached (reader close isn't a join).
-/// A latch therefore prevents readiness once ANY bind was attempted, even
-/// if a later negative availability sample arrives. Future join/drain
-/// proof can remove this conservative limitation without weakening safety.
+/// A latch therefore prevents readiness once ANY bind was attempted unless
+/// the separate retained-task trial proves actual drain, idle close, audio
+/// and fresh explicit offline. No normal runtime activation is enabled.
 pub(super) struct Worker {
     gate: Arc<Coordinator>,
     id: u32,
@@ -215,6 +272,18 @@ impl Worker {
     pub(super) fn started_bind(&mut self) {
         self.bind_ever_started = true;
         self.proof = None;
+    }
+    /// Optional trial path: after the actual attempt drained all retained
+    /// transport/metadata handles, closed outer idle TLS and proved fresh
+    /// explicit offline with player audio/command evidence, retire the old
+    /// bind latch. Merely resetting or returning a result cannot do so.
+    pub(super) fn finish_certified(&mut self, explicit_offline:Option<Instant>, clean_before_reset:bool,
+                                  clean_after_reset:bool,discarded_commands:bool,idle_closed:bool) {
+        if idle_closed && clean_before_reset && clean_after_reset && !discarded_commands &&
+            self.tasks.drained() && explicit_offline.is_some_and(|t|OfflineProof::at(t).fresh(Instant::now())) {
+            self.bind_ever_started=false;
+        }
+        self.finish(explicit_offline,clean_before_reset,clean_after_reset,discarded_commands);
     }
     pub(super) fn finish(&mut self, explicit_offline: Option<Instant>, clean_before_reset: bool,
                         clean_after_reset: bool, discarded_commands: bool) {
@@ -322,4 +391,53 @@ fn quiesce_trial_worker_proof_consumption_and_transport_latch() {
     drop(lease);
     worker.finish(Some(Instant::now()), true, true, false);
     assert!(worker.proof.is_none());
+}
+
+#[test]
+fn quiesce_trial_commit_requires_exact_candidate_and_config() {
+    let gate=Coordinator::new([]);
+    let candidate=Candidate::new(&"a".repeat(64),&"b".repeat(64),&"c".repeat(40),&"d".repeat(64),4,1).unwrap();
+    assert!(Candidate::new("bad",&"b".repeat(64),&"c".repeat(40),&"d".repeat(64),4,1).is_none());
+    let changed=Candidate::new(&"a".repeat(64),&"b".repeat(64),&"c".repeat(40),&"e".repeat(64),4,1).unwrap();
+    let g=gate.prepare_candidate(MAX_PREPARE,candidate.clone()).unwrap();
+    assert!(gate.ready(g));
+    assert!(gate.commit(g,&changed).is_none());
+    assert!(gate.commit(g+1,&candidate).is_none());
+    let commit=gate.commit(g,&candidate).unwrap();
+    assert!(!gate.ready(g));assert!(!gate.abort(g));
+    assert!(gate.commit(g,&candidate).is_none());assert!(gate.mutation().is_none());
+    drop(commit);assert!(gate.mutation().is_some());
+}
+#[test]
+fn quiesce_trial_commit_lease_holds_worker_past_prepare_expiry() {
+    use std::{sync::mpsc,thread};
+    let gate=Coordinator::new([1]);
+    let candidate=Candidate::new(&"a".repeat(64),&"b".repeat(64),&"c".repeat(40),&"d".repeat(64),4,1).unwrap();
+    let g=gate.prepare_candidate(Duration::from_millis(600),candidate.clone()).unwrap();
+    let (tx,rx)=mpsc::channel();
+    let other=gate.clone();
+    let w=thread::spawn(move || {let _lease=other.enter(1,Some(OfflineProof::at(Instant::now()))).unwrap();tx.send(()).unwrap();});
+    assert!(gate.wait_ready(g));
+    let commit=gate.commit(g,&candidate).unwrap();
+    thread::sleep(Duration::from_millis(650));
+    assert!(rx.try_recv().is_err());assert!(gate.mutation().is_none());
+    drop(commit);rx.recv_timeout(Duration::from_secs(2)).unwrap();w.join().unwrap();
+}
+#[test]
+fn quiesce_trial_certified_prior_bind_requires_drain_offline_and_audio() {
+    use std::{sync::mpsc,thread};
+    let gate=Coordinator::new([1]);
+    let mut w=Worker::new(gate,1);w.started_bind();
+    let (finish,wait)=mpsc::channel();
+    let task=w.tasks.spawn("retained",move |_|{wait.recv().unwrap();}).unwrap();
+    w.finish_certified(Some(Instant::now()),true,true,false,true);
+    assert!(w.proof.is_none());
+    finish.send(()).unwrap();
+    let deadline=Instant::now()+Duration::from_secs(2);
+    while !task.joined(){w.tasks.reap_finished();assert!(Instant::now()<deadline);thread::sleep(Duration::from_millis(5));}
+    w.finish_certified(Some(Instant::now()),true,true,false,false);assert!(w.proof.is_none());
+    w.finish_certified(None,true,true,false,true);assert!(w.proof.is_none());
+    w.finish_certified(Some(Instant::now()),false,true,false,true);assert!(w.proof.is_none());
+    w.finish_certified(Some(Instant::now()),true,true,true,true);assert!(w.proof.is_none());
+    w.finish_certified(Some(Instant::now()),true,true,false,true);assert!(w.proof.is_some());
 }
