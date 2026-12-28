@@ -31,6 +31,11 @@ on:
       - '.github/scripts/verify-core-toolchain.py'
   workflow_dispatch:
     inputs:
+      scope:
+        description: 'Trial only: two representative CPUs; full matrix required for releases'
+        type: choice
+        default: all
+        options: [all, quick]
       publish:
         description: 'Publish a GitHub release from the aggregate'
         type: boolean
@@ -60,6 +65,7 @@ jobs:
     timeout-minutes: 20
     outputs:
       build: ${{ steps.plan.outputs.build }}
+      quick: ${{ steps.plan.outputs.quick }}
       revision: ${{ steps.plan.outputs.revision }}
       publish: ${{ steps.plan.outputs.publish }}
       release_tag: ${{ steps.plan.outputs.release_tag }}
@@ -138,13 +144,25 @@ jobs:
           EVENT: ${{ github.event_name }}
           REF: ${{ github.ref }}
           PUBLISH_INPUT: ${{ github.event.inputs.publish }}
+          SCOPE_INPUT: ${{ github.event.inputs.scope }}
           RELEASE_TAG_INPUT: ${{ github.event.inputs.release_tag }}
           SEQUENCE_INPUT: ${{ github.event.inputs.sequence }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           build=$(python3 ci/build.py --plan all)
-          revision=0; publish=false; release_tag=""; sequence=0
+          revision=0; publish=false; release_tag=""; sequence=0; quick=false
+          case "${SCOPE_INPUT:-all}" in
+            all) ;;
+            quick)
+              if [ "$EVENT" != "workflow_dispatch" ] || [ "$REF" = "refs/heads/main" ] || [ "$PUBLISH_INPUT" = "true" ]; then
+                echo "quick is restricted to non-publishing trial dispatches" >&2; exit 1
+              fi
+              build=$(jq -ce '{include:[.include[] | select(.arch == "x86_64" or .arch == "mipsel_24kc")]} | select((.include | length) == 2 and all(.include[]; .smoke == true))' <<<"$build")
+              quick=true
+              ;;
+            *) echo "invalid build scope" >&2; exit 1 ;;
+          esac
           if [ "$PUBLISH_INPUT" = "true" ] && [ "$REF" != "refs/heads/main" ]; then
             echo "publication is restricted to main" >&2; exit 1
           fi
@@ -176,7 +194,7 @@ jobs:
               echo "no current stable manifest; create stable v$version-r$revision sequence $sequence after 35/35 PASS"
             fi
           fi
-          printf 'build=%s\nrevision=%s\npublish=%s\nrelease_tag=%s\nsequence=%s\n' "$build" "$revision" "$publish" "$release_tag" "$sequence" >> "$GITHUB_OUTPUT"
+          printf 'build=%s\nrevision=%s\npublish=%s\nrelease_tag=%s\nsequence=%s\nquick=%s\n' "$build" "$revision" "$publish" "$release_tag" "$sequence" "$quick" >> "$GITHUB_OUTPUT"
 
   build:
     name: Build ${{ matrix.arch }}
@@ -267,6 +285,7 @@ jobs:
 
   aggregate:
     needs: [plan, build]
+    if: needs.plan.outputs.quick == 'false'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
