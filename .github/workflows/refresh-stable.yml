@@ -43,7 +43,7 @@ jobs:
           gh release download stable --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/current"
           [ "$(ls "$RUNNER_TEMP/current" | wc -l)" -eq 36 ]
           sudo apt-get update && sudo apt-get install -y signify-openbsd
-          signify-openbsd -V -p ci/core/core-release.pub \
+          signify-openbsd -V -p ci/core-release.pub \
             -m "$RUNNER_TEMP/current/manifest.json" \
             -x "$RUNNER_TEMP/current/manifest.sig"
           python3 - <<'PY' >> "$GITHUB_ENV"
@@ -62,14 +62,14 @@ jobs:
           set -euo pipefail
           sequence=$((OLD_SEQUENCE + 1))
           echo "NEW_SEQUENCE=$sequence" >> "$GITHUB_ENV"
-          python3 ci/core/build.py --refresh-manifest "$RUNNER_TEMP/current" \
+          python3 ci/build.py --refresh-manifest "$RUNNER_TEMP/current" \
             --output "$RUNNER_TEMP/renewed" --sequence "$sequence"
           [ -n "$CORE_RELEASE_USIGN_PRIVATE_KEY" ]
           key="$RUNNER_TEMP/core-release.sec"; trap 'rm -f "$key"' EXIT; umask 077
           printf '%s\n' "$CORE_RELEASE_USIGN_PRIVATE_KEY" > "$key"; unset CORE_RELEASE_USIGN_PRIVATE_KEY
           signify-openbsd -S -s "$key" -m "$RUNNER_TEMP/renewed/manifest.json" -x "$RUNNER_TEMP/renewed/manifest.sig"
           rm -f "$key"; trap - EXIT
-          signify-openbsd -V -p ci/core/core-release.pub \
+          signify-openbsd -V -p ci/core-release.pub \
             -m "$RUNNER_TEMP/renewed/manifest.json" -x "$RUNNER_TEMP/renewed/manifest.sig"
           cp "$RUNNER_TEMP"/renewed/sponsorblocktv-core_*.tar.gz \
              "$RUNNER_TEMP/renewed/manifest.json" "$RUNNER_TEMP/renewed/manifest.sig" \

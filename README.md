@@ -88,10 +88,10 @@ matrix history, and excluded from build/aggregate/stable; the signed
 manifest records ``arch_count: 33` and `unsupported_arches: ["arm_fa526", "armeb_xscale"]`:
 
 - pinned Rust `nightly-2026-12-16` with `build-std` (hash-verified in
-  `ci/core/toolchain.lock.json`),
+  `ci/toolchain.lock.json`),
 - self-built musl 1.2.5 sysroot and static OpenSSL 3.5.10
   (`--openssldir=/etc/ssl`, built-in providers only) per architecture,
-- 17 LLVM triples and 7 custom target specs in `ci/core/targets/`,
+- 17 LLVM triples and 7 custom target specs in `ci/targets/`,
 - one 33-architecture build matrix (no separate gate/canary job);
   the 11 hard CPUs (incl. mipsel_24kc for MT7621-class routers) run
   qemu-user smoke inside their own build job, and all 33 must pass
@@ -109,7 +109,7 @@ manifest records ``arch_count: 33` and `unsupported_arches: ["arm_fa526", "armeb
 - release is stable-only and automatic on push to `main`: fixed tag
   `stable`, fixed manifest URL
   `https://github.com/rustwrt/sponsorblocktv-core/releases/download/stable/manifest.json`,
-  with `core_version`/`build_revision` from `ci/core/release.json` and a
+  with `core_version`/`build_revision` from `ci/release.json` and a
   monotonic `sequence`. All 33 active architectures must pass; assets
   are verified in a pending draft before stable is deleted/recreated
   at the new commit. Any failure keeps the old stable. Manual dispatch
@@ -122,7 +122,7 @@ manifest records ``arch_count: 33` and `unsupported_arches: ["arm_fa526", "armeb
   Ed25519 usign key whose private half exists only as the
   `CORE_RELEASE_USIGN_PRIVATE_KEY` GitHub Actions secret (materialised
   only in the release job, removed right after signing), verifies
-  `manifest.sig` against `ci/core/core-release.pub`
+  `manifest.sig` against `ci/core-release.pub`
   (fingerprint `dd28862a9cffb53e`; the backend packages that public key
   at `/usr/share/sponsorblocktv/core-release.pub`), adds a Sigstore
   build-provenance attestation as provenance only, creates a pending draft,
@@ -140,9 +140,9 @@ set `OPENSSL_CONF=/dev/null` so the static OpenSSL does not read the system
 Local entry points:
 
 ```sh
-python3 ci/core/build.py --validate
-python3 ci/core/test_build.py
-python3 ci/core/build.py --build x86_64 --output /tmp/sponsorblocktv-core-x86_64 --smoke
+python3 ci/build.py --validate
+python3 ci/test_build.py
+python3 ci/build.py --build x86_64 --output /tmp/sponsorblocktv-core-x86_64 --smoke
 cargo test --locked --features discovery
 ```
 

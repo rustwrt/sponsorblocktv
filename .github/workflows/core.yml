@@ -13,10 +13,10 @@ name: sponsorblocktv-core
 # verified pending draft; failure keeps old stable. Signs the exact
 # manifest.json bytes with the dedicated Ed25519 usign key held only in
 # the CORE_RELEASE_USIGN_PRIVATE_KEY Actions secret (release job only;
-# public key ci/core/core-release.pub), adds a Sigstore build-provenance
+# public key ci/core-release.pub), adds a Sigstore build-provenance
 # attestation, and is draft-first with rollback of the draft on any
 # verification failure. Unsigned CI manifests are never activatable.
-# See ci/core/build.py.
+# See ci/build.py.
 
 on:
   push:
@@ -27,9 +27,9 @@ on:
       - 'build.rs'
       - 'src/**'
       - 'tests/**'
-      - 'ci/core/**'
-      - 'ci/core/targets/**'
-      - 'ci/core/toolchain.lock.json'
+      - 'ci/**'
+      - 'ci/targets/**'
+      - 'ci/toolchain.lock.json'
       - '.github/workflows/core.yml'
   pull_request:
     branches: [main]
@@ -39,9 +39,9 @@ on:
       - 'build.rs'
       - 'src/**'
       - 'tests/**'
-      - 'ci/core/**'
-      - 'ci/core/targets/**'
-      - 'ci/core/toolchain.lock.json'
+      - 'ci/**'
+      - 'ci/targets/**'
+      - 'ci/toolchain.lock.json'
       - '.github/workflows/core.yml'
   workflow_dispatch:
     inputs:
@@ -85,12 +85,12 @@ jobs:
       - name: Validate matrix (33/35 active arch / 17 triples / 7 custom JSON) and unit tests
         run: |
           set -euo pipefail
-          python3 ci/core/build.py --validate
-          python3 ci/core/test_build.py
+          python3 ci/build.py --validate
+          python3 ci/test_build.py
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/sbtv-cache
-          key: sbtv-rustup-${{ hashFiles('ci/core/toolchain.lock.json', 'ci/core/build.py') }}
+          key: sbtv-rustup-${{ hashFiles('ci/toolchain.lock.json', 'ci/build.py') }}
       - name: Pinned nightly toolchain (hash-verified)
         env:
           SBTV_CACHE_DIR: ${{ runner.temp }}/sbtv-cache
@@ -98,7 +98,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y libssl-dev pkg-config zstd
-          python3 ci/core/build.py --setup-toolchain
+          python3 ci/build.py --setup-toolchain
       - name: Host tests (locked, discovery)
         env:
           SBTV_CACHE_DIR: ${{ runner.temp }}/sbtv-cache
@@ -113,7 +113,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/sbtv-cache
-          key: sbtv-rustup-${{ hashFiles('ci/core/toolchain.lock.json', 'ci/core/build.py') }}
+          key: sbtv-rustup-${{ hashFiles('ci/toolchain.lock.json', 'ci/build.py') }}
       - id: plan
         env:
           EVENT: ${{ github.event_name }}
@@ -124,10 +124,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          build=$(python3 ci/core/build.py --plan all)
+          build=$(python3 ci/build.py --plan all)
           revision=0; publish=false; release_tag=""; sequence=0
           if { [ "$EVENT" = "push" ] && [ "$REF" = "refs/heads/main" ]; } || [ "$PUBLISH_INPUT" = "true" ]; then
-            cfg=$(python3 ci/core/build.py --release-config)
+            cfg=$(python3 ci/build.py --release-config)
             revision=$(printf '%s' "$cfg" | python3 -c 'import json,sys; print(json.load(sys.stdin)["revision"])')
             version=$(printf '%s' "$cfg" | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')
             release_tag=stable
@@ -176,7 +176,7 @@ jobs:
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/sbtv-cache
-          key: sbtv-rustup-${{ hashFiles('ci/core/toolchain.lock.json', 'ci/core/build.py') }}
+          key: sbtv-rustup-${{ hashFiles('ci/toolchain.lock.json', 'ci/build.py') }}
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/.cargo/registry
@@ -185,12 +185,12 @@ jobs:
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/sbtv-sysroot
-          key: sbtv-sysroot-${{ matrix.arch }}-${{ hashFiles('ci/core/toolchain.lock.json', 'ci/core/matrix.json', 'ci/core/build.py', 'ci/core/targets/*.json') }}
+          key: sbtv-sysroot-${{ matrix.arch }}-${{ hashFiles('ci/toolchain.lock.json', 'ci/matrix.json', 'ci/build.py', 'ci/targets/*.json') }}
           restore-keys: sbtv-sysroot-${{ matrix.arch }}-
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/sbtv-target
-          key: sbtv-target-${{ matrix.arch }}-${{ hashFiles('ci/core/toolchain.lock.json', 'Cargo.lock', 'ci/core/matrix.json', 'ci/core/build.py', 'ci/core/targets/*.json') }}
+          key: sbtv-target-${{ matrix.arch }}-${{ hashFiles('ci/toolchain.lock.json', 'Cargo.lock', 'ci/matrix.json', 'ci/build.py', 'ci/targets/*.json') }}
           restore-keys: sbtv-target-${{ matrix.arch }}-
       - name: Build static ${{ matrix.arch }} (musl + OpenSSL${{ matrix.smoke && ', qemu smoke' || '' }})
         env:
@@ -201,7 +201,7 @@ jobs:
         run: |
           set -euo pipefail
           smoke=(); if [ "${{ matrix.smoke }}" = "true" ]; then smoke=(--smoke); fi
-          python3 ci/core/build.py --build "${{ matrix.arch }}" \
+          python3 ci/build.py --build "${{ matrix.arch }}" \
             --output "$RUNNER_TEMP/sbtv-out" "${smoke[@]}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -214,17 +214,17 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/sbtv-cache
-          key: sbtv-rustup-${{ hashFiles('ci/core/toolchain.lock.json', 'ci/core/build.py') }}
+          key: sbtv-rustup-${{ hashFiles('ci/toolchain.lock.json', 'ci/build.py') }}
       - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/sbtv-sysroot
-          key: sbtv-sysroot-${{ matrix.arch }}-${{ hashFiles('ci/core/toolchain.lock.json', 'ci/core/matrix.json', 'ci/core/build.py', 'ci/core/targets/*.json') }}
+          key: sbtv-sysroot-${{ matrix.arch }}-${{ hashFiles('ci/toolchain.lock.json', 'ci/matrix.json', 'ci/build.py', 'ci/targets/*.json') }}
       - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/sbtv-target
-          key: sbtv-target-${{ matrix.arch }}-${{ hashFiles('ci/core/toolchain.lock.json', 'Cargo.lock', 'ci/core/matrix.json', 'ci/core/build.py', 'ci/core/targets/*.json') }}
+          key: sbtv-target-${{ matrix.arch }}-${{ hashFiles('ci/toolchain.lock.json', 'Cargo.lock', 'ci/matrix.json', 'ci/build.py', 'ci/targets/*.json') }}
 
   aggregate:
     needs: [plan, build]
@@ -250,7 +250,7 @@ jobs:
           if [ "$PUBLISH" = "true" ]; then
             args+=(--release-tag "$RELEASE_TAG" --sequence "$SEQUENCE")
           fi
-          python3 ci/core/build.py "${args[@]}"
+          python3 ci/build.py "${args[@]}"
           ls -l "$RUNNER_TEMP/sbtv-99"/*.tar.gz | wc -l
           head -c 2000 "$RUNNER_TEMP/sbtv-99/manifest.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -283,7 +283,7 @@ jobs:
           SEQUENCE: ${{ needs.plan.outputs.sequence }}
         run: |
           set -euo pipefail
-          python3 ci/core/build.py --check-release "$RUNNER_TEMP/sbtv-99" \
+          python3 ci/build.py --check-release "$RUNNER_TEMP/sbtv-99" \
             --release-tag "$RELEASE_TAG" --sequence "$SEQUENCE"
       # Dedicated Ed25519 usign key: private half exists only as the
       # CORE_RELEASE_USIGN_PRIVATE_KEY Actions secret, is materialised
@@ -307,10 +307,10 @@ jobs:
             -x "$RUNNER_TEMP/sbtv-99/manifest.sig"
           rm -f "$key"
           trap - EXIT
-          signify-openbsd -V -p ci/core/core-release.pub \
+          signify-openbsd -V -p ci/core-release.pub \
             -m "$RUNNER_TEMP/sbtv-99/manifest.json" \
             -x "$RUNNER_TEMP/sbtv-99/manifest.sig"
-          echo "manifest.sig verified against ci/core/core-release.pub"
+          echo "manifest.sig verified against ci/core-release.pub"
       - name: Collect 33 tarballs + manifest.json/.sig + SHA256SUMS
         run: |
           set -euo pipefail
@@ -346,7 +346,7 @@ jobs:
           gh release create "$pending" --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" --draft \
             --title "SponsorBlockTV core stable" \
-            --notes "Static musl + static OpenSSL 3.5.10, 33/35 OpenWrt arches x 3 binaries (99); unsupported_arches=[arm_fa526, armeb_xscale], source $GITHUB_SHA. Fixed manifest: https://github.com/$GITHUB_REPOSITORY/releases/download/stable/manifest.json (schema 2, Ed25519 usign manifest.sig; public key ci/core/core-release.pub). Init scripts must set OPENSSL_CONF=/dev/null." \
+            --notes "Static musl + static OpenSSL 3.5.10, 33/35 OpenWrt arches x 3 binaries (99); unsupported_arches=[arm_fa526, armeb_xscale], source $GITHUB_SHA. Fixed manifest: https://github.com/$GITHUB_REPOSITORY/releases/download/stable/manifest.json (schema 2, Ed25519 usign manifest.sig; public key ci/core-release.pub). Init scripts must set OPENSSL_CONF=/dev/null." \
             "$RUNNER_TEMP"/release/*
           expected=$(cd "$RUNNER_TEMP/release" && ls | sort)
           actual=$(gh release view "$pending" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | sort)
