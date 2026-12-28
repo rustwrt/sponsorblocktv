@@ -1,0 +1,113 @@
+name: Warm pinned Core caches
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/core.yml'
+      - '.github/workflows/warm-core-cache.yml'
+      - '.github/scripts/verify-core-toolchain.py'
+      - '.github/scripts/test-core-cache-policy.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sponsorblocktv-core-cache-warm-main
+  cancel-in-progress: false
+
+jobs:
+  scope:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      warm: ${{ steps.scope.outputs.warm }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: scope
+        env:
+          BEFORE: ${{ github.event.before }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          warm=true
+          if [ "$EVENT" = push ]; then
+            changed=$(git diff --name-only "$BEFORE" "$GITHUB_SHA")
+            if printf '%s\n' "$changed" | grep -Eq '^(Cargo\.toml|Cargo\.lock|build\.rs|src/|tests/|ci/)'; then
+              warm=false
+              echo 'Source build plan already owns shared cache warming'
+            fi
+          fi
+          printf 'warm=%s\n' "$warm" >> "$GITHUB_OUTPUT"
+  warm:
+    needs: scope
+    if: needs.scope.outputs.warm == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check cache policy and lock
+        run: |
+          python3 ci/build.py --validate
+          python3 .github/scripts/test-core-cache-policy.py
+      - id: toolchain-v3
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ${{ runner.temp }}/sbtv-cache/rust
+            ${{ runner.temp }}/sbtv-cache/llvm
+            ${{ runner.temp }}/sbtv-cache/.toolchain-*
+            ${{ runner.temp }}/sbtv-cache/src/channel-rust-nightly.toml
+            ${{ runner.temp }}/sbtv-cache/src/musl-*.tar.gz
+            ${{ runner.temp }}/sbtv-cache/src/openssl-*.tar.gz
+          key: sbtv-rustup-v3-${{ hashFiles('ci/toolchain.lock.json') }}
+      - name: Restore verified legacy cache if compact cache is absent
+        if: steps.toolchain-v3.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/sbtv-cache
+          key: sbtv-rustup-v2-${{ hashFiles('ci/toolchain.lock.json') }}
+      - id: cargo-registry
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cargo/registry
+          key: sbtv-cargo-v1-${{ hashFiles('Cargo.lock') }}
+          restore-keys: sbtv-cargo-v1-
+      - name: Verify pinned toolchain and fetch Cargo dependencies
+        env:
+          SBTV_CACHE_DIR: ${{ runner.temp }}/sbtv-cache
+        run: |
+          set -euo pipefail
+          command -v zstd >/dev/null || { sudo apt-get update && sudo apt-get install -y zstd; }
+          python3 ci/build.py --setup-toolchain
+          python3 .github/scripts/verify-core-toolchain.py "$SBTV_CACHE_DIR" ci/toolchain.lock.json
+          export PATH="$SBTV_CACHE_DIR/rust/bin:$PATH"
+          cargo fetch --locked
+          echo 'Compact cache input size (uncompressed)'
+          du -sh "$SBTV_CACHE_DIR/rust" "$SBTV_CACHE_DIR/llvm"
+          du -ch "$SBTV_CACHE_DIR/src/channel-rust-nightly.toml" "$SBTV_CACHE_DIR"/src/musl-*.tar.gz "$SBTV_CACHE_DIR"/src/openssl-*.tar.gz | tail -n1
+      - name: Save compact toolchain once on main
+        if: steps.toolchain-v3.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ${{ runner.temp }}/sbtv-cache/rust
+            ${{ runner.temp }}/sbtv-cache/llvm
+            ${{ runner.temp }}/sbtv-cache/.toolchain-*
+            ${{ runner.temp }}/sbtv-cache/src/channel-rust-nightly.toml
+            ${{ runner.temp }}/sbtv-cache/src/musl-*.tar.gz
+            ${{ runner.temp }}/sbtv-cache/src/openssl-*.tar.gz
+          key: sbtv-rustup-v3-${{ hashFiles('ci/toolchain.lock.json') }}
+      - name: Save locked Cargo registry once on main
+        if: steps.cargo-registry.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cargo/registry
+          key: sbtv-cargo-v1-${{ hashFiles('Cargo.lock') }}

@@ -2,12 +2,11 @@ name: sponsorblocktv-core
 
 # All 35 OpenWrt CPUs, static musl/OpenSSL, no SDK.
 # 13 gate CPUs use QEMU; the two legacy ARM gates also require C and IPC.
-# Research branch builds an unsigned 35-CPU trial, never publishes.
 # Main release: 35 tarballs, manifest/signature, SHA256SUMS (38 assets).
 #
 on:
   push:
-    branches: [main, research/legacy-arm-no-sdk]
+    branches: [main]
     paths:
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -17,7 +16,6 @@ on:
       - 'ci/**'
       - 'ci/targets/**'
       - 'ci/toolchain.lock.json'
-      - '.github/workflows/core.yml'
   pull_request:
     branches: [main]
     paths:
@@ -30,6 +28,7 @@ on:
       - 'ci/targets/**'
       - 'ci/toolchain.lock.json'
       - '.github/workflows/core.yml'
+      - '.github/scripts/verify-core-toolchain.py'
   workflow_dispatch:
     inputs:
       publish:
@@ -75,7 +74,20 @@ jobs:
           python3 ci/build.py --validate
           python3 ci/test_build.py
           python3 ci/test_legacy_arm_trial.py
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      - id: toolchain-v3
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ${{ runner.temp }}/sbtv-cache/rust
+            ${{ runner.temp }}/sbtv-cache/llvm
+            ${{ runner.temp }}/sbtv-cache/.toolchain-*
+            ${{ runner.temp }}/sbtv-cache/src/channel-rust-nightly.toml
+            ${{ runner.temp }}/sbtv-cache/src/musl-*.tar.gz
+            ${{ runner.temp }}/sbtv-cache/src/openssl-*.tar.gz
+          key: sbtv-rustup-v3-${{ hashFiles('ci/toolchain.lock.json') }}
+      - name: Restore verified legacy cache if compact cache is absent
+        if: steps.toolchain-v3.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/sbtv-cache
           key: sbtv-rustup-v2-${{ hashFiles('ci/toolchain.lock.json') }}
@@ -87,6 +99,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libssl-dev pkg-config zstd
           python3 ci/build.py --setup-toolchain
+          python3 .github/scripts/verify-core-toolchain.py "$SBTV_CACHE_DIR" ci/toolchain.lock.json
+      - id: cargo-registry
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cargo/registry
+          key: sbtv-cargo-v1-${{ hashFiles('Cargo.lock') }}
+          restore-keys: sbtv-cargo-v1-
       - name: Host tests (locked, discovery)
         env:
           SBTV_CACHE_DIR: ${{ runner.temp }}/sbtv-cache
@@ -96,12 +115,24 @@ jobs:
           rustc --version --verbose
           cargo fetch --locked
           cargo test --locked --offline --features discovery --all-targets
-      - name: Save verified toolchain cache for this branch
-        if: github.event_name == 'push'
+      - name: Save compact toolchain once on main
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.toolchain-v3.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
-          path: ${{ runner.temp }}/sbtv-cache
-          key: sbtv-rustup-v2-${{ hashFiles('ci/toolchain.lock.json') }}
+          path: |
+            ${{ runner.temp }}/sbtv-cache/rust
+            ${{ runner.temp }}/sbtv-cache/llvm
+            ${{ runner.temp }}/sbtv-cache/.toolchain-*
+            ${{ runner.temp }}/sbtv-cache/src/channel-rust-nightly.toml
+            ${{ runner.temp }}/sbtv-cache/src/musl-*.tar.gz
+            ${{ runner.temp }}/sbtv-cache/src/openssl-*.tar.gz
+          key: sbtv-rustup-v3-${{ hashFiles('ci/toolchain.lock.json') }}
+      - name: Save locked Cargo registry once on main
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.cargo-registry.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cargo/registry
+          key: sbtv-cargo-v1-${{ hashFiles('Cargo.lock') }}
       - id: plan
         env:
           EVENT: ${{ github.event_name }}
@@ -116,10 +147,6 @@ jobs:
           revision=0; publish=false; release_tag=""; sequence=0
           if [ "$PUBLISH_INPUT" = "true" ] && [ "$REF" != "refs/heads/main" ]; then
             echo "publication is restricted to main" >&2; exit 1
-          fi
-          if [ "$REF" = "refs/heads/research/legacy-arm-no-sdk" ]; then
-            revision=$(python3 ci/build.py --release-config | jq -r .revision)
-            echo "unsigned research qualification: all 35 CPUs, revision $revision"
           fi
           if [ "$REF" = "refs/heads/main" ] && { [ "$EVENT" = "push" ] || [ "$PUBLISH_INPUT" = "true" ]; }; then
             cfg=$(python3 ci/build.py --release-config)
@@ -168,25 +195,47 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y qemu-user-static zstd
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      - id: toolchain-v3
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ${{ runner.temp }}/sbtv-cache/rust
+            ${{ runner.temp }}/sbtv-cache/llvm
+            ${{ runner.temp }}/sbtv-cache/.toolchain-*
+            ${{ runner.temp }}/sbtv-cache/src/channel-rust-nightly.toml
+            ${{ runner.temp }}/sbtv-cache/src/musl-*.tar.gz
+            ${{ runner.temp }}/sbtv-cache/src/openssl-*.tar.gz
+          key: sbtv-rustup-v3-${{ hashFiles('ci/toolchain.lock.json') }}
+      - name: Restore verified legacy cache if compact cache is absent
+        if: steps.toolchain-v3.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/sbtv-cache
           key: sbtv-rustup-v2-${{ hashFiles('ci/toolchain.lock.json') }}
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/.cargo/registry
-          key: sbtv-cargo-${{ hashFiles('Cargo.lock') }}
-          restore-keys: sbtv-cargo-
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+          key: sbtv-cargo-v1-${{ hashFiles('Cargo.lock') }}
+          restore-keys: sbtv-cargo-v1-
+      - id: sysroot-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/sbtv-sysroot
           key: sbtv-sysroot-v2-${{ matrix.arch }}-${{ hashFiles('ci/toolchain.lock.json', 'ci/matrix.json', 'ci/build.py', 'ci/targets/*.json') }}
           restore-keys: sbtv-sysroot-v2-${{ matrix.arch }}-
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      - id: target-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/sbtv-target
           key: sbtv-target-v2-${{ matrix.arch }}-${{ hashFiles('ci/toolchain.lock.json', 'Cargo.lock', 'ci/matrix.json', 'ci/build.py', 'ci/targets/*.json') }}
           restore-keys: sbtv-target-v2-${{ matrix.arch }}-
+      - name: Verify restored toolchain before native build
+        env:
+          SBTV_CACHE_DIR: ${{ runner.temp }}/sbtv-cache
+        run: |
+          set -euo pipefail
+          python3 ci/build.py --setup-toolchain
+          python3 .github/scripts/verify-core-toolchain.py "$SBTV_CACHE_DIR" ci/toolchain.lock.json
       - name: Build static ${{ matrix.arch }} (musl + OpenSSL${{ matrix.smoke && ', qemu smoke' || '' }})
         env:
           SBTV_CACHE_DIR: ${{ runner.temp }}/sbtv-cache
@@ -204,18 +253,13 @@ jobs:
           path: ${{ runner.temp }}/sbtv-out/
           if-no-files-found: error
           retention-days: 14
-      - name: Save caches (main push only)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: ${{ runner.temp }}/sbtv-cache
-          key: sbtv-rustup-v2-${{ hashFiles('ci/toolchain.lock.json') }}
-      - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+      # The plan is the only shared toolchain/Cargo cache writer.
+      - if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.sysroot-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/sbtv-sysroot
           key: sbtv-sysroot-v2-${{ matrix.arch }}-${{ hashFiles('ci/toolchain.lock.json', 'ci/matrix.json', 'ci/build.py', 'ci/targets/*.json') }}
-      - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+      - if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.target-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/sbtv-target
