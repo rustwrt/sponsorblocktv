@@ -694,13 +694,57 @@ def smoke(entry, out_dir):
     return {"status": "pass", "qemu": qemu, "checks": results}
 
 
-def build(arch, output, do_smoke):
-    if arch in DEFERRED_ARCHES:
+def legacy_arm_trial_entry(entry):
+    """Isolated unsigned research only; leave production matrix deferred."""
+    if entry["arch"] not in DEFERRED_ARCHES:
+        fail("legacy ARM trial only accepts the two deferred CPUs")
+    trial = dict(entry)
+    trial["builder"] = "static"
+    trial["qemu"] = dict(entry["qemu"])
+    if entry["arch"] == "arm_fa526":
+        # ARMv4 (not ARMv4T): avoid LLVM producing BX/Thumb instructions.
+        trial["cpu"] = "strongarm"
+        trial["qemu"]["cpu"] = "sa1100"
+    else:
+        trial["qemu"]["cpu"] = "pxa270"
+    return trial
+
+
+def legacy_arm_runtime_probe(entry, wrapper, work):
+    """C libc/clock/thread/atomic qualification before expensive Rust build."""
+    probe = work / "legacy-arm-runtime-probe"
+    run([str(wrapper), "-O2", "-static", "-pthread",
+         str(ROOT / "ci/core/legacy_arm_runtime_probe.c"),
+         "-latomic", "-o", str(probe)])
+    verify_elf(entry, probe)
+    qemu = entry["qemu"]
+    for mode in ("clock", "threads", "atomic"):
+        cmd = [qemu["bin"], "-cpu", qemu["cpu"], str(probe), mode]
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        print(f"legacy ARM probe {entry['arch']} {mode}: rc={result.returncode}")
+        print(result.stdout, result.stderr)
+        if result.returncode:
+            trace = subprocess.run([qemu["bin"], "-strace", *cmd[1:]],
+                                   capture_output=True, text=True, timeout=30)
+            print("strace tail:\n" + "\n".join(trace.stderr.splitlines()[-40:]))
+            fail(f"legacy ARM {mode} probe failed")
+
+
+def build(arch, output, do_smoke, deferred_trial=False):
+    if arch in DEFERRED_ARCHES and not deferred_trial:
         fail(f"{arch} is deferred/known-failing and temporarily skipped")
     doc = validate()
     entry = next((t for t in doc["targets"] if t["arch"] == arch), None)
     if entry is None:
         fail(f"unknown arch {arch}")
+    if deferred_trial:
+        if os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("GITHUB_REF") != "refs/heads/research/legacy-arm-no-sdk":
+            fail("legacy ARM trial is restricted to its research branch")
+        if build_revision_env() != 0:
+            fail("legacy ARM trial must be unsigned revision zero")
+        if not do_smoke:
+            fail("legacy ARM trial requires QEMU smoke")
+        entry = legacy_arm_trial_entry(entry)
     rust_prefix, llvm_prefix, src_dir = setup_toolchain()
     sysroot = Path(os.environ.get(
         "SBTV_SYSROOT_DIR", cache_dir() / f"sysroot-{arch}"))
@@ -708,6 +752,8 @@ def build(arch, output, do_smoke):
     work = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / f"sbtv-build-{arch}"
     work.mkdir(parents=True, exist_ok=True)
     wrapper = clang_wrapper(entry, llvm_prefix, sysroot, work / "cc")
+    if deferred_trial:
+        legacy_arm_runtime_probe(entry, wrapper, work)
     target_arg = entry["target"]
     stem = Path(target_arg).stem
     if target_arg.endswith(".json"):
@@ -1030,6 +1076,7 @@ def main():
     parser.add_argument("--output", metavar="DIR")
     parser.add_argument("--source", metavar="SHA")
     parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--deferred-trial", action="store_true")
     parser.add_argument("--release-tag", default="")
     parser.add_argument("--sequence", type=int, default=0)
     parser.add_argument("--check-release", metavar="DIR")
@@ -1047,7 +1094,7 @@ def main():
     elif args.build:
         if not args.output:
             fail("--build needs --output")
-        build(args.build, args.output, args.smoke)
+        build(args.build, args.output, args.smoke, args.deferred_trial)
     elif args.aggregate:
         if not args.output or not args.source:
             fail("--aggregate needs --output and --source")

@@ -1,0 +1,92 @@
+name: Legacy ARM research (unsigned, no SDK)
+
+on:
+  push:
+    branches: [research/legacy-arm-no-sdk]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: legacy-arm-research-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONDONTWRITEBYTECODE: '1'
+  SBTV_BUILD_REVISION: '0'
+
+jobs:
+  toolchain:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Ensure production matrix stays deferred
+        run: |
+          python3 ci/core/build.py --validate
+          python3 ci/core/test_build.py
+          python3 ci/core/test_legacy_arm_trial.py
+      - name: Install archive utility
+        run: sudo apt-get update && sudo apt-get install -y zstd
+      - id: tc
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/sbtv-cache
+          key: legacy-arm-toolchain-${{ hashFiles('ci/core/toolchain.lock.json') }}
+      - name: Prepare pinned no-SDK toolchain
+        env:
+          SBTV_CACHE_DIR: ${{ runner.temp }}/sbtv-cache
+        run: python3 ci/core/build.py --setup-toolchain
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        if: steps.tc.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/sbtv-cache
+          key: legacy-arm-toolchain-${{ hashFiles('ci/core/toolchain.lock.json') }}
+  trial:
+    needs: toolchain
+    name: No-SDK ${{ matrix.arch }} C/Rust/QEMU
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm_fa526, armeb_xscale]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install QEMU and diagnostics
+        run: sudo apt-get update && sudo apt-get install -y qemu-user-static zstd
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/sbtv-cache
+          key: legacy-arm-toolchain-${{ hashFiles('ci/core/toolchain.lock.json') }}
+      - name: Compile and qualify (unsigned, no fallback CPU)
+        env:
+          SBTV_CACHE_DIR: ${{ runner.temp }}/sbtv-cache
+          SBTV_SYSROOT_DIR: ${{ runner.temp }}/legacy-arm-sysroot
+          SBTV_TARGET_DIR: ${{ runner.temp }}/legacy-arm-target
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/legacy-arm-evidence"
+          qemu-arm-static -cpu help > "$RUNNER_TEMP/legacy-arm-evidence/qemu-arm-cpus.txt" 2>&1 || true
+          qemu-armeb-static -cpu help > "$RUNNER_TEMP/legacy-arm-evidence/qemu-armeb-cpus.txt" 2>&1 || true
+          python3 ci/core/build.py --build "${{ matrix.arch }}" --deferred-trial --smoke \
+            --output "$RUNNER_TEMP/legacy-arm-out" 2>&1 | tee "$RUNNER_TEMP/legacy-arm-evidence/build.log"
+      - name: Upload qualified test binaries (never release)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: TEST-ONLY-legacy-arm-${{ matrix.arch }}-${{ github.sha }}
+          path: ${{ runner.temp }}/legacy-arm-out/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload diagnostics even on failure
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: legacy-arm-evidence-${{ matrix.arch }}-${{ github.sha }}
+          path: ${{ runner.temp }}/legacy-arm-evidence/
+          if-no-files-found: warn
+          retention-days: 7
