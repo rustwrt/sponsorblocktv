@@ -6,22 +6,23 @@ from unittest.mock import patch
 import build
 
 class LegacyArmTrialTests(unittest.TestCase):
-    def test_trial_is_no_sdk_but_production_remains_deferred(self):
+    def test_legacy_uses_production_no_sdk_gates(self):
         doc=build.validate(quiet=True)
-        original={t["arch"]:t for t in doc["targets"]}
-        for arch,cpu in (("arm_fa526","sa1100"),("armeb_xscale","pxa270")):
-            t=build.legacy_arm_trial_entry(original[arch])
+        rows={t["arch"]:t for t in doc["targets"]}
+        for arch,cpu,qemu in (("arm_fa526","strongarm","sa1100"),("armeb_xscale","xscale","pxa270")):
+            t=rows[arch]
             self.assertEqual(t["builder"],"static")
-            self.assertEqual(t["qemu"]["cpu"],cpu)
-            self.assertEqual(original[arch]["builder"],"openwrt-sdk")
-            self.assertEqual(original[arch]["qemu"]["cpu"],"arm926")
-        self.assertEqual(len(build.active_targets(doc)),33)
-        self.assertEqual(set(build.unsupported_arches(doc)),build.DEFERRED_ARCHES)
+            self.assertTrue(t["gate"])
+            self.assertEqual(t["cpu"],cpu)
+            self.assertEqual(t["qemu"]["cpu"],qemu)
+        self.assertEqual(len(build.active_targets(doc)),35)
+        self.assertEqual(build.unsupported_arches(doc),[])
 
-    def test_no_active_arch_trial(self):
-        t=next(t for t in build.matrix()["targets"] if t["arch"]=="x86_64")
-        with self.assertRaises(SystemExit):
-            build.legacy_arm_trial_entry(t)
+    def test_legacy_gate_cannot_be_skipped(self):
+        with patch("build.setup_toolchain") as setup:
+            with self.assertRaises(SystemExit):
+                build.build("arm_fa526","unused",False)
+            setup.assert_not_called()
 
     def test_probe_links_exact_musl_and_rust_builtins(self):
         with tempfile.TemporaryDirectory() as td:
@@ -34,7 +35,7 @@ class LegacyArmTrialTests(unittest.TestCase):
                 qemu.return_value.returncode=0
                 qemu.return_value.stdout="PASS"
                 qemu.return_value.stderr=""
-                e=build.legacy_arm_trial_entry(next(t for t in build.matrix()["targets"] if t["arch"]=="arm_fa526"))
+                e=next(t for t in build.matrix()["targets"] if t["arch"]=="arm_fa526")
                 build.legacy_arm_runtime_probe(e,root/"cc",root,root/"sysroot",archive)
                 argv=cmd.call_args.args[0]
                 self.assertIn("-nostdlib",argv)
@@ -73,9 +74,8 @@ class LegacyArmTrialTests(unittest.TestCase):
                 build.patch_fa526_builtins(root)
             self.assertEqual(p.read_bytes(),b'"bx lr",')
 
-    def test_deferred_default_fails_before_toolchain(self):
-        with self.assertRaises(SystemExit):
-            build.build("arm_fa526","unused",True)
+    def test_no_sdk_lock(self):
+        self.assertNotIn("openwrt_sdk",build.lock())
 
 if __name__=="__main__":
     unittest.main()

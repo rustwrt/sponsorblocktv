@@ -79,25 +79,25 @@ cleared on disconnect/reader replacement/expiry. Survey/Premium
 overlays are recorded shape-only; there is no automatic dismissal
 until receiver controls are verified.
 
-## Build: static 33/35 architectures (2 deferred)
+## Build: static 35/35 architectures
 
-CI (`.github/workflows/core.yml`) builds 33 of 35 OpenWrt 25.12 architectures
-× 3 binaries = 99 static musl binaries without the OpenWrt SDK.
-`armeb_xscale` and `arm_fa526` are deferred/known-failing, retained in
-matrix history, and excluded from build/aggregate/stable; the signed
-manifest records ``arch_count: 33` and `unsupported_arches: ["arm_fa526", "armeb_xscale"]`:
+CI (`.github/workflows/core.yml`) builds all 35 OpenWrt 25.12 architectures
+× 3 binaries = 105 static musl binaries without the OpenWrt SDK.
+The two legacy ARM CPUs use pinned no-SDK fixes, strict C clock/thread/atomic
+and real daemon/CLI IPC checks in addition to QEMU smoke. The release manifest
+records `arch_count: 35`, `binary_count: 105` and `unsupported_arches: []`.
 
 - pinned Rust `nightly-2026-12-16` with `build-std` (hash-verified in
   `ci/toolchain.lock.json`),
 - self-built musl 1.2.5 sysroot and static OpenSSL 3.5.10
   (`--openssldir=/etc/ssl`, built-in providers only) per architecture,
 - 17 LLVM triples and 7 custom target specs in `ci/targets/`,
-- one 33-architecture build matrix (no separate gate/canary job);
-  the 11 hard CPUs (incl. mipsel_24kc for MT7621-class routers) run
-  qemu-user smoke inside their own build job, and all 33 must pass
+- one 35-architecture build matrix (no separate gate/canary job);
+  the 13 hard CPUs (incl. mipsel_24kc for MT7621-class routers) run
+  qemu-user smoke inside their own build job, and all 35 must pass
   before aggregate/stable,
-- the aggregate job requires exactly 99 binaries, verifies ELF
-  class/endian/machine/flags, no `PT_INTERP` and no `DT_NEEDED`, packs 33
+- the aggregate job requires exactly 105 binaries, verifies ELF
+  class/endian/machine/flags, no `PT_INTERP` and no `DT_NEEDED`, packs 35
   deterministic per-arch tarballs and emits the schema 2 `manifest.json`
   (channel/sequence/issued/expires ≤7d/release_tag/core_version/
   build_revision/protocol_api/source_sha, per-arch archive + per-role
@@ -110,13 +110,13 @@ manifest records ``arch_count: 33` and `unsupported_arches: ["arm_fa526", "armeb
   `stable`, fixed manifest URL
   `https://github.com/rustwrt/sponsorblocktv-core/releases/download/stable/manifest.json`,
   with `core_version`/`build_revision` from `ci/release.json` and a
-  monotonic `sequence`. All 33 active architectures must pass; assets
+  monotonic `sequence`. All 35 active architectures must pass; assets
   are verified in a pending draft before stable is deleted/recreated
   at the new commit. Any failure keeps the old stable. Manual dispatch
   `publish=true` remains an override. Freshness renewal
   (`.github/workflows/refresh-stable.yml`, daily) re-signs the same
   digests with `sequence+1` and a new <=7-day window without rebuilding
-  33 architectures. It compiles the revision into
+  35 architectures. It compiles the revision into
   core-info, re-verifies the schema 2 manifest against the final
   tarballs, signs the exact `manifest.json` bytes with the dedicated
   Ed25519 usign key whose private half exists only as the
@@ -126,7 +126,7 @@ manifest records ``arch_count: 33` and `unsupported_arches: ["arm_fa526", "armeb
   (fingerprint `dd28862a9cffb53e`; the backend packages that public key
   at `/usr/share/sponsorblocktv/core-release.pub`), adds a Sigstore
   build-provenance attestation as provenance only, creates a pending draft,
-  verifies the exact 36 assets, then deletes/recreates only `stable`;
+  verifies the exact 38 assets, then deletes/recreates only `stable`;
   any failure before that leaves the previous stable untouched. Backend
   retries the fixed URL during the brief replace window; running Core
   is not interrupted,

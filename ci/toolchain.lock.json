@@ -55,18 +55,5 @@
     "cache": "55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
     "upload-artifact": "cf430e030ddbb5b0abf93d22962f4752f3646cd9",
     "download-artifact": "9000827ccba6bdab643e8b6fd33ac0654aef8333"
-  },
-  "openwrt_sdk": {
-    "version": "25.12.7",
-    "arm_fa526": {
-      "target": "gemini/generic",
-      "url": "https://downloads.openwrt.org/releases/25.12.7/targets/gemini/generic/openwrt-sdk-25.12.7-gemini-generic_gcc-14.3.0_musl_eabi.Linux-x86_64.tar.zst",
-      "sha256": "ea401c96921ba6f5be673dc787de36ca816c66d21b43f2ede17b8a39bdc5ee84"
-    },
-    "armeb_xscale": {
-      "target": "ixp4xx/generic",
-      "url": "https://downloads.openwrt.org/releases/25.12.7/targets/ixp4xx/generic/openwrt-sdk-25.12.7-ixp4xx-generic_gcc-14.3.0_musl.Linux-x86_64.tar.zst",
-      "sha256": "837b9c9eeebfeaab9bd1d3c6300c47cb7071033554f7ea5b0e82d6c791a9e1f0"
-    }
   }
 }

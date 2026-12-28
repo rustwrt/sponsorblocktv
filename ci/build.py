@@ -1,29 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Static musl build for rustwrt/sponsorblocktv-core: 33 active
-arches no-SDK. armeb_xscale + arm_fa526 remain in the historical
-35-arch matrix but are deferred/known-failing and temporarily
-skipped by owner decision 2026-12-27; they do not block aggregate
-or stable and are explicitly excluded from the signed manifest.
-
-33 of 35 OpenWrt architectures x 3 binaries = 99, pinned nightly + build-std,
-self-built musl 1.2.5 sysroot and static OpenSSL 3.5.10
-(openssldir /etc/ssl). No OpenWrt SDK, no dynamic libopenssl.
-
-Modes: --validate | --plan gate|rest | --setup-toolchain |
-       --build ARCH --output DIR [--smoke] |
-       --aggregate DIR --output DIR --source SHA
-           [--release-tag core-vX.Y.Z-rN --sequence N] |
-       --check-release DIR --release-tag TAG --sequence N |
-       --release-revision TAG
-
-Aggregate always emits the schema 2 manifest (33 per-arch tarballs,
-archive + per-role size/sha256). A push to main with a new
-version/revision in ci/release.json automatically replaces
-the fixed stable tag/release (draft-verified first) and adds
-release_tag/sequence and signs the exact manifest.json bytes with the
-dedicated Ed25519 usign key (GitHub Actions secret, release job only);
-unsigned CI manifests (channel "ci", sequence 0) must not be activated.
+"""Build all 35 pinned OpenWrt CPU architectures with independent static
+musl/OpenSSL, no OpenWrt SDK. Each CPU emits three authenticated role
+binaries, with exact ELF and mandatory hard-architecture QEMU gates.
+Legacy ARM additionally requires real C clock/thread/atomic and daemon IPC
+checks. Aggregate emits 35 tarballs/105 binaries in schema 2.
 """
 import argparse
 import gzip
@@ -63,12 +44,13 @@ EXPECTED_ARCHES = {
     "powerpc64_e5500", "powerpc_464fp", "powerpc_8548", "riscv64_generic",
     "x86_64",
 }
-DEFERRED_ARCHES = {"armeb_xscale", "arm_fa526"}
+LEGACY_ARM_ARCHES = {"armeb_xscale", "arm_fa526"}
 GATE_ARCHES = {
     "x86_64", "aarch64_cortex-a53",
     "i386_pentium-mmx", "loongarch64_generic", "mips_mips32",
     "mipsel_mips32", "mips64el_mips64r2", "powerpc_464fp",
     "powerpc_8548", "powerpc64_e5500", "mipsel_24kc",
+    *LEGACY_ARM_ARCHES,
 }
 OPENSSL_NO = [
     "no-shared", "no-module", "no-engine", "no-dso", "no-tests",
@@ -154,23 +136,15 @@ def validate(quiet=False):
         fail(f"matrix must hold exactly the 35 OpenWrt arches, got {sorted(arches)}")
     if doc.get("binaries") != BINARIES:
         fail("matrix binaries mismatch")
-    sdk = {t["arch"] for t in targets if t.get("builder") == "openwrt-sdk"}
-    if sdk != {"armeb_xscale", "arm_fa526"}:
-        fail(f"SDK builder must be exactly armeb_xscale+arm_fa526, got {sorted(sdk)}")
-    if any(t.get("builder") not in ("static", "openwrt-sdk") for t in targets):
-        fail("every target builder must be static or openwrt-sdk")
-    deferred = {t["arch"] for t in targets if t.get("status") == "deferred"}
-    if deferred != DEFERRED_ARCHES:
-        fail(f"deferred arches must be exactly {sorted(DEFERRED_ARCHES)}, got {sorted(deferred)}")
-    for t in targets:
-        if t["arch"] in DEFERRED_ARCHES:
-            if t.get("known_failing") is not True or not t.get("deferred_reason") or t["gate"]:
-                fail(f"{t['arch']}: deferred entry must be known_failing, non-gate and carry a reason")
-        elif t.get("status") != "active" or t.get("known_failing"):
-            fail(f"{t['arch']}: non-deferred entry must be active")
+    if any(t.get("builder") != "static" or t.get("status") != "active" or t.get("known_failing") for t in targets):
+        fail("all 35 targets must be active static no-SDK targets")
+    for arch, cpu, qemu in (("arm_fa526", "strongarm", "sa1100"), ("armeb_xscale", "xscale", "pxa270")):
+        t = next(t for t in targets if t["arch"] == arch)
+        if t["cpu"] != cpu or t["qemu"]["cpu"] != qemu or not t["gate"]:
+            fail(f"{arch}: exact qualified legacy ARM CPU required")
     gate = {t["arch"] for t in targets if t["gate"]}
     if gate != GATE_ARCHES:
-        fail(f"gate must be the 11 active gate/hard arches (incl. MT7621 mipsel_24kc + x86_64), got {sorted(gate)}")
+        fail(f"gate must be the 13 active gate/hard arches (incl. MT7621 mipsel_24kc + x86_64), got {sorted(gate)}")
     llvm = {t["llvm_target"] for t in targets}
     if len(llvm) != 17:
         fail(f"expected 17 distinct llvm triples, got {len(llvm)}: {sorted(llvm)}")
@@ -190,32 +164,29 @@ def validate(quiet=False):
             fail(f"{t['target']}: llvm-target {spec.get('llvm-target')} != matrix {t['llvm_target']}")
     release_config()
     lk = lock()
-    for section in ("rust", "llvm", "musl", "openssl", "openwrt_sdk"):
+    for section in ("rust", "llvm", "musl", "openssl"):
         if section not in lk:
             fail(f"toolchain.lock.json missing {section}")
     hashes = [lk["rust"]["channel_manifest"]["sha256"],
               lk["llvm"]["sha256"], lk["musl"]["sha256"], lk["openssl"]["sha256"]]
     hashes += [c["sha256"] for c in lk["rust"]["components"]]
-    hashes += [lk["openwrt_sdk"][a]["sha256"] for a in ("arm_fa526", "armeb_xscale")]
     for h in hashes:
         if len(h) != 64 or any(c not in "0123456789abcdef" for c in h):
             fail(f"bad sha256 in toolchain.lock.json: {h}")
     if lk["openssl"].get("openssldir") != "/etc/ssl":
         fail("openssl openssldir must be /etc/ssl")
     if not quiet:
-        print(f"validate ok: 33/35 active arch (2 deferred/known-failing: "
-              f"{','.join(sorted(DEFERRED_ARCHES))}), 17 llvm triples, 7 custom JSON, "
-              f"gate {len(gate)}, rest {33 - len(gate)}, lock {lock_hash()[:12]}")
+        print(f"validate ok: 35/35 active static no-SDK arches, 17 llvm triples, 7 custom JSON, "
+              f"gate {len(gate)}, rest {35 - len(gate)}, lock {lock_hash()[:12]}")
     return doc
 
 
 def active_targets(doc):
-    return [t for t in doc["targets"] if t["arch"] not in DEFERRED_ARCHES]
+    return list(doc["targets"])
 
 
 def unsupported_arches(doc):
-    return sorted(t["arch"] for t in doc["targets"]
-                  if t["arch"] in DEFERRED_ARCHES)
+    return []
 
 
 def plan(subset):
@@ -398,83 +369,15 @@ exec "{llvm_prefix}/bin/clang" --target={entry['llvm_target']} {flags} \\
 
 
 
-def build_sysroot_sdk(entry, llvm_prefix, src_dir, sysroot, work, env, wrapper):
-    """armeb/fa526: musl/crt/libgcc/libatomic from the pinned OpenWrt
-    SDK sysroot instead of clang-built musl. OpenSSL still built
-    static here; final ELF stays static with no PT_INTERP/DT_NEEDED."""
-    lk = lock()
-    sdk = lk["openwrt_sdk"][entry["arch"]]
-    archive = download(sdk["url"], sdk["sha256"],
-                       cache_dir() / "downloads" / Path(sdk["url"]).name)
-    extract = work / "sdk"
-    extract.mkdir(parents=True, exist_ok=True)
-    run(["tar", "--zstd", "-xf", str(archive), "-C", str(extract),
-         "--wildcards", "*/staging_dir/*", "--strip-components=1"], env=env)
-    staging = extract / "staging_dir"
-    target_usr = find_one(staging, "target-*/usr")
-    if target_usr is None:
-        fail(f"SDK staging target usr not found under {staging}")
-    print(f"SDK {entry['arch']}: target_usr={target_usr}")
-    if (target_usr / "include").is_dir():
-        shutil.copytree(target_usr / "include", sysroot / "usr/include",
-                        dirs_exist_ok=True)
-    # musl headers live in the toolchain dir.
-    for inc in staging.glob("toolchain-*/include"):
-        print(f"SDK headers from {inc}")
-        shutil.copytree(inc, sysroot / "usr/include", dirs_exist_ok=True)
-    # Static musl lives in the toolchain sysroot, not target usr/lib
-    # (shared only there). Search the whole staging tree.
-    wanted = ("libc.a", "libm.a", "libpthread.a", "librt.a", "libdl.a",
-              "libutil.a", "crt1.o", "Scrt1.o", "rcrt1.o", "crti.o",
-              "crtn.o")
-    found_static = {}
-    for path in staging.rglob("*"):
-        if path.is_file() and path.name in wanted:
-            found_static.setdefault(path.name, path)
-    print("SDK static libs:", {k: str(v) for k, v in sorted(found_static.items())})
-    for name, src in found_static.items():
-        shutil.copy2(src, sysroot / "usr/lib" / name)
-        print(f"SDK copy {name} from {src}")
-    if not (sysroot / "usr/lib/libc.a").is_file():
-        fail("SDK sysroot did not provide usr/lib/libc.a")
-    # gcc crt + libgcc_eh (unwind) + libatomic from the SDK toolchain.
-    found = {}
-    for path in staging.rglob("*"):
-        if path.is_file() and path.name in (
-                "crtbegin.o", "crtend.o", "crtbeginS.o", "crtendS.o",
-                "libgcc.a", "libgcc_eh.a", "libatomic.a"):
-            found.setdefault(path.name, path)
-    print("SDK toolchain libs:", {k: str(v) for k, v in sorted(found.items())})
-    for crt in ("crtbegin.o", "crtend.o", "crtbeginS.o", "crtendS.o"):
-        if crt in found:
-            shutil.copy2(found[crt], sysroot / "usr/lib" / crt)
-    if "libgcc_eh.a" in found:
-        shutil.copy2(found["libgcc_eh.a"], sysroot / "usr/lib/libunwind.a")
-    if "libatomic.a" in found:
-        shutil.copy2(found["libatomic.a"], sysroot / "usr/lib/libatomic.a")
-    if "libgcc.a" in found:
-        shutil.copy2(found["libgcc.a"], sysroot / "usr/lib/libgcc.a")
-    # SDK libatomic lacks __sync_* libcalls LLVM emits for ARMv4/v5;
-    # build ours (kuser cmpxchg spinlock) against the SDK musl.
-    obj = work / "libatomic.o"
-    run([str(wrapper), "-Os", "-ffunction-sections", "-fdata-sections",
-         "-fno-asynchronous-unwind-tables", "-fno-unwind-tables",
-         "-fno-builtin", "-c", str(ROOT / "ci/libatomic.c"),
-         "-o", str(obj)], env=env)
-    run([str(llvm_prefix / "bin/llvm-ar"), "rcs",
-         str(sysroot / "usr/lib/libatomic.a"), str(obj)], env=env)
-    for lib in ("libunwind.a", "libatomic.a"):
-        if not (sysroot / "usr/lib" / lib).is_file():
-            fail(f"SDK toolchain did not provide {lib}")
-
-
 def build_sysroot(entry, llvm_prefix, src_dir, sysroot):
     lk = lock()
     marker = sysroot / ".sysroot-ok"
     stamp = hashlib.sha256(json.dumps(
         [lock_hash(), entry["arch"], entry["clang_flags"],
          entry["openssl_target"], entry["openssl_no_asm"],
-         entry["openssl_cflags"], OPENSSL_NO], sort_keys=True).encode()).hexdigest()
+         entry["openssl_cflags"], OPENSSL_NO,
+         [sha256_file(ROOT / name) for name in ("ci/build.py", "ci/libatomic.c", "ci/libunwind.c")]],
+        sort_keys=True).encode()).hexdigest()
     if marker.is_file() and marker.read_text().strip() == stamp:
         print(f"sysroot cached for {entry['arch']}")
         return
@@ -491,12 +394,8 @@ def build_sysroot(entry, llvm_prefix, src_dir, sysroot):
         "PATH": f"{llvm_prefix}/bin:{os.environ['PATH']}",
     }
     jobs = str(os.cpu_count() or 4)
-    if entry.get("builder") == "openwrt-sdk":
-        build_sysroot_sdk(entry, llvm_prefix, src_dir, sysroot, work, env,
-                          wrapper)
-    else:
-        build_sysroot_musl(entry, llvm_prefix, src_dir, sysroot, work, env,
-                           wrapper, jobs)
+    build_sysroot_musl(entry, llvm_prefix, src_dir, sysroot, work, env,
+                       wrapper, jobs)
     # OpenSSL 3.5.10 static, built-in providers only, openssldir /etc/ssl.
     ossl_archive = src_dir / Path(lk["openssl"]["url"]).name
     extract_tar(ossl_archive, work)
@@ -527,10 +426,10 @@ def build_sysroot_musl(entry, llvm_prefix, src_dir, sysroot, work, env,
     musl_archive = src_dir / Path(lk["musl"]["url"]).name
     extract_tar(musl_archive, work)
     musl_src = find_one(work, "musl-*")
-    if entry["arch"] in DEFERRED_ARCHES:
+    if entry["arch"] in LEGACY_ARM_ARCHES:
         # QEMU old CPU traces enter an incompatible Thumb VDSO clock
         # trampoline. Use musl's existing time64 syscall path on only
-        # these two unsigned trial targets; preserve its ENOSYS fallback.
+        # these two legacy ARM targets; preserve its ENOSYS fallback.
         header = musl_src / "arch/arm/syscall_arch.h"
         raw = header.read_bytes()
         lines = (b'#define VDSO_CGT32_SYM "__vdso_clock_gettime"\n',
@@ -708,7 +607,7 @@ def smoke(entry, out_dir):
             if info.get("auto_mute_modes") != ["off", "normal", "aggressive"] \
                     or "debug.events.start" not in info.get("capabilities", []):
                 fail(f"smoke {entry['arch']} {name}: missing auto-mute/debug capability")
-        results[name] = {"rc": 0, "stdout": proc.stdout.strip()[:500]}
+        results[name + " " + " ".join(args)] = {"rc": 0, "stdout": proc.stdout.strip()[:500]}
     return {"status": "pass", "qemu": qemu, "checks": results}
 
 
@@ -773,25 +672,9 @@ def legacy_arm_ipc_probe(entry, out_dir):
                 print("legacy ARM engine log:", log.read_text(errors="replace")[-4000:])
 
 
-def legacy_arm_trial_entry(entry):
-    """Isolated unsigned research only; leave production matrix deferred."""
-    if entry["arch"] not in DEFERRED_ARCHES:
-        fail("legacy ARM trial only accepts the two deferred CPUs")
-    trial = dict(entry)
-    trial["builder"] = "static"
-    trial["qemu"] = dict(entry["qemu"])
-    if entry["arch"] == "arm_fa526":
-        # ARMv4 (not ARMv4T): avoid LLVM producing BX/Thumb instructions.
-        trial["cpu"] = "strongarm"
-        trial["qemu"]["cpu"] = "sa1100"
-    else:
-        trial["qemu"]["cpu"] = "pxa270"
-    return trial
-
-
 def patch_fa526_builtins(rust_prefix):
     # Pinned Rust source; ARMv4 non-Thumb returns cannot use BX.
-    # This is a runner-local research copy, never written to the toolchain cache.
+    # This is a runner-local source, never written to the toolchain cache.
     p = rust_prefix / "lib/rustlib/src/rust/library/compiler-builtins/compiler-builtins/src/arm.rs"
     raw = p.read_bytes()
     if hashlib.sha256(raw).hexdigest() != "78ee3a86f5197a4fe800ebc61601c4877433aecac66fecf45f0516834b64466d":
@@ -801,6 +684,7 @@ def patch_fa526_builtins(rust_prefix):
     patched = raw.replace(b'"bx lr",', b'"mov pc, lr",')
     p.write_bytes(patched)
     print(f"FA526: patched 12 ARM return instructions, source sha256={hashlib.sha256(patched).hexdigest()}")
+    return p, raw
 
 
 def legacy_arm_cargo(cmd, env, target_dir):
@@ -901,26 +785,18 @@ def legacy_arm_runtime_probe(entry, wrapper, work, sysroot, builtins, built=None
                         except subprocess.TimeoutExpired:
                             print(f"independent Rust diagnostic {name}: timeout")
             fail(f"legacy ARM {mode} probe failed")
+    return {"status": "pass", "checks": ["clock", "threads", "atomic"]}
 
 
-def build(arch, output, do_smoke, deferred_trial=False):
-    if arch in DEFERRED_ARCHES and not deferred_trial:
-        fail(f"{arch} is deferred/known-failing and temporarily skipped")
+def build(arch, output, do_smoke):
     doc = validate()
     entry = next((t for t in doc["targets"] if t["arch"] == arch), None)
     if entry is None:
         fail(f"unknown arch {arch}")
-    if deferred_trial:
-        if os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("GITHUB_REF") != "refs/heads/research/legacy-arm-no-sdk":
-            fail("legacy ARM trial is restricted to its research branch")
-        if build_revision_env() != 0:
-            fail("legacy ARM trial must be unsigned revision zero")
-        if not do_smoke:
-            fail("legacy ARM trial requires QEMU smoke")
-        entry = legacy_arm_trial_entry(entry)
+    legacy = arch in LEGACY_ARM_ARCHES
+    if entry["gate"] and not do_smoke:
+        fail(f"{arch}: required runtime gate cannot be skipped")
     rust_prefix, llvm_prefix, src_dir = setup_toolchain()
-    if deferred_trial and arch == "arm_fa526":
-        patch_fa526_builtins(rust_prefix)
     sysroot = Path(os.environ.get(
         "SBTV_SYSROOT_DIR", cache_dir() / f"sysroot-{arch}"))
     build_sysroot(entry, llvm_prefix, src_dir, sysroot)
@@ -978,9 +854,18 @@ def build(arch, output, do_smoke, deferred_trial=False):
            "--features", "discovery", "--bins",
            "-Z", "build-std=std,panic_abort", "-Z", "json-target-spec",
            "--target", target_arg, "--target-dir", str(target_dir)]
-    if deferred_trial:
-        built, builtins = legacy_arm_cargo(cmd, env, target_dir)
-        legacy_arm_runtime_probe(entry, wrapper, work, sysroot, builtins, built)
+    if legacy:
+        # Never save a mutated compiler source in the shared toolchain cache.
+        # Runner failures also prevent the workflow cache-save step.
+        patch = patch_fa526_builtins(rust_prefix) if arch == "arm_fa526" else None
+        try:
+            built, builtins = legacy_arm_cargo(cmd, env, target_dir)
+        finally:
+            if patch:
+                path, original = patch
+                path.write_bytes(original)
+                print("FA526: restored verified compiler-builtins source")
+        c_smoke = legacy_arm_runtime_probe(entry, wrapper, work, sysroot, builtins, built)
     else:
         run(cmd, env=env, cwd=ROOT)
         built = target_dir / stem / "release"
@@ -1019,7 +904,8 @@ def build(arch, output, do_smoke, deferred_trial=False):
               f"ELF{info['class']} {info['endian']} machine={info['machine']}")
     if do_smoke:
         identity["smoke"] = smoke(entry, output)
-    if deferred_trial:
+    if legacy:
+        identity["c_smoke"] = c_smoke
         identity["ipc_smoke"] = legacy_arm_ipc_probe(entry, output)
     (output / "build-identity.json").write_text(
         json.dumps(identity, indent=2) + "\n")
@@ -1095,6 +981,23 @@ def aggregate(root, output, source_sha, release_tag="", sequence=0,
                 or identity.get("protocol_api") != PROTOCOL_API \
                 or not isinstance(identity.get("build_revision"), int):
             fail(f"{arch}: build-identity version/protocol/revision mismatch")
+        if identity.get("builder") != "static" or identity.get("toolchain_lock_sha256") != lock_hash() \
+                or identity.get("cpu") != entry["cpu"] or identity.get("target") != entry["target"]:
+            fail(f"{arch}: exact static toolchain/CPU target identity mismatch")
+        if entry["gate"]:
+            smoke_receipt = identity.get("smoke", {})
+            expected_checks = {"sponsorblocktvctl --json core-info", "sponsorblocktv-engine core-info",
+                               "sponsorblocktv-cast-bridge core-info", "sponsorblocktv-cast-bridge self-test"}
+            checks = smoke_receipt.get("checks", {})
+            if smoke_receipt.get("status") != "pass" or set(checks) != expected_checks \
+                    or any(r.get("rc") != 0 for r in checks.values()):
+                fail(f"{arch}: mandatory runtime smoke receipts missing")
+        if arch in LEGACY_ARM_ARCHES:
+            for receipt, want in (("c_smoke", {"clock", "threads", "atomic"}),
+                                  ("ipc_smoke", {"health", "status", "rpcd", "debug_unknown", "duplicate_lock", "original_daemon"})):
+                proof = identity.get(receipt, {})
+                if proof.get("status") != "pass" or set(proof.get("checks", [])) != want:
+                    fail(f"{arch}: mandatory legacy ARM {receipt} evidence missing")
         revisions.add(identity["build_revision"])
         bins = {}
         for name in BINARIES:
@@ -1113,8 +1016,8 @@ def aggregate(root, output, source_sha, release_tag="", sequence=0,
         if extra:
             fail(f"{arch}: unexpected files in artifact: {sorted(extra)}")
         targets[arch] = {"binaries": bins}
-    if len(sums) != 99:
-        fail(f"aggregate must hold exactly 99 binaries (33/35 arch), got {len(sums)}")
+    if len(sums) != 105:
+        fail(f"aggregate must hold exactly 105 binaries (35/35 arch), got {len(sums)}")
     if len(revisions) != 1:
         fail(f"build_revision differs across arches: {sorted(revisions)}")
     built_revision = revisions.pop()
@@ -1141,17 +1044,17 @@ def aggregate(root, output, source_sha, release_tag="", sequence=0,
         "issued_at": issued, "expires_at": issued + MANIFEST_MAX_AGE,
         "release_tag": release_tag, "core_version": version,
         "build_revision": built_revision, "protocol_api": PROTOCOL_API,
-        "source_sha": source_sha, "arch_count": 33, "binary_count": 99,
+        "source_sha": source_sha, "arch_count": 35, "binary_count": 105,
         "unsupported_arches": unsupported_arches(doc),
         "targets": {t["arch"]: targets[t["arch"]] for t in active_targets(doc)}}
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     (output / "SHA256SUMS").write_text("\n".join(sorted(sums)) + "\n")
     print(f"aggregate ok: schema 2, channel {channel}, sequence {sequence}, "
           f"tag {release_tag or '-'}, revision {built_revision}, "
-          f"33/35 arch x 3 = 99 binaries, unsupported {sorted(DEFERRED_ARCHES)}, total {total} bytes")
+          f"35/35 arch x 3 = 105 binaries, total {total} bytes")
 
 
-def check_release(directory, release_tag, sequence, now=None, allow_expired=False):
+def check_release(directory, release_tag, sequence, now=None, allow_expired=False, allow_legacy_33=False):
     """Re-verify a schema 2 release manifest against the tarballs in
     directory before signing/publishing. Fails closed on any drift."""
     if release_tag != RELEASE_TAG:
@@ -1167,10 +1070,15 @@ def check_release(directory, release_tag, sequence, now=None, allow_expired=Fals
     if set(manifest) != fields:
         fail(f"manifest fields mismatch: {sorted(set(manifest) ^ fields)}")
     now = int(time.time()) if now is None else int(now)
+    # The only partial partition allowed is an already signed 33/35
+    # release being freshness-renewed, never a newly built release.
+    old_partition = allow_legacy_33 and manifest.get("arch_count") == 33
+    count = 33 if old_partition else 35
+    omitted = sorted(LEGACY_ARM_ARCHES) if old_partition else []
     expected = {"schema": 2, "repository": "rustwrt/sponsorblocktv-core",
                 "channel": "stable", "sequence": sequence,
                 "release_tag": release_tag, "protocol_api": PROTOCOL_API,
-                "arch_count": 33, "binary_count": 99}
+                "arch_count": count, "binary_count": count * 3}
     for key, value in expected.items():
         if manifest.get(key) != value:
             fail(f"manifest {key}={manifest.get(key)!r}, expected {value!r}")
@@ -1185,10 +1093,10 @@ def check_release(directory, release_tag, sequence, now=None, allow_expired=Fals
     if manifest["issued_at"] > now + 300 or (manifest["expires_at"] <= now and not allow_expired):
         fail("manifest is not currently valid (issued/expires)")
     doc = validate(quiet=True)
-    if manifest.get("unsupported_arches") != unsupported_arches(doc):
-        fail("manifest unsupported_arches must be exactly [arm_fa526, armeb_xscale]")
-    if set(manifest["targets"]) != {t["arch"] for t in active_targets(doc)}:
-        fail("manifest targets are not exactly the 33 active arches (33/35)")
+    if manifest.get("unsupported_arches") != omitted:
+        fail("manifest unsupported_arches mismatch")
+    if set(manifest["targets"]) != EXPECTED_ARCHES - set(omitted):
+        fail("manifest target partition mismatch")
     for arch, target in manifest["targets"].items():
         archive = target.get("archive", {})
         name = archive_name(manifest["core_version"], manifest["build_revision"], arch)
@@ -1215,7 +1123,7 @@ def check_release(directory, release_tag, sequence, now=None, allow_expired=Fals
                         != hashlib.sha256(data).hexdigest():
                     fail(f"{arch} {role}: size/sha256 mismatch in tarball")
     print(f"check-release ok: {release_tag} sequence {sequence}, "
-          f"33 tarballs / 99 binaries match manifest.json (33/35; unsupported {sorted(DEFERRED_ARCHES)})")
+          f"{count} tarballs / {count*3} binaries match manifest.json; unsupported {omitted}")
 
 
 def refresh_manifest(directory, output, sequence, issued_at=None):
@@ -1225,7 +1133,7 @@ def refresh_manifest(directory, output, sequence, issued_at=None):
     old = load_json(directory / "manifest.json")
     if not isinstance(sequence, int) or sequence <= old.get("sequence", 0):
         fail("refresh sequence must exceed the current manifest sequence")
-    check_release(directory, RELEASE_TAG, old["sequence"], now=old["issued_at"], allow_expired=True)
+    check_release(directory, RELEASE_TAG, old["sequence"], now=old["issued_at"], allow_expired=True, allow_legacy_33=True)
     issued = int(time.time()) if issued_at is None else int(issued_at)
     manifest = json.loads(json.dumps(old))
     manifest.update({"sequence": sequence, "issued_at": issued,
@@ -1239,7 +1147,7 @@ def refresh_manifest(directory, output, sequence, issued_at=None):
         manifest["targets"][arch]["archive"]["name"] = name
     shutil.copy2(directory / "SHA256SUMS", output / "SHA256SUMS")
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    check_release(output, RELEASE_TAG, sequence, now=issued)
+    check_release(output, RELEASE_TAG, sequence, now=issued, allow_legacy_33=True)
     print(f"refresh ok: stable sequence {old['sequence']} -> {sequence}, "
           f"same source {old['source_sha']} and digests, no rebuild")
     return manifest
@@ -1255,7 +1163,6 @@ def main():
     parser.add_argument("--output", metavar="DIR")
     parser.add_argument("--source", metavar="SHA")
     parser.add_argument("--smoke", action="store_true")
-    parser.add_argument("--deferred-trial", action="store_true")
     parser.add_argument("--release-tag", default="")
     parser.add_argument("--sequence", type=int, default=0)
     parser.add_argument("--check-release", metavar="DIR")
@@ -1273,7 +1180,7 @@ def main():
     elif args.build:
         if not args.output:
             fail("--build needs --output")
-        build(args.build, args.output, args.smoke, args.deferred_trial)
+        build(args.build, args.output, args.smoke)
     elif args.aggregate:
         if not args.output or not args.source:
             fail("--aggregate needs --output and --source")

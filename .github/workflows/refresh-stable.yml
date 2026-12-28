@@ -1,7 +1,7 @@
 name: refresh-stable-manifest
 
 # Freshness only: if stable manifest expires within 48h, re-sign the
-# exact same 33 tarballs/digests with sequence+1 and a new <=7d window.
+# exact same existing 33 or 35 tarballs/digests with sequence+1 and a new <=7d window.
 # No rebuild. Pending draft is verified before stable is replaced.
 
 on:
@@ -23,6 +23,7 @@ concurrency:
 
 jobs:
   refresh:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -41,7 +42,6 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/current" "$RUNNER_TEMP/release"
           gh release download stable --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/current"
-          [ "$(ls "$RUNNER_TEMP/current" | wc -l)" -eq 36 ]
           sudo apt-get update && sudo apt-get install -y signify-openbsd
           signify-openbsd -V -p ci/core-release.pub \
             -m "$RUNNER_TEMP/current/manifest.json" \
@@ -49,6 +49,11 @@ jobs:
           python3 - <<'PY' >> "$GITHUB_ENV"
           import json, os, time
           m = json.load(open(os.environ["RUNNER_TEMP"] + "/current/manifest.json"))
+          count = m["arch_count"]
+          assert count in (33, 35) and m["binary_count"] == count * 3
+          assert len(os.listdir(os.environ["RUNNER_TEMP"] + "/current")) == count + 3
+          print(f"ASSET_COUNT={count + 3}")
+          print(f"ARCH_COUNT={count}")
           print(f"OLD_SEQUENCE={m['sequence']}")
           print(f"OLD_SOURCE={m['source_sha']}")
           force = os.environ.get("FORCE") == "true"
@@ -74,7 +79,7 @@ jobs:
           cp "$RUNNER_TEMP"/renewed/sponsorblocktv-core_*.tar.gz \
              "$RUNNER_TEMP/renewed/manifest.json" "$RUNNER_TEMP/renewed/manifest.sig" \
              "$RUNNER_TEMP/renewed/SHA256SUMS" "$RUNNER_TEMP/release/"
-          [ "$(ls "$RUNNER_TEMP/release" | wc -l)" -eq 36 ]
+          [ "$(ls "$RUNNER_TEMP/release" | wc -l)" -eq "$ASSET_COUNT" ]
       - name: Upload renewed stable bundle
         if: env.NEEDS_REFRESH == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -102,11 +107,11 @@ jobs:
           trap rollback ERR
           gh release create "$pending" --repo "$GITHUB_REPOSITORY" \
             --target "$OLD_SOURCE" --draft --title "SponsorBlockTV core stable" \
-            --notes "Freshness renewal sequence $NEW_SEQUENCE: same 33/35 binaries and digests, source $OLD_SOURCE, unsupported_arches=[arm_fa526, armeb_xscale]. Fixed manifest: https://github.com/$GITHUB_REPOSITORY/releases/download/stable/manifest.json" \
+            --notes "Freshness renewal sequence $NEW_SEQUENCE: same $ARCH_COUNT architecture archives and digests, source $OLD_SOURCE. Fixed manifest: https://github.com/$GITHUB_REPOSITORY/releases/download/stable/manifest.json" \
             "$RUNNER_TEMP"/release/*
           expected=$(cd "$RUNNER_TEMP/release" && ls | sort)
           actual=$(gh release view "$pending" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | sort)
-          [ "$expected" = "$actual" ] && [ "$(echo "$actual" | wc -l)" -eq 36 ]
+          [ "$expected" = "$actual" ] && [ "$(echo "$actual" | wc -l)" -eq "$ASSET_COUNT" ]
           gh release delete stable --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
           gh release edit "$pending" --repo "$GITHUB_REPOSITORY" \
             --tag stable --target "$OLD_SOURCE" --draft=false --latest \

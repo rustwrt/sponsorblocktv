@@ -410,14 +410,12 @@
     },
     {
       "arch": "arm_fa526",
-      "gate": false,
-      "status": "deferred",
-      "known_failing": true,
-      "deferred_reason": "Temporarily skipped by owner 2026-12-27: legacy ARM runtime thread/time ABI crash; retained in matrix history, excluded from gate/aggregate/stable.",
+      "gate": true,
+      "status": "active",
       "target": "ci/targets/armv4-unknown-linux-musleabi.json",
       "llvm_target": "arm-unknown-linux-musleabi",
       "gnu_tuple": "arm-linux-musleabi",
-      "cpu": "arm7tdmi",
+      "cpu": "strongarm",
       "rust_features": "+strict-align,+soft-float,-thumb-mode",
       "clang_flags": [
         "-march=armv4",
@@ -436,9 +434,9 @@
       },
       "qemu": {
         "bin": "qemu-arm-static",
-        "cpu": "arm926"
+        "cpu": "sa1100"
       },
-      "builder": "openwrt-sdk"
+      "builder": "static"
     },
     {
       "arch": "arm_xscale",
@@ -468,10 +466,8 @@
     },
     {
       "arch": "armeb_xscale",
-      "gate": false,
-      "status": "deferred",
-      "known_failing": true,
-      "deferred_reason": "Temporarily skipped by owner 2026-12-27: legacy ARM runtime thread/time ABI crash; retained in matrix history, excluded from gate/aggregate/stable.",
+      "gate": true,
+      "status": "active",
       "target": "ci/targets/armeb-unknown-linux-musleabi.json",
       "llvm_target": "armeb-unknown-linux-musleabi",
       "gnu_tuple": "armeb-linux-musleabi",
@@ -496,9 +492,9 @@
       },
       "qemu": {
         "bin": "qemu-armeb-static",
-        "cpu": "arm926"
+        "cpu": "pxa270"
       },
-      "builder": "openwrt-sdk"
+      "builder": "static"
     },
     {
       "arch": "i386_pentium-mmx",

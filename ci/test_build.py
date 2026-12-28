@@ -35,8 +35,9 @@ class MatrixTest(unittest.TestCase):
     def test_validate(self):
         doc = build_arch.validate(quiet=True)
         self.assertEqual(len(doc["targets"]), 35)
-        self.assertEqual(sum(t["gate"] for t in doc["targets"]), 11)
-        self.assertEqual({t["arch"] for t in doc["targets"] if t.get("status") == "deferred"}, build_arch.DEFERRED_ARCHES)
+        self.assertEqual(sum(t["gate"] for t in doc["targets"]), 13)
+        self.assertEqual({t["status"] for t in doc["targets"]}, {"active"})
+        self.assertEqual({t["builder"] for t in doc["targets"]}, {"static"})
         self.assertEqual(len({t["llvm_target"] for t in doc["targets"]}), 17)
         self.assertEqual(sum(t["target"].endswith(".json")
                              for t in doc["targets"]), 7)
@@ -95,7 +96,7 @@ class MatrixTest(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 build_arch.verify_elf(entry, path)
 
-    def make_artifacts(self, root, source, revision=1):
+    def make_artifacts(self, root, source, revision=2):
         doc = build_arch.validate(quiet=True)
         for entry in build_arch.active_targets(doc):
             folder = root / f"sponsorblocktv-core-{entry['arch']}-{source}"
@@ -104,7 +105,16 @@ class MatrixTest(unittest.TestCase):
                         "core_version": build_arch.core_version(),
                         "build_revision": revision,
                         "protocol_api": build_arch.PROTOCOL_API,
+                        "builder": "static", "toolchain_lock_sha256": build_arch.lock_hash(),
+                        "cpu": entry["cpu"], "target": entry["target"],
                         "binaries": {}}
+            if entry["gate"]:
+                identity["smoke"] = {"status": "pass", "checks": {
+                    name: {"rc": 0} for name in ("sponsorblocktvctl --json core-info", "sponsorblocktv-engine core-info",
+                        "sponsorblocktv-cast-bridge core-info", "sponsorblocktv-cast-bridge self-test")}}
+            if entry["arch"] in build_arch.LEGACY_ARM_ARCHES:
+                identity["c_smoke"] = {"status": "pass", "checks": ["clock","threads","atomic"]}
+                identity["ipc_smoke"] = {"status": "pass", "checks": ["health","status","rpcd","debug_unknown","duplicate_lock","original_daemon"]}
             elf = entry["elf"]
             for name in build_arch.BINARIES:
                 blob = fake_elf(elf["class"], elf["endian"], elf["machine"],
@@ -115,7 +125,7 @@ class MatrixTest(unittest.TestCase):
                     "sha256": build_arch.hashlib.sha256(blob).hexdigest()}
             (folder / "build-identity.json").write_text(json.dumps(identity))
 
-    def test_aggregate_requires_99_of_35(self):
+    def test_aggregate_requires_105_of_35(self):
         source = "1" * 40
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "artifacts"; root.mkdir()
@@ -126,13 +136,13 @@ class MatrixTest(unittest.TestCase):
             self.assertEqual(manifest["schema"], 2)
             self.assertEqual(manifest["channel"], "ci")
             self.assertEqual(manifest["sequence"], 0)
-            self.assertEqual(manifest["binary_count"], 99)
-            self.assertEqual(len(manifest["targets"]), 33)
-            self.assertEqual(len((out / "SHA256SUMS").read_text().splitlines()), 99)
+            self.assertEqual(manifest["binary_count"], 105)
+            self.assertEqual(len(manifest["targets"]), 35)
+            self.assertEqual(len((out / "SHA256SUMS").read_text().splitlines()), 105)
             for arch, target in manifest["targets"].items():
                 archive = out / target["archive"]["name"]
                 self.assertEqual(target["archive"]["name"],
-                                 f"sponsorblocktv-core_{build_arch.core_version()}-r1_{arch}.tar.gz")
+                                 f"sponsorblocktv-core_{build_arch.core_version()}-r2_{arch}.tar.gz")
                 self.assertEqual(target["archive"]["size"], archive.stat().st_size)
                 self.assertEqual(target["archive"]["sha256"],
                                  build_arch.sha256_file(archive))
@@ -143,7 +153,7 @@ class MatrixTest(unittest.TestCase):
         tag = "stable"
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "artifacts"; root.mkdir()
-            self.make_artifacts(root, source, revision=1)
+            self.make_artifacts(root, source, revision=2)
             out = Path(tmp) / "out"
             build_arch.aggregate(root, out, source, release_tag=tag,
                                  sequence=1, issued_at=1800000000)
@@ -153,9 +163,9 @@ class MatrixTest(unittest.TestCase):
                  "release_tag", "build_revision", "protocol_api",
                  "arch_count", "binary_count")},
                 {"schema": 2, "channel": "stable", "sequence": 1,
-                 "release_tag": tag, "build_revision": 1, "protocol_api": 1,
-                 "arch_count": 33, "binary_count": 99})
-            self.assertEqual(manifest["unsupported_arches"], ["arm_fa526", "armeb_xscale"])
+                 "release_tag": tag, "build_revision": 2, "protocol_api": 1,
+                 "arch_count": 35, "binary_count": 105})
+            self.assertEqual(manifest["unsupported_arches"], [])
             self.assertEqual(manifest["expires_at"] - manifest["issued_at"],
                              7 * 86400)
             build_arch.check_release(out, tag, 1, now=1800000100)
@@ -169,16 +179,48 @@ class MatrixTest(unittest.TestCase):
         tag = "stable"
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "artifacts"; root.mkdir()
-            self.make_artifacts(root, source, revision=2)
+            self.make_artifacts(root, source, revision=1)
             with self.assertRaises(SystemExit):
                 build_arch.aggregate(root, Path(tmp) / "out", source,
                                      release_tag=tag, sequence=1)
+
+    def test_aggregate_rejects_missing_legacy_gate(self):
+        source = "5" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "artifacts"; root.mkdir()
+            self.make_artifacts(root, source)
+            path=root/f"sponsorblocktv-core-arm_fa526-{source}"/"build-identity.json"
+            identity=json.loads(path.read_text())
+            identity.pop("ipc_smoke")
+            path.write_text(json.dumps(identity))
+            with self.assertRaises(SystemExit):
+                build_arch.aggregate(root,Path(tmp)/"out",source)
+
+    def test_legacy_partition_only_renewal(self):
+        source="6"*40
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)/"artifacts";root.mkdir()
+            self.make_artifacts(root,source)
+            out=Path(tmp)/"out";renewed=Path(tmp)/"renewed"
+            build_arch.aggregate(root,out,source,release_tag="stable",sequence=1,issued_at=1800000000)
+            m=json.loads((out/"manifest.json").read_text())
+            for arch in build_arch.LEGACY_ARM_ARCHES:
+                (out/m["targets"].pop(arch)["archive"]["name"]).unlink()
+            m.update(arch_count=33,binary_count=99,unsupported_arches=sorted(build_arch.LEGACY_ARM_ARCHES))
+            (out/"manifest.json").write_text(json.dumps(m))
+            sums=(out/"SHA256SUMS").read_text().splitlines()
+            (out/"SHA256SUMS").write_text("\n".join(line for line in sums if not any(f"  {arch}/" in line for arch in build_arch.LEGACY_ARM_ARCHES))+"\n")
+            with self.assertRaises(SystemExit):
+                build_arch.check_release(out,"stable",1,now=1800000001)
+            new=build_arch.refresh_manifest(out,renewed,2,issued_at=1800000001)
+            self.assertEqual(new["arch_count"],33)
+            self.assertEqual(new["targets"],m["targets"])
 
     def test_refresh_manifest_same_digests(self):
         source = "4" * 40
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "artifacts"; root.mkdir()
-            self.make_artifacts(root, source, revision=1)
+            self.make_artifacts(root, source, revision=2)
             out = Path(tmp) / "out"; renewed = Path(tmp) / "renewed"
             build_arch.aggregate(root, out, source, release_tag="stable",
                                  sequence=1, issued_at=1800000000)
@@ -188,7 +230,7 @@ class MatrixTest(unittest.TestCase):
             self.assertEqual(new["sequence"], 2)
             for arch in old["targets"]:
                 self.assertEqual(new["targets"][arch]["archive"]["name"],
-                                 f"sponsorblocktv-core_0.2.0-r1_{arch}.tar.gz")
+                                 f"sponsorblocktv-core_0.2.0-r2_{arch}.tar.gz")
                 self.assertEqual(new["targets"][arch]["archive"]["sha256"],
                                  old["targets"][arch]["archive"]["sha256"])
                 self.assertEqual(new["targets"][arch]["binaries"],
