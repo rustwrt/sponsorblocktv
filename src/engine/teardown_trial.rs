@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Test-only retained task ownership. No exec, socket creation, or production
+//! activation. Completion means actual join, not a result, timeout or epoch.
+use std::io;
+use std::sync::{Arc, Condvar, Mutex, mpsc::{SyncSender, TrySendError}};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+#[derive(Default)]
+struct CancelState { stopped: bool, in_flight: usize }
+#[derive(Clone, Default)]
+pub(super) struct Cancel(Arc<(Mutex<CancelState>, Condvar)>);
+
+pub(super) struct JobPermit(Cancel);
+impl Drop for JobPermit {
+    fn drop(&mut self) {
+        let (lock, changed)=&*self.0.0;
+        let mut state=lock.lock().unwrap();
+        state.in_flight-=1;
+        changed.notify_all();
+    }
+}
+impl Cancel {
+    pub(super) fn stop(&self) {
+        let (lock, changed)=&*self.0;
+        lock.lock().unwrap().stopped=true;
+        changed.notify_all();
+    }
+    pub(super) fn stopped(&self) -> bool { self.0.0.lock().unwrap().stopped }
+    // After dequeue: cancellation and admission serialize. An admitted write
+    // may already have reached the receiver and is never replayed.
+    pub(super) fn admit(&self) -> Option<JobPermit> {
+        let mut state=self.0.0.lock().unwrap();
+        if state.stopped { return None; }
+        state.in_flight+=1;
+        Some(JobPermit(self.clone()))
+    }
+    pub(super) fn send<T>(&self, to: &SyncSender<T>, mut value: T) -> Result<(),T> {
+        let (lock, changed)=&*self.0;
+        let mut state=lock.lock().unwrap();
+        loop {
+            if state.stopped { return Err(value); }
+            match to.try_send(value) {
+                Ok(()) => return Ok(()),
+                Err(TrySendError::Disconnected(v)) => return Err(v),
+                Err(TrySendError::Full(v)) => value=v,
+            }
+            // Receiver free space is not coupled to this condition variable.
+            // A limited wait avoids hot spinning but cancellation wakes it now.
+            state=changed.wait_timeout(state,Duration::from_millis(5)).unwrap().0;
+        }
+    }
+}
+
+struct Task { token: Cancel, handle: JoinHandle<()> }
+#[derive(Default)]
+struct State { reserved: Vec<Cancel>, joining: usize, tasks: Vec<Task>, poisoned: bool }
+pub(super) struct TaskGroup { limit: usize, state: Mutex<State> }
+
+impl TaskGroup {
+    pub(super) fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self { limit, state: Mutex::new(State::default()) })
+    }
+    pub(super) fn spawn(
+        &self, name: &str, run: impl FnOnce(Cancel) + Send + 'static,
+    ) -> io::Result<Cancel> {
+        // Reserve before spawning so neither pending nor retained tasks can
+        // exceed the per-worker cap. This trial refuses rather than detaches.
+        let token=Cancel::default();
+        {
+            let mut s=self.state.lock().unwrap();
+            if s.poisoned || s.reserved.len()+s.joining+s.tasks.len()>=self.limit {
+                return Err(io::Error::new(io::ErrorKind::WouldBlock,"trial task capacity"));
+            }
+            s.reserved.push(token.clone());
+        }
+        let child=token.clone();
+        let result=thread::Builder::new().name(name.into()).spawn(move || run(child));
+        let mut s=self.state.lock().unwrap();
+        s.reserved.retain(|t| !Arc::ptr_eq(&t.0,&token.0));
+        match result {
+            Ok(handle) => {
+                s.tasks.push(Task{token:token.clone(),handle});
+                Ok(token)
+            }
+            Err(e) => Err(e),
+        }
+    }
+    pub(super) fn stop_all(&self) {
+        let tokens:Vec<_>={
+            let s=self.state.lock().unwrap();
+            s.tasks.iter().map(|t|t.token.clone()).chain(s.reserved.iter().cloned()).collect()
+        };
+        for token in tokens { token.stop(); }
+    }
+    // Call at outer worker boundary, never while holding Player/Coordinator
+    // locks or in a bounded prepare request. is_finished selects a candidate;
+    // proof is only awarded after join has actually returned.
+    pub(super) fn reap_finished(&self) {
+        let mut completed=Vec::new();
+        {
+            let mut s=self.state.lock().unwrap();
+            let mut i=0;
+            while i<s.tasks.len() {
+                if s.tasks[i].handle.is_finished() {
+                    completed.push(s.tasks.swap_remove(i).handle);
+                    s.joining+=1;
+                } else { i+=1; }
+            }
+        }
+        for handle in completed {
+            let failed=handle.join().is_err();
+            let mut s=self.state.lock().unwrap();
+            s.joining-=1;
+            s.poisoned|=failed;
+        }
+    }
+    pub(super) fn drained(&self) -> bool {
+        let s=self.state.lock().unwrap();
+        s.reserved.is_empty() && s.joining==0 && s.tasks.is_empty() && !s.poisoned
+    }
+}
+/// Every exit of the real optional test session cancels writer and retired
+/// reader tasks. The Worker continues to own them until they are joined.
+pub(super) struct SessionStop(pub(super) Arc<TaskGroup>);
+impl Drop for SessionStop { fn drop(&mut self) { self.0.stop_all(); } }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Instant;
+    fn until(mut p: impl FnMut()->bool) {
+        let deadline=Instant::now()+Duration::from_secs(2);
+        while !p() { assert!(Instant::now()<deadline,"trial deadline"); thread::sleep(Duration::from_millis(5)); }
+    }
+    #[test]
+    fn teardown_trial_event_full_cancel_retains_value() {
+        let (tx,rx)=mpsc::sync_channel(1);
+        tx.send(1).unwrap();
+        let stop=Cancel::default();let child=stop.clone();
+        let (done,wait)=mpsc::channel();
+        let t=thread::spawn(move || { done.send(child.send(&tx,2)).unwrap(); });
+        assert!(wait.recv_timeout(Duration::from_millis(25)).is_err());
+        stop.stop();
+        assert_eq!(wait.recv_timeout(Duration::from_secs(1)).unwrap(),Err(2));
+        t.join().unwrap();assert_eq!(rx.recv().unwrap(),1);
+    }
+    #[test]
+    fn teardown_trial_active_event_order_is_lossless() {
+        let (tx,rx)=mpsc::sync_channel(1);let stop=Cancel::default();
+        let t=thread::spawn(move || { for v in 0..3 { stop.send(&tx,v).unwrap(); } });
+        for v in 0..3 { assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(),v); }
+        t.join().unwrap();
+    }
+    #[test]
+    fn teardown_trial_queued_write_after_cancel_never_admitted() {
+        let (tx,rx)=mpsc::sync_channel(1);tx.send(1).unwrap();
+        let stop=Cancel::default();stop.stop();
+        assert_eq!(rx.recv().unwrap(),1);assert!(stop.admit().is_none());
+    }
+    #[test]
+    fn teardown_trial_admitted_write_retained_until_completion() {
+        let group=TaskGroup::new(2);let (started,ready)=mpsc::channel();
+        let (finish,wait)=mpsc::channel();
+        let token=group.spawn("trial-post", move |stop| {
+            let permit=stop.admit().unwrap();started.send(()).unwrap();
+            wait.recv().unwrap();drop(permit);assert!(stop.admit().is_none());
+        }).unwrap();
+        ready.recv_timeout(Duration::from_secs(1)).unwrap();
+        token.stop();group.reap_finished();assert!(!group.drained());
+        finish.send(()).unwrap();
+        until(|| {group.reap_finished();group.drained()});
+    }
+    #[test]
+    fn teardown_trial_retired_reader_keeps_ownership_and_capacity() {
+        let group=TaskGroup::new(2);
+        let (a,ra)=mpsc::channel();let (b,rb)=mpsc::channel();
+        let old=group.spawn("old",move |_|{ra.recv().unwrap();}).unwrap();
+        old.stop();
+        group.spawn("new",move |_|{rb.recv().unwrap();}).unwrap();
+        assert!(group.spawn("overflow", |_|{}).is_err());group.reap_finished();
+        assert!(!group.drained());a.send(()).unwrap();
+        until(|| { group.reap_finished(); group.state.lock().unwrap().tasks.len()==1 });
+        assert!(!group.drained());b.send(()).unwrap();
+        until(|| {group.reap_finished();group.drained()});
+    }
+    #[test]
+    fn teardown_trial_panic_never_awards_drain_proof() {
+        let group=TaskGroup::new(1);group.spawn("panic",|_|panic!("trial")).unwrap();
+        until(|| {group.reap_finished();group.state.lock().unwrap().poisoned});
+        assert!(!group.drained());assert!(group.spawn("new",|_|{}).is_err());
+    }
+    #[test]
+    fn teardown_trial_early_session_guard_stops_all() {
+        let group=TaskGroup::new(1);let (ack,rx)=mpsc::channel();
+        let guard=SessionStop(group.clone());
+        group.spawn("wait",move |stop| {until(||stop.stopped());ack.send(()).unwrap();}).unwrap();
+        drop(guard);rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        until(|| {group.reap_finished();group.drained()});
+    }
+}

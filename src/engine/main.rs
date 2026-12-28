@@ -4,6 +4,8 @@ use std::os::unix::fs::PermissionsExt;
 mod handoff_trial;
 #[cfg(test)]
 mod quiesce_trial;
+#[cfg(test)]
+mod teardown_trial;
 mod ipc_v1;
 mod ipc_socket;
 mod lounge;

@@ -243,6 +243,32 @@ fn writer(events: mpsc::SyncSender<Input>) -> Result<mpsc::SyncSender<Post>> {
         })?;
     Ok(send)
 }
+// The retained path is only constructed by the optional test worker.
+#[cfg(test)]
+fn writer_trial(events: mpsc::SyncSender<Input>, tasks: &Arc<super::teardown_trial::TaskGroup>) -> Result<mpsc::SyncSender<Post>> {
+    let (send,recv)=mpsc::sync_channel::<Post>(1);
+    let warm=net::take_idle();
+    tasks.spawn("lounge-post-trial", move |cancel| {
+        net::accept_idle(warm);
+        while !cancel.stopped() {
+            let job=match recv.recv_timeout(Duration::from_millis(20)) {
+                Ok(v)=>v,
+                Err(mpsc::RecvTimeoutError::Timeout)=>continue,
+                Err(mpsc::RecvTimeoutError::Disconnected)=>break,
+            };
+            let Some(_permit)=cancel.admit() else { break; };
+            // Already admitted writes may partially deliver. Cancellation
+            // never resubmits or claims an unknown POST is safe.
+            let result=net::request_observed(&job.url,Some(&job.body),false,|_|Ok(()),|| {
+                if matches!(job.kind,Kind::Probe) {
+                    let _=cancel.send(&events,Input::ProbeWritten(Instant::now()));
+                }
+            }).err().map(|e|e.to_string());
+            if cancel.send(&events,Input::Done(job.kind,result)).is_err() { break; }
+        }
+    })?;
+    Ok(send)
+}
 #[derive(Default)]
 struct Gate {
     control: bool,
@@ -294,16 +320,23 @@ impl ReadControl {
         }
     }
 }
-struct Reader(Arc<ReadControl>);
-impl Drop for Reader {
-    fn drop(&mut self) {
-        self.0.close()
+struct Reader {
+    control: Arc<ReadControl>,
+    #[cfg(test)]
+    trial_cancel: Option<super::teardown_trial::Cancel>,
+}
+impl Reader {
+    fn close(&self) {
+        #[cfg(test)]
+        if let Some(cancel)=&self.trial_cancel { cancel.stop(); }
+        self.control.close();
     }
 }
+impl Drop for Reader { fn drop(&mut self) { self.close(); } }
 fn subscribe(epoch: u64, s: &Session, tx: mpsc::SyncSender<Input>) -> Result<Reader> {
     let url = format!("{}&CI=0&TYPE=xmlhttp", s.url("rpc"));
     let stop = Arc::new(ReadControl::default());
-    let guard = Reader(stop.clone());
+    let guard = Reader { control:stop.clone(), #[cfg(test)] trial_cancel:None };
     thread::Builder::new()
         .name("events".into())
         .spawn(move || {
@@ -334,6 +367,28 @@ fn subscribe(epoch: u64, s: &Session, tx: mpsc::SyncSender<Input>) -> Result<Rea
         })?;
     Ok(guard)
 }
+#[cfg(test)]
+fn subscribe_trial(epoch:u64,s:&Session,tx:mpsc::SyncSender<Input>,tasks:&Arc<super::teardown_trial::TaskGroup>) -> Result<Reader> {
+    let url=format!("{}&CI=0&TYPE=xmlhttp",s.url("rpc"));
+    let stop=Arc::new(ReadControl::default());
+    let attached=stop.clone();
+    let token=tasks.spawn("events-trial",move |cancel| {
+        let mut frames=Frames::default();
+        let r=net::request_bound(&url,None,true,|part| {
+            if cancel.stopped() || attached.cancelled.load(Ordering::Acquire) { return Err("cancelled".into()); }
+            frames.feed(part,|e|cancel.send(&tx,Input::Event(epoch,e)).map_err(|_|"closed".into()))
+        },||{},|sock| {
+            if cancel.stopped() { return Err("cancelled".into()); }
+            attached.attach(sock)
+        });
+        let _=cancel.send(&tx,Input::End(epoch,match r {
+            Err(e)=>e.to_string(),
+            Ok(_) if frames.complete()=>String::new(),
+            _=>"partial".into(),
+        }));
+    })?;
+    Ok(Reader{control:stop,trial_cancel:Some(token)})
+}
 fn screen_joined(p: &mut Player, was_here: bool) -> bool {
     let joined = !was_here && p.screen_here();
     // A first roster received after valid receiver data must not refresh
@@ -356,10 +411,31 @@ fn stalled(age: Duration, urgent: bool, playing: bool) -> bool {
 fn fast_auth(error: &str, live: bool, failures: u32) -> bool {
     live && failures == 0 && error == "HTTP 401"
 }
-fn session(p: &mut Player, commands: &mpsc::Receiver<Value>, mut s: Session) -> Result<()> {
+fn session(p: &mut Player, commands: &mpsc::Receiver<Value>, s: Session) -> Result<()> {
+    #[cfg(not(test))]
+    { session_inner(p,commands,s) }
+    #[cfg(test)]
+    { session_inner(p,commands,s,None) }
+}
+fn session_inner(p:&mut Player,commands:&mpsc::Receiver<Value>,mut s:Session,
+                 #[cfg(test)] tasks:Option<Arc<super::teardown_trial::TaskGroup>>) -> Result<()> {
+    // All early returns (including partial spawn failure) cancel owned trial
+    // tasks. The worker still retains the group and reaps outside quiescence.
+    #[cfg(test)]
+    let _session_stop=tasks.as_ref().map(|t|super::teardown_trial::SessionStop(t.clone()));
     let (tx, rx) = mpsc::sync_channel(16);
-    let mut post = writer(tx.clone())?;
-    let mut probe = writer(tx.clone())?;
+    let make_writer=|events| {
+        #[cfg(test)]
+        if let Some(group)=tasks.as_ref(){return writer_trial(events,group);}
+        writer(events)
+    };
+    let make_reader=|epoch,session:&Session,events| {
+        #[cfg(test)]
+        if let Some(group)=tasks.as_ref(){return subscribe_trial(epoch,session,events,group);}
+        subscribe(epoch,session,events)
+    };
+    let mut post = make_writer(tx.clone())?;
+    let mut probe = make_writer(tx.clone())?;
     let mut gate = Gate::default();
     let mut dispatch = |s: &mut Session, cmd: &str, args: &Value, kind: Kind| -> Result<()> {
         let (url, body) = s.prepare(cmd, args)?;
@@ -376,7 +452,7 @@ fn session(p: &mut Player, commands: &mpsc::Receiver<Value>, mut s: Session) -> 
     };
     let mut epoch = 0;
     let mut recovered = None;
-    let mut reader = subscribe(epoch, &s, tx.clone())?;
+    let mut reader = make_reader(epoch, &s, tx.clone())?;
     s.debug_reader = rustwrt_cast_core::survey_diag::ReaderEpoch::begin(p.debug_handle());
     let mut poll = Instant::now();
     let mut retry = 0;
@@ -464,9 +540,9 @@ fn session(p: &mut Player, commands: &mpsc::Receiver<Value>, mut s: Session) -> 
                 if retry > 0 {
                     thread::sleep(Duration::from_millis(200 * retry))
                 }
-                reader.0.close();
+                reader.close();
                 epoch += 1;
-                reader = subscribe(epoch, &s, tx.clone())?;
+                reader = make_reader(epoch, &s, tx.clone())?;
                 s.debug_reader =
                     rustwrt_cast_core::survey_diag::ReaderEpoch::begin(p.debug_handle());
                 opened = Instant::now();
@@ -496,9 +572,9 @@ fn session(p: &mut Player, commands: &mpsc::Receiver<Value>, mut s: Session) -> 
         {
             recovered = Some(p.last);
             drop(s.debug_reader.take());
-            reader.0.close();
+            reader.close();
             epoch += 1;
-            reader = subscribe(epoch, &s, tx.clone())?;
+            reader = make_reader(epoch, &s, tx.clone())?;
             s.debug_reader =
                 rustwrt_cast_core::survey_diag::ReaderEpoch::begin(p.debug_handle());
             opened = Instant::now();
@@ -696,9 +772,18 @@ fn run_loop(p: &mut Player, commands: mpsc::Receiver<Value>, screen: String, con
             // trial refuses future safe-point proof until actual join/drain
             // evidence is implemented, rather than assuming drop == join.
             #[cfg(test)]
-            if let Some(t)=trial.as_mut() { t.started_bind(); }
+            if let Some(t)=trial.as_mut() {
+                // Never initiate a new binding while a retained old writer
+                // or reader might still act. This is an isolated trial only.
+                if !t.tasks.drained() { return Err("trial transport draining".into()); }
+                t.started_bind();
+            }
             let s = bind(p, &controller, &token)?;
             p.last = Instant::now();
+            #[cfg(test)]
+            if let Some(t)=trial.as_ref() {
+                return session_inner(p,&commands,s,Some(t.tasks.clone()));
+            }
             session(p, &commands, s)
         })();
         let error = outcome.unwrap_err().to_string();

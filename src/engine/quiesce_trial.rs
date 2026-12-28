@@ -199,15 +199,17 @@ pub(super) struct Worker {
     id: u32,
     proof: Option<OfflineProof>,
     bind_ever_started: bool,
+    pub(super) tasks: Arc<super::teardown_trial::TaskGroup>,
 }
 impl Worker {
     pub(super) fn new(gate: Arc<Coordinator>, id: u32) -> Self {
-        Self { gate, id, proof: None, bind_ever_started: false }
+        Self { gate, id, proof: None, bind_ever_started: false, tasks: super::teardown_trial::TaskGroup::new(8) }
     }
     pub(super) fn enter(&mut self, player_clean: bool) -> Option<NetworkLease> {
         // Consume the previous observation on entry into a real attempt;
         // it can never authorize subsequent prepare generations.
-        let proof = self.proof.take().filter(|_| player_clean && !self.bind_ever_started);
+        self.tasks.reap_finished();
+        let proof = self.proof.take().filter(|_| player_clean && !self.bind_ever_started && self.tasks.drained());
         self.gate.enter(self.id, proof)
     }
     pub(super) fn started_bind(&mut self) {
@@ -218,7 +220,7 @@ impl Worker {
                         clean_after_reset: bool, discarded_commands: bool) {
         self.proof = explicit_offline
             .filter(|_| clean_before_reset && clean_after_reset && !discarded_commands
-                && !self.bind_ever_started)
+                && !self.bind_ever_started && self.tasks.drained())
             .map(OfflineProof::at);
     }
 }
