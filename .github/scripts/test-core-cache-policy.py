@@ -22,11 +22,13 @@ class Policy(unittest.TestCase):
         self.assertNotIn(".github/",push)
         self.assertNotIn("research/legacy-arm-no-sdk",core)
         warm=WARM.read_text()
-        self.assertIn(".github/workflows/core.yml",warm)
+        triggers=warm.split("\non:\n",1)[1].split("\npermissions:",1)[0]
+        self.assertEqual(triggers.strip(),"workflow_dispatch:")
+        self.assertNotIn("\n  scope:",warm)
+        self.assertIn("github.event_name == 'workflow_dispatch'",warm)
         self.assertNotIn("--build ",warm)
         self.assertNotIn("contents: write",warm)
         self.assertNotIn("release create",warm)
-        self.assertIn("Source build plan already owns shared cache warming",warm)
     def test_shared_cache_has_single_writer_and_equal_restore_paths(self):
         core=CORE.read_text()
         plan,build=core.split("\n  build:\n",1)

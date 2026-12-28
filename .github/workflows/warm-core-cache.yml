@@ -1,13 +1,9 @@
 name: Warm pinned Core caches
 
+# The main Core build plan already warms the shared caches. A push must
+# never create a second workflow run just to discover that it should skip.
+# Keep an explicit maintenance entry point for cache recovery only.
 on:
-  push:
-    branches: [main]
-    paths:
-      - '.github/workflows/core.yml'
-      - '.github/workflows/warm-core-cache.yml'
-      - '.github/scripts/verify-core-toolchain.py'
-      - '.github/scripts/test-core-cache-policy.py'
   workflow_dispatch:
 
 permissions:
@@ -18,35 +14,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  scope:
-    if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    outputs:
-      warm: ${{ steps.scope.outputs.warm }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - id: scope
-        env:
-          BEFORE: ${{ github.event.before }}
-          EVENT: ${{ github.event_name }}
-        run: |
-          set -euo pipefail
-          warm=true
-          if [ "$EVENT" = push ]; then
-            changed=$(git diff --name-only "$BEFORE" "$GITHUB_SHA")
-            if printf '%s\n' "$changed" | grep -Eq '^(Cargo\.toml|Cargo\.lock|build\.rs|src/|tests/|ci/)'; then
-              warm=false
-              echo 'Source build plan already owns shared cache warming'
-            fi
-          fi
-          printf 'warm=%s\n' "$warm" >> "$GITHUB_OUTPUT"
   warm:
-    needs: scope
-    if: needs.scope.outputs.warm == 'true' && github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
