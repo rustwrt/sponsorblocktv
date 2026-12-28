@@ -2,9 +2,9 @@
 use std::os::unix::fs::PermissionsExt;
 #[cfg(test)]
 mod handoff_trial;
-#[cfg(test)]
+#[cfg(any(test, feature = "handoff-runtime"))]
 mod quiesce_trial;
-#[cfg(test)]
+#[cfg(any(test, feature = "handoff-runtime"))]
 mod teardown_trial;
 mod ipc_v1;
 mod signed_candidate;
@@ -172,8 +172,8 @@ pub fn normalize_connection(s: &mut Value) {
     }
 }
 fn rpc(devices: &[Device], mut req: Value, server: &mut ipc_v1::Server) -> Result<Value> {
-    // Test-only admission guard around the actual legacy mutation path.
-    #[cfg(test)]
+    // Admission guard around the legacy mutation path; no update RPC yet.
+    #[cfg(any(test, feature = "handoff-runtime"))]
     let _trial_mutation = if matches!(req["method"].as_str(), Some("policy" | "control")) {
         server.trial_mutation().map_err(|_| "upgrade preparation in progress")?
     } else { None };
@@ -359,8 +359,14 @@ fn run() -> Result<()> {
     if seed.len() != 32 || !seed.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("controller seed".into());
     }
+    let configured = cfg["devices"].as_array().ok_or("devices")?;
+    if configured.len() > 64 { return Err("too many devices".into()); }
+    #[cfg(feature = "handoff-runtime")]
+    let gate = quiesce_trial::Coordinator::new(0..configured.len() as u32);
+    #[cfg(feature = "handoff-runtime")]
+    server.attach_trial_gate(gate.clone());
     let mut devices = vec![];
-    for d in cfg["devices"].as_array().ok_or("devices")? {
+    for (_index, d) in configured.iter().enumerate() {
         let screen = d["screen_id"].as_str().ok_or("screen")?.to_owned();
         let id = md5(&screen);
         let controller = md5(&format!("rustwrt-sponsorblocktv:{seed}:{screen}"));
@@ -383,9 +389,16 @@ fn run() -> Result<()> {
             d["offset"].as_f64().unwrap_or(0.0) / 1000.0,
         )?;
         server.register_debug(id, player.debug_handle())?;
+        #[cfg(feature = "handoff-runtime")]
+        let worker = quiesce_trial::Worker::new(gate.clone(), _index as u32);
         thread::Builder::new()
             .name("lounge".into())
-            .spawn(move || lounge::run(&mut player, rx, screen, controller))?;
+            .spawn(move || {
+                #[cfg(feature = "handoff-runtime")]
+                lounge::run_with_gate(&mut player, rx, screen, controller, worker);
+                #[cfg(not(feature = "handoff-runtime"))]
+                lounge::run(&mut player, rx, screen, controller);
+            })?;
     }
     // Expire debug captures even if nobody reads them again.
     rustwrt_cast_core::survey_diag::janitor(server.debug_weak_handles())?;

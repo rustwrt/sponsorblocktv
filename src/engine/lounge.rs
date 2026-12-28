@@ -144,7 +144,7 @@ pub fn online(screen: &str, token: &str) -> Result<bool> {
 /// malformed, wrong-target and unknown-status responses also return
 /// false. Trial demands one explicit offline response tied to the exact
 /// requested receiver (at least one identity field, no conflicting field).
-#[cfg(test)]
+#[cfg(any(test, feature = "handoff-runtime"))]
 fn trial_explicit_offline(v: &Value, screen: &str, token: &str) -> bool {
     if screen.is_empty() || token.is_empty() { return false; }
     let Some(rows) = v["screens"].as_array() else { return false; };
@@ -243,8 +243,8 @@ fn writer(events: mpsc::SyncSender<Input>) -> Result<mpsc::SyncSender<Post>> {
         })?;
     Ok(send)
 }
-// The retained path is only constructed by the optional test worker.
-#[cfg(test)]
+// The retained path is used by the coordinated worker.
+#[cfg(any(test, feature = "handoff-runtime"))]
 fn writer_trial(events: mpsc::SyncSender<Input>, tasks: &Arc<super::teardown_trial::TaskGroup>) -> Result<mpsc::SyncSender<Post>> {
     let (send,recv)=mpsc::sync_channel::<Post>(1);
     let warm=net::take_idle();
@@ -325,12 +325,12 @@ impl ReadControl {
 }
 struct Reader {
     control: Arc<ReadControl>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "handoff-runtime"))]
     trial_cancel: Option<super::teardown_trial::Cancel>,
 }
 impl Reader {
     fn close(&self) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "handoff-runtime"))]
         if let Some(cancel)=&self.trial_cancel { cancel.stop(); }
         self.control.close();
     }
@@ -339,7 +339,7 @@ impl Drop for Reader { fn drop(&mut self) { self.close(); } }
 fn subscribe(epoch: u64, s: &Session, tx: mpsc::SyncSender<Input>) -> Result<Reader> {
     let url = format!("{}&CI=0&TYPE=xmlhttp", s.url("rpc"));
     let stop = Arc::new(ReadControl::default());
-    let guard = Reader { control:stop.clone(), #[cfg(test)] trial_cancel:None };
+    let guard = Reader { control:stop.clone(), #[cfg(any(test, feature = "handoff-runtime"))] trial_cancel:None };
     thread::Builder::new()
         .name("events".into())
         .spawn(move || {
@@ -370,7 +370,7 @@ fn subscribe(epoch: u64, s: &Session, tx: mpsc::SyncSender<Input>) -> Result<Rea
         })?;
     Ok(guard)
 }
-#[cfg(test)]
+#[cfg(any(test, feature = "handoff-runtime"))]
 fn subscribe_trial(epoch:u64,s:&Session,tx:mpsc::SyncSender<Input>,tasks:&Arc<super::teardown_trial::TaskGroup>) -> Result<Reader> {
     let url=format!("{}&CI=0&TYPE=xmlhttp",s.url("rpc"));
     let stop=Arc::new(ReadControl::default());
@@ -417,25 +417,25 @@ fn fast_auth(error: &str, live: bool, failures: u32) -> bool {
     live && failures == 0 && error == "HTTP 401"
 }
 fn session(p: &mut Player, commands: &mpsc::Receiver<Value>, s: Session) -> Result<()> {
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "handoff-runtime")))]
     { session_inner(p,commands,s) }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "handoff-runtime"))]
     { session_inner(p,commands,s,None) }
 }
 fn session_inner(p:&mut Player,commands:&mpsc::Receiver<Value>,mut s:Session,
-                 #[cfg(test)] tasks:Option<Arc<super::teardown_trial::TaskGroup>>) -> Result<()> {
+                 #[cfg(any(test, feature = "handoff-runtime"))] tasks:Option<Arc<super::teardown_trial::TaskGroup>>) -> Result<()> {
     // All early returns (including partial spawn failure) cancel owned trial
     // tasks. The worker still retains the group and reaps outside quiescence.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "handoff-runtime"))]
     let _session_stop=tasks.as_ref().map(|t|super::teardown_trial::SessionStop(t.clone()));
     let (tx, rx) = mpsc::sync_channel(16);
     let make_writer=|events| {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "handoff-runtime"))]
         if let Some(group)=tasks.as_ref(){return writer_trial(events,group);}
         writer(events)
     };
     let make_reader=|epoch,session:&Session,events| {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "handoff-runtime"))]
         if let Some(group)=tasks.as_ref(){return subscribe_trial(epoch,session,events,group);}
         subscribe(epoch,session,events)
     };
@@ -470,7 +470,7 @@ fn session_inner(p:&mut Player,commands:&mpsc::Receiver<Value>,mut s:Session,
     // Probe an unconfirmed bind promptly instead of waiting for a playback timeout.
     let mut waiting_for_playback = !p.connected();
     loop {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "handoff-runtime"))]
         if let Some(group)=tasks.as_ref() { group.reap_finished(); }
         match rx.recv_timeout(Duration::from_millis(80)) {
             Ok(Input::Event(id, e)) if id == epoch => {
@@ -725,14 +725,19 @@ fn retry_plan(
     RetryPlan { reason, wait_ms, retry_count: *retry_count, clear_token, direct_bind }
 }
 pub fn run(p: &mut Player, commands: mpsc::Receiver<Value>, screen: String, controller: String) {
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "handoff-runtime")))]
     run_loop(p, commands, screen, controller);
-    #[cfg(test)]
+    #[cfg(any(test, feature = "handoff-runtime"))]
     run_loop(p, commands, screen, controller, None);
 }
+#[cfg(feature = "handoff-runtime")]
+pub(super) fn run_with_gate(p: &mut Player, commands: mpsc::Receiver<Value>, screen: String, controller: String,
+                           worker: super::quiesce_trial::Worker) {
+    run_loop(p, commands, screen, controller, Some(worker));
+}
 fn run_loop(p: &mut Player, commands: mpsc::Receiver<Value>, screen: String, controller: String,
-            #[cfg(test)] mut trial: Option<super::quiesce_trial::Worker>) {
-    #[cfg(test)]
+            #[cfg(any(test, feature = "handoff-runtime"))] mut trial: Option<super::quiesce_trial::Worker>) {
+    #[cfg(any(test, feature = "handoff-runtime"))]
     let _scope=trial.as_ref().map(|t|{
         p.attach_trial_metadata(t.tasks.clone());
         net::trial_scope(t.tasks.clone(),None)
@@ -746,13 +751,13 @@ fn run_loop(p: &mut Player, commands: mpsc::Receiver<Value>, screen: String, con
     let mut last_error = String::new();
     let mut last_refresh: Option<Instant> = None;
     loop {
-        // Test-only admission for THIS actual auth -> availability -> bind
+        // Synchronized admission for THIS actual auth -> availability -> bind
         // -> session attempt. The worker owns the lease until cleanup is
-        // complete. No trial gate is attached in normal engine startup.
-        #[cfg(test)]
+        // complete. The runtime feature attaches this gate during real startup.
+        #[cfg(any(test, feature = "handoff-runtime"))]
         let trial_lease = trial.as_mut().map(|t| t.enter(p.handoff_trial_clean())
             .expect("trial worker admission"));
-        #[cfg(test)]
+        #[cfg(any(test, feature = "handoff-runtime"))]
         let mut explicit_offline = None;
         let outcome = (|| -> Result<()> {
             if token.is_empty() || renewed.elapsed().as_secs() > 1800 {
@@ -762,9 +767,9 @@ fn run_loop(p: &mut Player, commands: mpsc::Receiver<Value>, screen: String, con
             // A recent successful bind already proved availability. Retry once
             // with the same token before paying for another availability lookup.
             if !std::mem::take(&mut direct_bind) {
-                #[cfg(not(test))]
+                #[cfg(not(any(test, feature = "handoff-runtime")))]
                 let available_now = online(&screen, &token)?;
-                #[cfg(test)]
+                #[cfg(any(test, feature = "handoff-runtime"))]
                 let available_now = if trial.is_some() {
                     let response=availability_response(&token)?;
                     if trial_explicit_offline(&response,&screen,&token) {
@@ -783,16 +788,16 @@ fn run_loop(p: &mut Player, commands: mpsc::Receiver<Value>, screen: String, con
             // Prior bind invalidates the earlier offline proof. The trial
             // can restore it only with fresh explicit offline and complete
             // retained-task/audio/idle-close evidence, never drop == join.
-            #[cfg(test)]
+            #[cfg(any(test, feature = "handoff-runtime"))]
             if let Some(t)=trial.as_mut() {
                 // Never initiate a new binding while a retained old writer
-                // or reader might still act. This is an isolated trial only.
+                // or reader might still act. This is restricted to retained-task mode.
                 if !t.tasks.drained() { return Err("trial transport draining".into()); }
                 t.started_bind();
             }
             let s = bind(p, &controller, &token)?;
             p.last = Instant::now();
-            #[cfg(test)]
+            #[cfg(any(test, feature = "handoff-runtime"))]
             if let Some(t)=trial.as_ref() {
                 return session_inner(p,&commands,s,Some(t.tasks.clone()));
             }
@@ -820,17 +825,17 @@ fn run_loop(p: &mut Player, commands: mpsc::Receiver<Value>, screen: String, con
             direct_bind = true;
         }
         // Disconnected immediately, with reason/counter/timer apart.
-        #[cfg(test)]
+        #[cfg(any(test, feature = "handoff-runtime"))]
         let clean_before_reset=p.handoff_trial_clean();
         p.reset();
         p.set_retry(plan.retry_count, plan.wait_ms, plan.reason);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "handoff-runtime"))]
         let mut trial_discarded=false;
         while commands.try_recv().is_ok() {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "handoff-runtime"))]
             {trial_discarded=true;}
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "handoff-runtime"))]
         if let Some(t)=trial.as_mut() {
             // The outer worker's own cached TLS stream would otherwise stay
             // live after a matching negative availability observation.
@@ -838,7 +843,7 @@ fn run_loop(p: &mut Player, commands: mpsc::Receiver<Value>, screen: String, con
             t.tasks.reap_finished();
             t.finish_certified(explicit_offline,clean_before_reset,p.handoff_trial_clean(),trial_discarded,true);
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "handoff-runtime"))]
         drop(trial_lease);
         let wait = plan.wait_ms;
         let category = match error.as_str() {

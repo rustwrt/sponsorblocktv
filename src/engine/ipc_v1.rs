@@ -81,7 +81,7 @@ pub struct Server {
     commands:VecDeque<CommandRecord>,
     replay:VecDeque<Replay>,
     debug:HashMap<String,rustwrt_cast_core::survey_diag::Handle>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "handoff-runtime"))]
     trial_gate: Option<std::sync::Arc<super::quiesce_trial::Coordinator>>,
 }
 impl Server {
@@ -91,14 +91,14 @@ impl Server {
     }
     fn with_epoch(epoch:String)->Self {
         Self{epoch,sequence:0,active:HashMap::new(),commands:VecDeque::new(),replay:VecDeque::new(),debug:HashMap::new(),
-            #[cfg(test)] trial_gate: None,
+            #[cfg(any(test, feature = "handoff-runtime"))] trial_gate: None,
         }
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "handoff-runtime"))]
     pub(super) fn attach_trial_gate(&mut self, gate: std::sync::Arc<super::quiesce_trial::Coordinator>) {
         self.trial_gate = Some(gate);
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "handoff-runtime"))]
     pub(super) fn trial_mutation(&self) -> std::result::Result<Option<super::quiesce_trial::MutationLease>, ()> {
         match &self.trial_gate {
             Some(g) => g.mutation().map(Some).ok_or(()),
@@ -162,7 +162,7 @@ impl Server {
         if mutation && self.replay.len()>=MAX_HISTORY {return reply(&id,Err(ApiError::limit()))}
         // Test-only guard: replay hits above are read-only, but every NEW
         // mutation must hold admission through call and replay bookkeeping.
-        #[cfg(test)]
+        #[cfg(any(test, feature = "handoff-runtime"))]
         let _trial_mutation = if mutation {
             match self.trial_mutation() {
                 Ok(lease) => lease,

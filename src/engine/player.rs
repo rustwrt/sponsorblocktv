@@ -324,13 +324,13 @@ pub struct Player {
     manual_deadline: Option<Instant>,
     seek: Option<(f64, f64, Instant)>,
     lookup: Option<mpsc::Receiver<(String, Value, Value)>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "handoff-runtime"))]
     trial_metadata_group: Option<Arc<super::teardown_trial::TaskGroup>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "handoff-runtime"))]
     trial_metadata_task: Option<super::teardown_trial::Cancel>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "handoff-runtime"))]
     trial_audio_unresolved: bool,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "handoff-runtime"))]
     trial_unmuted_serial: Option<u64>,
     lookup_key: String,
     retry: Instant,
@@ -383,22 +383,22 @@ impl Player {
             manual_deadline: None,
             seek: None,
             lookup: None,
-            #[cfg(test)] trial_metadata_group: None,
-            #[cfg(test)] trial_metadata_task: None,
-            #[cfg(test)] trial_audio_unresolved: false,
-            #[cfg(test)] trial_unmuted_serial: None,
+            #[cfg(any(test, feature = "handoff-runtime"))] trial_metadata_group: None,
+            #[cfg(any(test, feature = "handoff-runtime"))] trial_metadata_task: None,
+            #[cfg(any(test, feature = "handoff-runtime"))] trial_audio_unresolved: false,
+            #[cfg(any(test, feature = "handoff-runtime"))] trial_unmuted_serial: None,
             lookup_key: String::new(),
             retry: now,
         })
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "handoff-runtime"))]
     pub(super) fn attach_trial_metadata(&mut self, group:Arc<super::teardown_trial::TaskGroup>) {
         self.trial_metadata_group=Some(group);
     }
     /// Trial-only internal evidence, read both BEFORE reset/drain can
     /// erase command flags and AFTER teardown. Does not infer safety
     /// from the public 'disconnected' value or mutate pending ownership.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "handoff-runtime"))]
     pub(super) fn handoff_trial_clean(&self) -> bool {
         if self.trial_metadata_task.as_ref().is_some_and(|t|!t.joined()) {return false;}
         if self.trial_audio_unresolved {
@@ -476,7 +476,7 @@ impl Player {
         self.ad.is_some()
     }
     fn clear_owned(&mut self) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "handoff-runtime"))]
         if self.trial_metadata_group.is_some() && (self.owned || self.mute_sent.is_some() || self.unmute_sent.is_some() || self.restore.is_some()) {
             // Expiry, reset or a manual volume-only report are not evidence
             // of restored audio; remember unresolved ownership.
@@ -610,7 +610,7 @@ impl Player {
         self.pending_video.clear();
         self.nav = json!({});
         self.lookup_key.clear();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "handoff-runtime"))]
         if self.trial_metadata_group.is_some() {
             if let Some(task)=self.trial_metadata_task.as_ref() {task.stop();}
             // Drop stale results, but keep the actual task token until joined.
@@ -1036,9 +1036,9 @@ impl Player {
                     }
                     s["muted"] = json!(m);
                     s["mute_known"] = json!(true);
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "handoff-runtime"))]
                     if self.trial_audio_unresolved && m { self.trial_unmuted_serial=None; }
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "handoff-runtime"))]
                     if self.trial_audio_unresolved && !m && volume.is_some() && !self.owned &&
                        self.mute_sent.is_none() && self.unmute_sent.is_none() && self.restore.is_none() {
                         // This observation is only provisional until all tasks
@@ -1486,7 +1486,7 @@ impl Player {
             }
             if mute_eligible {
                 self.owned = true;
-                #[cfg(test)]
+                #[cfg(any(test, feature = "handoff-runtime"))]
                 if self.trial_metadata_group.is_some(){self.trial_audio_unresolved=true;self.trial_unmuted_serial=None;}
                 self.owned_volume = num(&s["volume"]).map(|v| v as i64);
                 if s["ad_dispatch_ms"].is_null() {
@@ -1524,7 +1524,7 @@ impl Player {
         {
             self.aggressive_attempts += 1;
             self.owned = true;
-            #[cfg(test)]
+            #[cfg(any(test, feature = "handoff-runtime"))]
             if self.trial_metadata_group.is_some(){self.trial_audio_unresolved=true;self.trial_unmuted_serial=None;}
             self.owned_volume = num(&s["volume"]).map(|v| v as i64);
             self.mute_sent = Some(Instant::now());
@@ -1645,11 +1645,11 @@ impl Player {
         let cats = text(&p["skip_categories"]);
         let minimum = num(&p["minimum_skip_length"]).unwrap_or(1.);
         let key = format!("{id}:{cats}:{minimum}:{}", p["skip_sponsorblock"]);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "handoff-runtime"))]
         if self.trial_metadata_task.as_ref().is_some_and(|t|t.joined()) {self.trial_metadata_task=None;}
-        #[cfg(test)]
+        #[cfg(any(test, feature = "handoff-runtime"))]
         let metadata_ready=self.trial_metadata_task.is_none();
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "handoff-runtime")))]
         let metadata_ready=true;
         if self.lookup_key != key && self.lookup.is_none() && metadata_ready && Instant::now() >= self.retry {
             let id = id.to_owned();
@@ -1662,26 +1662,26 @@ impl Player {
             let cfg = self.cfg.clone();
             let fetch = fetch && cats != "none";
             let key = key.clone();
-            let lookup=move |#[cfg(test)] stop:Option<super::teardown_trial::Cancel>|{
-                #[cfg(test)]
+            let lookup=move |#[cfg(any(test, feature = "handoff-runtime"))] stop:Option<super::teardown_trial::Cancel>|{
+                #[cfg(any(test, feature = "handoff-runtime"))]
                 if stop.as_ref().is_some_and(|t|t.stopped()){return;}
                 let mut data=if fetch{segments(&cfg,&id,&cats,minimum).unwrap_or_default()}else{json!([])};
-                #[cfg(test)]
+                #[cfg(any(test, feature = "handoff-runtime"))]
                 if stop.as_ref().is_some_and(|t|t.stopped()){return;}
                 if let Some(list)=cfg["channel_whitelist"].as_array().filter(|v|!v.is_empty()){
                     let chan=channel(&id);
                     if chan.is_empty()||list.iter().any(|c|c["id"]==chan){data=json!([])}
                 }
-                #[cfg(test)]
+                #[cfg(any(test, feature = "handoff-runtime"))]
                 if stop.as_ref().is_some_and(|t|t.stopped()){return;}
                 let meta=net::json(&format!("https://www.youtube.com/oembed?url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3D{id}&format=json"),None).unwrap_or_default();
-                #[cfg(test)]
+                #[cfg(any(test, feature = "handoff-runtime"))]
                 if stop.as_ref().is_some_and(|t|t.stopped()){return;}
                 let _=tx.send((key,data,meta));
             };
-            #[cfg(not(test))]
+            #[cfg(not(any(test, feature = "handoff-runtime")))]
             let _=thread::Builder::new().name("metadata".into()).spawn(lookup);
-            #[cfg(test)]
+            #[cfg(any(test, feature = "handoff-runtime"))]
             if let Some(group)=self.trial_metadata_group.as_ref(){
                 let child_group=group.clone();
                 match group.spawn("metadata-trial",move |stop|{

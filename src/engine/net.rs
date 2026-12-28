@@ -46,29 +46,29 @@ pub(super) fn accept_idle(t: Option<(std::time::Instant, Transport)>) {
     IDLE.with(|c| *c.borrow_mut() = t);
 }
 // Optional test scope covers nested TLS dial tasks as well as the outer
-// writer/reader or metadata task. None is the normal runtime path.
-#[cfg(test)]
+// writer/reader or metadata task. None is the non-coordinated fallback.
+#[cfg(any(test, feature = "handoff-runtime"))]
 type TrialContext = (std::sync::Arc<super::teardown_trial::TaskGroup>, Option<super::teardown_trial::Cancel>);
-#[cfg(test)]
+#[cfg(any(test, feature = "handoff-runtime"))]
 thread_local! {
     static TRIAL_CONTEXT: std::cell::RefCell<Option<TrialContext>>=const {std::cell::RefCell::new(None)};
 }
-#[cfg(test)]
+#[cfg(any(test, feature = "handoff-runtime"))]
 pub(super) struct TrialScope(Option<TrialContext>);
-#[cfg(test)]
+#[cfg(any(test, feature = "handoff-runtime"))]
 impl Drop for TrialScope {
     fn drop(&mut self) { TRIAL_CONTEXT.with(|c|*c.borrow_mut()=self.0.take()); }
 }
-#[cfg(test)]
+#[cfg(any(test, feature = "handoff-runtime"))]
 pub(super) fn trial_scope(group:std::sync::Arc<super::teardown_trial::TaskGroup>,
                          cancel:Option<super::teardown_trial::Cancel>)->TrialScope {
     TrialScope(TRIAL_CONTEXT.with(|c|c.replace(Some((group,cancel)))))
 }
-#[cfg(test)]
+#[cfg(any(test, feature = "handoff-runtime"))]
 fn trial_group()->Option<std::sync::Arc<super::teardown_trial::TaskGroup>> {
     TRIAL_CONTEXT.with(|c|c.borrow().as_ref().map(|(g,_)|g.clone()))
 }
-#[cfg(test)]
+#[cfg(any(test, feature = "handoff-runtime"))]
 fn trial_cancelled()->bool {
     TRIAL_CONTEXT.with(|c|c.borrow().as_ref().and_then(|(_,s)|s.as_ref()).is_some_and(|s|s.stopped()))
 }
@@ -181,7 +181,7 @@ pub fn request_bound(
     mut written: impl FnMut(),
     attach: impl FnOnce(&TcpStream) -> Result<()>,
 ) -> Result<()> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "handoff-runtime"))]
     if trial_cancelled() { return Err("cancelled".into()); }
     #[cfg(test)]
     if url.contains("loungeIdToken=fixture")
@@ -210,7 +210,7 @@ pub fn request_bound(
         Some((_, c)) => c,
         None => open_tls(host, lounge)?,
     };
-    #[cfg(test)]
+    #[cfg(any(test, feature = "handoff-runtime"))]
     if trial_cancelled() { return Err("cancelled".into()); }
     attach(conn.get_ref())?;
     if stream {
@@ -229,7 +229,7 @@ pub fn request_bound(
     let mut receive = receive;
     let mut seen = false;
     let mut exchange = |conn: &mut Transport| -> Result<bool> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "handoff-runtime"))]
         if trial_cancelled() { return Err("cancelled".into()); }
         conn.write_all(req.as_bytes())?;
         written();
@@ -247,10 +247,10 @@ pub fn request_bound(
     // Retry only read-only calls on a closed idle socket, never next/previous.
     let keep = match first {
         Err(e) if warmed && !seen && is_query && !e.to_string().starts_with("HTTP ") => {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "handoff-runtime"))]
             if trial_cancelled() { return Err("cancelled".into()); }
             conn = open_tls(host, lounge)?;
-            #[cfg(test)]
+            #[cfg(any(test, feature = "handoff-runtime"))]
             if trial_cancelled() { return Err("cancelled".into()); }
             conn.write_all(req.as_bytes())?;
             let mut r = BufReader::new(&mut conn);
@@ -285,7 +285,7 @@ fn candidates(mut list: Vec<SocketAddr>, recent: Option<SocketAddr>) -> Vec<Sock
     selected
 }
 fn open_tls(host: &str, lounge: bool) -> Result<Transport> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "handoff-runtime"))]
     if trial_cancelled() { return Err("cancelled".into()); }
     static TLS: OnceLock<SslConnector> = OnceLock::new();
     if TLS.get().is_none() {
@@ -308,17 +308,17 @@ fn open_tls(host: &str, lounge: bool) -> Result<Transport> {
         .to_socket_addrs()
         .map(|v| v.collect())
         .unwrap_or_default();
-    #[cfg(test)]
+    #[cfg(any(test, feature = "handoff-runtime"))]
     if trial_cancelled() { return Err("cancelled".into()); }
     let addrs = candidates(list, cached);
     if !lounge {
         for addr in addrs {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "handoff-runtime"))]
             if trial_cancelled() { return Err("cancelled".into()); }
             if let Ok(sock) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) {
                 sock.set_read_timeout(Some(Duration::from_secs(5)))?;
                 sock.set_write_timeout(Some(Duration::from_secs(5)))?;
-                #[cfg(test)]
+                #[cfg(any(test, feature = "handoff-runtime"))]
                 if trial_cancelled() { return Err("cancelled".into()); }
                 return tls.connect(host, sock).map_err(|_| "TLS handshake".into());
             }
@@ -332,14 +332,14 @@ fn open_tls(host: &str, lounge: bool) -> Result<Transport> {
     let mut active = 0;
     let mut last = "connect";
     loop {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "handoff-runtime"))]
         if trial_cancelled() { return Err("cancelled".into()); }
         if active < 2 {
             if let Some(addr) = remaining.next() {
                 let tx = tx.clone();
                 let dial=move || {
                         let result = (|| {
-                            #[cfg(test)]
+                            #[cfg(any(test, feature = "handoff-runtime"))]
                             if trial_cancelled() { return Err("cancelled"); }
                             let socket =
                                 TcpStream::connect_timeout(&addr, Duration::from_millis(950))
@@ -350,16 +350,16 @@ fn open_tls(host: &str, lounge: bool) -> Result<Transport> {
                             socket
                                 .set_write_timeout(Some(Duration::from_millis(1900)))
                                 .map_err(|_| "timeout")?;
-                            #[cfg(test)]
+                            #[cfg(any(test, feature = "handoff-runtime"))]
                             if trial_cancelled() { return Err("cancelled"); }
                             tls.connect("www.youtube.com", socket)
                                 .map_err(|_| "TLS handshake")
                         })();
                         let _ = tx.send((addr, result));
                     };
-                #[cfg(not(test))]
+                #[cfg(not(any(test, feature = "handoff-runtime")))]
                 std::thread::Builder::new().name("lounge-tls".into()).spawn(dial)?;
-                #[cfg(test)]
+                #[cfg(any(test, feature = "handoff-runtime"))]
                 if let Some(group)=trial_group() {
                     let child_group=group.clone();
                     group.spawn("lounge-tls-trial",move |token| {

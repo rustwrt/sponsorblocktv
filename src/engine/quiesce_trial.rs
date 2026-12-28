@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Experimental synchronized admission/quiescence gate, compiled only in
-//! engine unit tests. No runtime endpoint, update selection, exec or FD work.
+//! Experimental synchronized admission/quiescence gate, compiled in engine tests
+//! and the trial runtime feature. No update RPC, exec or FD work.
 //! A worker parks at the Lounge boundary, not merely on a public status flag.
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -246,11 +246,11 @@ impl Drop for NetworkLease {
     }
 }
 
-/// Test-only context wired at the real Lounge attempt boundary. Prior
+/// Context wired at the actual Lounge attempt boundary. Prior
 /// session I/O workers in r4 are detached (reader close isn't a join).
 /// A latch therefore prevents readiness once ANY bind was attempted unless
 /// the separate retained-task trial proves actual drain, idle close, audio
-/// and fresh explicit offline. No normal runtime activation is enabled.
+/// and fresh explicit offline. No executable replacement is enabled.
 pub(super) struct Worker {
     gate: Arc<Coordinator>,
     id: u32,
