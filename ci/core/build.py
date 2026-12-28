@@ -710,18 +710,73 @@ def legacy_arm_trial_entry(entry):
     return trial
 
 
-def legacy_arm_runtime_probe(entry, wrapper, work, sysroot, built):
+def patch_fa526_builtins(rust_prefix):
+    # Pinned Rust source; ARMv4 non-Thumb returns cannot use BX.
+    # This is a runner-local research copy, never written to the toolchain cache.
+    p = rust_prefix / "lib/rustlib/src/rust/library/compiler-builtins/compiler-builtins/src/arm.rs"
+    raw = p.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != "78ee3a86f5197a4fe800ebc61601c4877433aecac66fecf45f0516834b64466d":
+        fail("unexpected pinned compiler-builtins ARM source; refuse patch")
+    if raw.count(b'"bx lr",') != 12:
+        fail("unexpected ARM return instruction count")
+    patched = raw.replace(b'"bx lr",', b'"mov pc, lr",')
+    p.write_bytes(patched)
+    print(f"FA526: patched 12 ARM return instructions, source sha256={hashlib.sha256(patched).hexdigest()}")
+
+
+def legacy_arm_cargo(cmd, env, target_dir):
+    # Ask Cargo for exact artifact paths rather than assuming its directory
+    # layout for a custom target JSON, which can differ by Rust version.
+    binaries = {}
+    builtins = set()
+    proc = subprocess.Popen([*cmd, "--message-format=json-render-diagnostics"],
+                            cwd=ROOT, env={**os.environ, **env},
+                            stdout=subprocess.PIPE, text=True)
+    for line in proc.stdout:
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            print(line.rstrip())
+            continue
+        if msg.get("reason") == "compiler-message":
+            print(msg.get("message", {}).get("rendered") or "")
+        if msg.get("reason") != "compiler-artifact":
+            continue
+        name = msg.get("target", {}).get("name")
+        if name in BINARIES and msg.get("executable"):
+            binaries[name] = Path(msg["executable"])
+        if name == "compiler_builtins":
+            builtins.update(Path(f) for f in msg.get("filenames", []) if f.endswith(".rlib"))
+    if proc.wait():
+        fail("legacy ARM cargo build failed")
+    if set(binaries) != set(BINARIES):
+        fail(f"missing Cargo binary receipts: {sorted(binaries)}")
+    # All three bin receipts must be from the same exact target output.
+    parents = {b.resolve().parent for b in binaries.values()}
+    if len(parents) != 1 or not all(b.is_file() and b.resolve().is_relative_to(target_dir.resolve()) for b in binaries.values()):
+        fail("unexpected Cargo binary locations")
+    built = next(iter(parents))
+    # Rust may place intermediate rlibs outside release/deps. If Cargo did
+    # not expose build-std artifacts, look only inside this target namespace.
+    if not builtins:
+        builtins = set(built.rglob("libcompiler_builtins-*.rlib"))
+    builtins = {x.resolve() for x in builtins if x.is_file() and x.resolve().is_relative_to(built)}
+    if len(builtins) != 1:
+        print("compiler-builtins candidates in trial target:", list(target_dir.rglob("*compiler_builtins*"))[:30])
+        fail(f"expected one exact target compiler_builtins archive, got {sorted(builtins)}")
+    print("Cargo target receipts:", {k:str(v) for k,v in binaries.items()}, "builtins", next(iter(builtins)))
+    return built, next(iter(builtins))
+
+
+def legacy_arm_runtime_probe(entry, wrapper, work, sysroot, builtins):
     """Use exactly the musl CRT and Rust-built compiler runtime, not GCC SDK."""
     probe = work / "legacy-arm-runtime-probe"
-    deps = sorted((built / "deps").glob("libcompiler_builtins-*.rlib"))
-    if len(deps) != 1:
-        fail(f"expected one exact target compiler_builtins archive, got {deps}")
     libs = sysroot / "usr/lib"
     run([str(wrapper), "-O2", "-static", "-nostdlib", "-pthread",
          str(libs / "crt1.o"), str(libs / "crti.o"), str(libs / "crtbegin.o"),
          str(ROOT / "ci/core/legacy_arm_runtime_probe.c"),
          "-Wl,--start-group", str(libs / "libatomic.a"),
-         str(libs / "libc.a"), str(deps[0]), str(libs / "libunwind.a"),
+         str(libs / "libc.a"), str(builtins), str(libs / "libunwind.a"),
          "-Wl,--end-group", str(libs / "crtend.o"), str(libs / "crtn.o"),
          "-o", str(probe)])
     verify_elf(entry, probe)
@@ -754,6 +809,8 @@ def build(arch, output, do_smoke, deferred_trial=False):
             fail("legacy ARM trial requires QEMU smoke")
         entry = legacy_arm_trial_entry(entry)
     rust_prefix, llvm_prefix, src_dir = setup_toolchain()
+    if deferred_trial and arch == "arm_fa526":
+        patch_fa526_builtins(rust_prefix)
     sysroot = Path(os.environ.get(
         "SBTV_SYSROOT_DIR", cache_dir() / f"sysroot-{arch}"))
     build_sysroot(entry, llvm_prefix, src_dir, sysroot)
@@ -807,14 +864,16 @@ def build(arch, output, do_smoke, deferred_trial=False):
     cargo = str(rust_prefix / "bin/cargo")
     run([cargo, "fetch", "--locked"], env=env, cwd=ROOT)
     target_dir = Path(os.environ.get("SBTV_TARGET_DIR", ROOT / "target"))
-    run([cargo, "build", "--release", "--locked",
-         "--features", "discovery", "--bins",
-         "-Z", "build-std=std,panic_abort", "-Z", "json-target-spec",
-         "--target", target_arg, "--target-dir", str(target_dir)],
-        env=env, cwd=ROOT)
-    built = target_dir / stem / "release"
+    cmd = [cargo, "build", "--release", "--locked",
+           "--features", "discovery", "--bins",
+           "-Z", "build-std=std,panic_abort", "-Z", "json-target-spec",
+           "--target", target_arg, "--target-dir", str(target_dir)]
     if deferred_trial:
-        legacy_arm_runtime_probe(entry, wrapper, work, sysroot, built)
+        built, builtins = legacy_arm_cargo(cmd, env, target_dir)
+        legacy_arm_runtime_probe(entry, wrapper, work, sysroot, builtins)
+    else:
+        run(cmd, env=env, cwd=ROOT)
+        built = target_dir / stem / "release"
     output = Path(output)
     shutil.rmtree(output, ignore_errors=True)
     output.mkdir(parents=True)

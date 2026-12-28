@@ -1,4 +1,5 @@
 import unittest
+import json
 from pathlib import Path
 import tempfile
 from unittest.mock import patch
@@ -34,12 +35,43 @@ class LegacyArmTrialTests(unittest.TestCase):
                 qemu.return_value.stdout="PASS"
                 qemu.return_value.stderr=""
                 e=build.legacy_arm_trial_entry(next(t for t in build.matrix()["targets"] if t["arch"]=="arm_fa526"))
-                build.legacy_arm_runtime_probe(e,root/"cc",root,root/"sysroot",built)
+                build.legacy_arm_runtime_probe(e,root/"cc",root,root/"sysroot",archive)
                 argv=cmd.call_args.args[0]
                 self.assertIn("-nostdlib",argv)
                 self.assertIn(str(archive),argv)
                 self.assertNotIn("-lgcc",argv)
                 self.assertEqual(qemu.call_count,3)
+
+    def test_cargo_uses_actual_target_receipts(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)
+            built=root/"custom-target-hash"/"release"
+            (built/"deps").mkdir(parents=True)
+            archive=built/"deps"/"libcompiler_builtins-fixture.rlib"
+            archive.touch()
+            lines=[]
+            for name in build.BINARIES:
+                executable=built/name
+                executable.touch()
+                lines.append(json.dumps({"reason":"compiler-artifact","target":{"name":name},"executable":str(executable)}))
+            lines.append(json.dumps({"reason":"compiler-artifact","target":{"name":"compiler_builtins"},"filenames":[str(archive)]}))
+            with patch("build.subprocess.Popen") as popen:
+                proc=popen.return_value
+                proc.stdout=lines
+                proc.wait.return_value=0
+                actual,lib=build.legacy_arm_cargo(["cargo","build"],{},root)
+            self.assertEqual(actual,built.resolve())
+            self.assertEqual(lib,archive.resolve())
+
+    def test_fa526_patch_rejects_unpinned_source(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)
+            p=root/"lib/rustlib/src/rust/library/compiler-builtins/compiler-builtins/src/arm.rs"
+            p.parent.mkdir(parents=True)
+            p.write_bytes(b'"bx lr",')
+            with self.assertRaises(SystemExit):
+                build.patch_fa526_builtins(root)
+            self.assertEqual(p.read_bytes(),b'"bx lr",')
 
     def test_deferred_default_fails_before_toolchain(self):
         with self.assertRaises(SystemExit):
