@@ -768,7 +768,7 @@ def legacy_arm_cargo(cmd, env, target_dir):
     return built, next(iter(builtins))
 
 
-def legacy_arm_runtime_probe(entry, wrapper, work, sysroot, builtins):
+def legacy_arm_runtime_probe(entry, wrapper, work, sysroot, builtins, built=None):
     """Use exactly the musl CRT and Rust-built compiler runtime, not GCC SDK."""
     probe = work / "legacy-arm-runtime-probe"
     libs = sysroot / "usr/lib"
@@ -790,6 +790,37 @@ def legacy_arm_runtime_probe(entry, wrapper, work, sysroot, builtins):
             trace = subprocess.run([qemu["bin"], "-strace", *cmd[1:]],
                                    capture_output=True, text=True, timeout=30)
             print("strace tail:\n" + "\n".join(trace.stderr.splitlines()[-40:]))
+            # A signal before any clock syscall is a startup failure, not
+            # proof of a clock ABI defect. Preserve symbol and instruction
+            # evidence and test the actual Rust binaries independently; still
+            # fail the qualification gate regardless of diagnostic results.
+            if mode == "clock":
+                evidence = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "legacy-arm-evidence"
+                evidence.mkdir(parents=True, exist_ok=True)
+                with (evidence / "probe-elf.txt").open("w") as fp:
+                    subprocess.run(["readelf", "-aW", str(probe)], stdout=fp, stderr=subprocess.STDOUT, timeout=30)
+                trace_path = evidence / "probe-startup-instructions.txt"
+                try:
+                    subprocess.run([qemu["bin"], "-d", "in_asm,cpu", "-D", str(trace_path), *cmd[1:]],
+                                   capture_output=True, text=True, timeout=10)
+                except subprocess.TimeoutExpired:
+                    print("startup instruction trace timed out")
+                if trace_path.is_file():
+                    with trace_path.open("rb") as fp:
+                        fp.seek(max(0, trace_path.stat().st_size - 16000))
+                        print("startup instruction trace tail:\n" + fp.read().decode(errors="replace"))
+                if built is not None:
+                    for name, args in (("sponsorblocktvctl", ["--json", "core-info"]),
+                                       ("sponsorblocktv-engine", ["core-info"]),
+                                       ("sponsorblocktv-cast-bridge", ["core-info"])):
+                        binary = built / name
+                        verify_elf(entry, binary)
+                        try:
+                            actual = subprocess.run([qemu["bin"], "-strace", "-cpu", qemu["cpu"], str(binary), *args],
+                                                    capture_output=True, text=True, timeout=30)
+                            print(f"independent Rust diagnostic {name}: rc={actual.returncode} out={actual.stdout[:500]} trace={actual.stderr[-2000:]}")
+                        except subprocess.TimeoutExpired:
+                            print(f"independent Rust diagnostic {name}: timeout")
             fail(f"legacy ARM {mode} probe failed")
 
 
@@ -870,7 +901,7 @@ def build(arch, output, do_smoke, deferred_trial=False):
            "--target", target_arg, "--target-dir", str(target_dir)]
     if deferred_trial:
         built, builtins = legacy_arm_cargo(cmd, env, target_dir)
-        legacy_arm_runtime_probe(entry, wrapper, work, sysroot, builtins)
+        legacy_arm_runtime_probe(entry, wrapper, work, sysroot, builtins, built)
     else:
         run(cmd, env=env, cwd=ROOT)
         built = target_dir / stem / "release"
