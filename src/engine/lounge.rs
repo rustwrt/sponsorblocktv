@@ -1192,7 +1192,7 @@ fn reader_shutdown_interrupts_idle_stream() -> Result<()> {
     peer.set_read_timeout(Some(Duration::from_secs(1)))?;
     let ctl = Arc::new(ReadControl::default());
     ctl.attach(&sock)?;
-    drop(Reader(ctl.clone()));
+    drop(Reader { control: ctl.clone(), trial_cancel: None });
     assert_eq!(peer.read(&mut [0; 1])?, 0);
     assert!(ctl.attach(&sock).is_err());
     Ok(())
