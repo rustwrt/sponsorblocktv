@@ -14,6 +14,7 @@ mod ipc_socket;
 mod lounge;
 mod net;
 mod player;
+mod statistics;
 use net::Result;
 use serde_json::{json, Value};
 use std::{
@@ -162,6 +163,7 @@ struct Device {
 pub fn normalize_connection(s: &mut Value) {
     if s["connection"] != "connected" {
         s["connection"] = json!("disconnected");
+        for k in ["ad_dispatch_ms","ad_mute_ms","ad_restore_ms","ad_mute_eligible_ms","ad_mute_attempts","ad_mute_reason","ad_mute_blocked_count","ad_skip_confirm_ms","seek_confirm_ms","command_confirm_ms","segment_fetch_status","segment_fetch_ms"]{s[k]=Value::Null;}
         if !matches!(s["connection_reason"].as_str(), Some("offline" | "auth_error" | "network_error")) {
             s["connection_reason"] = Value::Null;
         }
@@ -181,7 +183,7 @@ fn rpc(devices: &[Device], mut req: Value, server: &mut ipc_v1::Server) -> Resul
     } else { None };
     if req["method"] == "status" {
         return Ok(
-            json!({"devices":devices.iter().map(|d|{let mut snapshot=d.state.lock().unwrap().clone();if let Some(o)=snapshot.as_object_mut(){o.remove("_command_ticket");}normalize_connection(&mut snapshot);snapshot}).collect::<Vec<_>>() }),
+            json!({"devices":devices.iter().map(|d|{let mut snapshot=d.state.lock().unwrap().clone();if let Some(o)=snapshot.as_object_mut(){o.remove("_command_ticket");}normalize_connection(&mut snapshot);snapshot}).collect::<Vec<_>>(),"resources":server.resource_snapshot() }),
         );
     }
     for d in devices {
@@ -216,6 +218,8 @@ fn rpc(devices: &[Device], mut req: Value, server: &mut ipc_v1::Server) -> Resul
         d.tx.try_send(req).map_err(|_| "busy")?;
         server.clear_active(&s);
         s["_command_ticket"]=json!(ticket);
+        s["command_confirm_ms"]=Value::Null;
+        if matches!(action.as_str(),Some("seek"|"back10"|"forward10"|"skip_segment")){s["seek_confirm_ms"]=Value::Null;}
         s["command_action"] = action;
         s["command_status"] = json!("pending");
         s["command_pending"] = json!(true);

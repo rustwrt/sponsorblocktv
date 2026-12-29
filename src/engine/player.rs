@@ -180,6 +180,15 @@ pub fn command(s: &Value, r: &Value) -> Result<(String, Value)> {
     };
     Ok((cmd.into(), args))
 }
+// HTTP 404/no matching video is empty; malformed response is a failed
+// lookup, not a successful empty segment set.
+fn segment_items<'a>(data:&'a Value,id:&str)->Result<Option<&'a Vec<Value>>>{
+    let rows=data.as_array().ok_or("invalid segment response")?;
+    match rows.iter().find(|x|x["videoID"]==id){
+        Some(row)=>Ok(Some(row["segments"].as_array().ok_or("invalid segment response")?)),
+        None=>Ok(None)
+    }
+}
 fn segments(cfg: &Value, id: &str, cats: &str, minimum: f64) -> Result<Value> {
     let base = text(&cfg["sponsorblock_api_url"]).trim_end_matches('/');
     let hash = openssl::sha::sha256(id.as_bytes())
@@ -205,11 +214,7 @@ fn segments(cfg: &Value, id: &str, cats: &str, minimum: f64) -> Result<Value> {
         v => v?,
     };
     let mut list = vec![];
-    if let Some(items) = data
-        .as_array()
-        .and_then(|a| a.iter().find(|x| x["videoID"] == id))
-        .and_then(|x| x["segments"].as_array())
-    {
+    if let Some(items) = segment_items(&data,id)? {
         for seg in items.iter().take(1024) {
             if !cats.split(',').any(|c| seg["category"] == c)
                 || (!seg["actionType"].is_null() && seg["actionType"] != "skip")
@@ -271,6 +276,7 @@ struct Ad {
     epoch_started: Instant,
     sample_at: Instant,
     skip_sent_at: Option<Instant>,
+    skip_measure_at: Option<Instant>,
     main_video_id: String,
     block_reason: &'static str,
     pos: f64,
@@ -288,9 +294,12 @@ pub struct Player {
     unmute_sent: Option<Instant>,
     ad_started: Option<Instant>,
     stats_visible: Option<bool>,
+    stats_day: Option<i64>,
+    stats_dirty: bool,
+    stats_retry: Instant,
     stats_path: PathBuf,
-    stats: Value,
-    session: Value,
+    stats: Option<statistics::Store>,
+    session: statistics::Counts,
     ad: Option<Ad>,
     owned: bool,
     // Volume sample our mute was dispatched at; an unexpected change
@@ -321,9 +330,14 @@ pub struct Player {
     pending_video: String,
     nav: Value,
     pending: Option<(Value, Value, Value, Instant)>,
+    command_measure_valid: bool,
     manual_deadline: Option<Instant>,
     seek: Option<(f64, f64, Instant)>,
-    lookup: Option<mpsc::Receiver<(String, Value, Value)>>,
+    seek_measure_at: Option<Instant>,
+    lookup: Option<mpsc::Receiver<(u64,String,Value,Value,&'static str,Option<u64>)>>,
+    lookup_generation:u64,
+    lookup_request_generation:u64,
+    lookup_diag_key:String,
     #[cfg(any(test, feature = "handoff-runtime"))]
     trial_metadata_group: Option<Arc<super::teardown_trial::TaskGroup>>,
     #[cfg(any(test, feature = "handoff-runtime"))]
@@ -337,11 +351,7 @@ pub struct Player {
 }
 impl Player {
     pub fn new(state: State, path: PathBuf, cfg: Value, offset: f64) -> Result<Self> {
-        let stats = if path.exists() {
-            read(&path)?
-        } else {
-            json!({"skips":0,"milliseconds":0,"ad_skips":0,"ad_milliseconds":0,"ad_mutes":0})
-        };
+        let stats=statistics::Store::read(&path).map_err(|_|eprintln!("Unable to read statistics; preserving file")).ok();
         let now = Instant::now();
         Ok(Self {
             debug: Default::default(),
@@ -354,9 +364,12 @@ impl Player {
             unmute_sent: None,
             ad_started: None,
             stats_visible: None,
+            stats_day: None,
+            stats_dirty: false,
+            stats_retry: now,
             stats_path: path,
             stats,
-            session: json!({}),
+            session: Default::default(),
             ad: None,
             owned: false,
             owned_volume: None,
@@ -380,9 +393,14 @@ impl Player {
             pending_video: String::new(),
             nav: json!({}),
             pending: None,
+            command_measure_valid: false,
             manual_deadline: None,
             seek: None,
+            seek_measure_at: None,
             lookup: None,
+            lookup_generation:0,
+            lookup_request_generation:0,
+            lookup_diag_key:String::new(),
             #[cfg(any(test, feature = "handoff-runtime"))] trial_metadata_group: None,
             #[cfg(any(test, feature = "handoff-runtime"))] trial_metadata_task: None,
             #[cfg(any(test, feature = "handoff-runtime"))] trial_audio_unresolved: false,
@@ -400,6 +418,7 @@ impl Player {
     /// from the public 'disconnected' value or mutate pending ownership.
     #[cfg(any(test, feature = "handoff-runtime"))]
     pub(super) fn handoff_trial_clean(&self) -> bool {
+        if self.stats_dirty {return false;}
         if self.trial_metadata_task.as_ref().is_some_and(|t|!t.joined()) {return false;}
         if self.trial_audio_unresolved {
             let proven=self.trial_unmuted_serial.is_some_and(|serial|
@@ -555,7 +574,14 @@ impl Player {
     /// value at once, keeping the sanitized reason separate. Playback
     /// and Auto Mute ownership are cleared by `reset`, not here, so a
     /// bounded mute-restore window survives a reconnect.
+    pub fn invalidate_command_timing(&mut self){
+        self.seek_measure_at=None;self.command_measure_valid=false;
+        if let Some(a)=self.ad.as_mut(){a.skip_measure_at=None;}
+        let mut s=self.state.lock().unwrap();
+        for k in ["seek_confirm_ms","ad_skip_confirm_ms","command_confirm_ms"]{s[k]=Value::Null;}
+    }
     pub fn disconnect(&mut self, reason: &str) {
+        self.invalidate_command_timing();
         let mut s = self.state.lock().unwrap();
         s["connection"] = json!("disconnected");
         s["connection_reason"] = json!(reason);
@@ -576,6 +602,9 @@ impl Player {
     /// can explain the disconnect; `retry_in_ms` 0 means an attempt
     /// is due now. Auto Mute ownership handling is unchanged.
     pub fn reset(&mut self) {
+        self.invalidate_command_timing();
+        self.lookup_generation=self.lookup_generation.wrapping_add(1);
+        self.lookup_diag_key.clear();
         // Reader/session replacement clears any debug capture.
         if let Ok(mut c) = self.debug.lock() {
             c.invalidate();
@@ -605,7 +634,7 @@ impl Player {
         self.expire_restore();
         self.pending = None;
         self.ad = None;
-        self.seek = None;
+        self.seek = None; self.seek_measure_at=None;
         self.manual_deadline = None;
         self.pending_video.clear();
         self.nav = json!({});
@@ -632,31 +661,42 @@ impl Player {
             s["retry_count"] = json!(0);
         }
         s["retry_in_ms"] = json!(0);
+        s["segment_fetch_status"]=Value::Null;s["segment_fetch_ms"]=Value::Null;
         for (k,v) in json!({"duration":0,"position":0,"ad_duration":0,"ad_position":0,"ad_skip_at":null,"ad_skip_in":null,"ad_skip_estimated":false,"ad_skippable":null,"up_next":"","autoplay":null,"quality":null,"muted":false,"connection":"disconnected","ad_active":false,"ad_can_skip":false,"ad_skip_pending":false,"command_pending":false,"position_known":false,"video_id":"","title":"","author":"","has_next":false,"has_previous":false,"queue_complete":false,"queue":null,"playback":-2,"volume":-1,"mute_known":false,"segments":[],"speed":1,"auto_seek_pending":false,"controllers":[],"controller_count":null}).as_object().unwrap(){s[k]=v.clone();}
     }
-    fn record(&mut self, s: &mut Value, kind: &str, seconds: f64) {
-        if s["policy_overrides"]["statistics"] != "1" {
-            return;
+    fn flush_statistics(&mut self) {
+        if !self.stats_dirty {return;}
+        self.stats_retry=Instant::now();
+        if let Some(stats)=&self.stats {
+            if save(&self.stats_path,&stats.value()).is_ok(){self.stats_dirty=false;}
+            else{eprintln!("Unable to save statistics");}
         }
-        for totals in [&mut self.stats, &mut self.session] {
-            totals[kind] = json!(totals[kind].as_u64().unwrap_or(0) + 1);
-            let field = if kind == "skips" {
-                "milliseconds"
-            } else {
-                "ad_milliseconds"
-            };
-            totals[field] =
-                json!(totals[field].as_u64().unwrap_or(0) + (seconds.max(0.) * 1000.) as u64);
-        }
-        self.stats_visible = None;
-        if save(&self.stats_path, &self.stats).is_err() {
-            eprintln!("Unable to save statistics")
-        }
+    }
+    fn record(&mut self,s:&mut Value,kind:&str,seconds:f64){
+        if s["policy_overrides"]["statistics"]!="1" {return;}
+        let Some(delta)=statistics::Counts::event(kind,seconds)else{return;};
+        self.session.add(delta);
+        if let Some(stats)=self.stats.as_mut(){if stats.record(delta,statistics::utc_day()){self.stats_dirty=true;}}
+        self.stats_visible=None;self.flush_statistics();
+    }
+    pub(super) fn refresh_statistics(&mut self){
+        let state=self.state.clone();let mut s=state.lock().unwrap();
+        let visible=s["policy_overrides"]["statistics"]=="1";
+        let day=statistics::utc_day();
+        if visible&&self.stats_dirty&&self.stats_retry.elapsed()>=Duration::from_secs(30){self.flush_statistics();}
+        if self.stats_visible==Some(visible)&&self.stats_day==day{return;}
+        self.stats_visible=Some(visible);self.stats_day=day;
+        if visible{
+            s["segment_stats"]=self.session.public();
+            s["lifetime_stats"]=self.stats.as_ref().map(|v|v.total().public()).unwrap_or(Value::Null);
+            s["period_stats"]=self.stats.as_ref().map(|v|v.periods(day)).unwrap_or(Value::Null);
+        }else{s["segment_stats"]=Value::Null;s["lifetime_stats"]=Value::Null;s["period_stats"]=Value::Null;}
     }
     fn finish_ad(&mut self, s: &mut Value, skipped: bool) {
         self.restore = None;
         if let Some(a) = self.ad.take() {
             if skipped && a.attempts > 0 {
+                if let Some(at)=a.skip_measure_at.filter(|t|t.elapsed()<Duration::from_secs(7)){s["ad_skip_confirm_ms"]=json!(at.elapsed().as_millis() as u64);}
                 self.record(
                     s,
                     "ad_skips",
@@ -763,6 +803,7 @@ impl Player {
                     .filter(|v| *v >= 0.)
                     .map(|v| (v * 1000.).round() as u64));
                 s["ad_mute_ms"] = Value::Null;
+                s["ad_skip_confirm_ms"]=Value::Null;
                 s["ad_dispatch_ms"] = Value::Null;
                 s["ad_mute_attempts"] = json!(0);
                 s["ad_mute_reason"] = json!("eligible");
@@ -779,6 +820,7 @@ impl Player {
                     epoch_started: Instant::now(),
                     sample_at: Instant::now(),
                     skip_sent_at: None,
+                    skip_measure_at: None,
                     main_video_id: text(&s["video_id"]).into(),
                     block_reason: "eligible",
                     pos: 0.,
@@ -828,7 +870,7 @@ impl Player {
             s["ad_active"] = json!(true);
             s["playback"] = json!(1081);
             s["position_known"] = json!(false);
-            self.seek = None;
+            self.seek = None; self.seek_measure_at=None;
             return;
         }
         match name {
@@ -866,14 +908,18 @@ impl Player {
                     s["seek_end"] = json!(0);
                     s["seek_start"] = json!(0);
                     self.pos = 0.;
-                    self.seek = None;
+                    self.seek = None; self.seek_measure_at=None;
                     for (k, key) in [("has_next", "hasNext"), ("has_previous", "hasPrevious")] {
                         s[k] =
                             json!(self.pending_video == id && flag(&self.nav[key]) == Some(true));
                     }
                     self.pending_video.clear();
                     self.nav = json!({});
-                    self.lookup_key.clear();
+                    self.lookup_key.clear();self.lookup_diag_key.clear();
+                    self.lookup_generation=self.lookup_generation.wrapping_add(1);
+                    s["segment_fetch_status"]=Value::Null;s["segment_fetch_ms"]=Value::Null;
+                    s["seek_confirm_ms"]=Value::Null;s["ad_skip_confirm_ms"]=Value::Null;s["command_confirm_ms"]=Value::Null;
+                    if !self.pending.as_ref().is_some_and(|(r,_,_,_)|matches!(text(&r["action"]),"next"|"previous"|"play_video")){self.command_measure_valid=false;}
                 }
                 if let Some(pos) = num(&d["currentTime"]) {
                     if let Some((from, to, at)) = self.seek {
@@ -881,8 +927,9 @@ impl Player {
                             && pos <= to + 3.
                             && from + at.elapsed().as_secs_f64() < to - 0.5
                         {
+                            if let Some(at)=self.seek_measure_at.take().filter(|t|t.elapsed()<Duration::from_secs(5)){s["seek_confirm_ms"]=json!(at.elapsed().as_millis() as u64);}
                             self.record(&mut s, "skips", to - from);
-                            self.seek = None;
+                            self.seek = None; self.seek_measure_at=None;
                         }
                     }
                     self.pos = pos;
@@ -1138,6 +1185,11 @@ impl Player {
         s["ad_mute_reason"] = json!(reason);
     }
     pub fn auto_command_failed(&mut self, cmd: &str) {
+        if cmd=="auto" {
+            self.seek_measure_at=None;
+            if let Some(a)=self.ad.as_mut(){a.skip_measure_at=None;}
+            return;
+        }
         if cmd != "setVolume" {
             return;
         }
@@ -1173,12 +1225,16 @@ impl Player {
                         a.attempts = a.attempts.saturating_add(1);
                         a.at = Instant::now();
                         a.skip_sent_at = Some(Instant::now());
+                        a.skip_measure_at=a.skip_sent_at;s["ad_skip_confirm_ms"]=Value::Null;
                         s["ad_skip_pending"] = json!(true)
                     }
                 }
                 if cmd.0 == "seekTo" {
-                    self.seek = None
+                    self.seek = None; self.seek_measure_at=None;
                 }
+                self.command_measure_valid=true;
+                s["command_confirm_ms"]=Value::Null;
+                if cmd.0=="seekTo"{s["seek_confirm_ms"]=Value::Null;}
                 self.pending = Some((r, cmd.1.clone(), s["video_id"].clone(), Instant::now()));
                 return Some(cmd);
             }
@@ -1200,6 +1256,10 @@ impl Player {
         {
             return;
         }
+        if !ok && self.pending.as_ref().is_some_and(|(r,_,_,_)|r["action"]=="skip_ad"){
+            if let Some(a)=self.ad.as_mut(){a.skip_measure_at=None;}
+        }
+        self.command_measure_valid=false;
         self.pending = None;
         let mut s = self.state.lock().unwrap();
         s["command_pending"] = json!(false);
@@ -1250,6 +1310,11 @@ impl Player {
             _ => false,
         };
         if confirmed || at.elapsed().as_secs() >= 7 {
+            if confirmed&&self.command_measure_valid&&at.elapsed()<Duration::from_secs(7){
+                let ms=at.elapsed().as_millis() as u64;s["command_confirm_ms"]=json!(ms);
+                if matches!(text(&r["action"]),"seek"|"back10"|"forward10"|"skip_segment"){s["seek_confirm_ms"]=json!(ms);}
+            }
+            self.command_measure_valid=false;
             s["command_status"] = json!(if confirmed { "sent" } else { "unconfirmed" });
             s["command_pending"] = json!(false);
             self.pending = None;
@@ -1287,31 +1352,9 @@ impl Player {
             self.confirm("", &Value::Null)
         }
 
+        self.refresh_statistics();
         let state = self.state.clone();
         let mut s = state.lock().unwrap();
-        let visible = s["policy_overrides"]["statistics"] == "1";
-        if self.stats_visible != Some(visible) {
-            self.stats_visible = Some(visible);
-            for (key, v) in [
-                ("segment_stats", &self.session),
-                ("lifetime_stats", &self.stats),
-            ] {
-                if s["policy_overrides"]["statistics"] != "1" {
-                    s[key] = Value::Null;
-                    continue;
-                }
-                let mut out = json!({});
-                for k in ["skips", "ad_skips", "ad_mutes"] {
-                    out[k] = json!(v[k].as_u64().unwrap_or(0))
-                }
-                let secs = num(&v["milliseconds"]).unwrap_or(0.) / 1000.;
-                let ads = num(&v["ad_milliseconds"]).unwrap_or(0.) / 1000.;
-                out["seconds"] = json!(secs);
-                out["ad_seconds"] = json!(ads);
-                out["total_seconds"] = json!(secs + ads);
-                s[key] = out;
-            }
-        }
         if s["connection"] != "connected" {
             return None;
         }
@@ -1361,7 +1404,7 @@ impl Player {
             .seek
             .is_some_and(|(_, _, t)| t.elapsed().as_secs() >= 5)
         {
-            self.seek = None
+            self.seek = None; self.seek_measure_at=None;
         }
         s["auto_seek_pending"] = json!(self.seek.is_some());
         // A navigation acknowledgement may arrive after a short pre-roll.
@@ -1468,6 +1511,7 @@ impl Player {
                 a.attempts += 1;
                 a.at = Instant::now();
                 a.skip_sent_at = Some(Instant::now());
+                        a.skip_measure_at=a.skip_sent_at;s["ad_skip_confirm_ms"]=Value::Null;
                 if s["ad_skip_dispatch_ms"].is_null() {
                     s["ad_skip_dispatch_ms"] =
                         json!(self.ad_started.map(|t| t.elapsed().as_millis() as u64));
@@ -1638,13 +1682,21 @@ impl Player {
         }
         let autoplay = p["auto_play"] == "1";
         let fetch = p["skip_sponsorblock"] == "1";
-        let id = text(&s["video_id"]);
-        if !video(id) {
+        let id = text(&s["video_id"]).to_owned();
+        if !video(&id) {
+            self.lookup_diag_key.clear();
+            s["segment_fetch_status"]=Value::Null;s["segment_fetch_ms"]=Value::Null;
             return None;
         }
-        let cats = text(&p["skip_categories"]);
+        let cats = text(&p["skip_categories"]).to_owned();
         let minimum = num(&p["minimum_skip_length"]).unwrap_or(1.);
         let key = format!("{id}:{cats}:{minimum}:{}", p["skip_sponsorblock"]);
+        if self.lookup_diag_key!=key {
+            self.lookup_diag_key=key.clone();
+            self.lookup_generation=self.lookup_generation.wrapping_add(1);
+            s["segment_fetch_status"]=if !fetch||cats=="none"{json!("disabled")}else{Value::Null};
+            s["segment_fetch_ms"]=Value::Null;
+        }
         #[cfg(any(test, feature = "handoff-runtime"))]
         if self.trial_metadata_task.as_ref().is_some_and(|t|t.joined()) {self.trial_metadata_task=None;}
         #[cfg(any(test, feature = "handoff-runtime"))]
@@ -1652,8 +1704,8 @@ impl Player {
         #[cfg(not(any(test, feature = "handoff-runtime")))]
         let metadata_ready=true;
         if self.lookup_key != key && self.lookup.is_none() && metadata_ready && Instant::now() >= self.retry {
-            let id = id.to_owned();
-            let cats = cats.to_owned();
+            let id = id.clone();
+            let cats = cats.clone();
             s["segments"] = json!([]);
 
             let (tx, rx) = mpsc::channel();
@@ -1661,11 +1713,22 @@ impl Player {
             self.lookup_key = key.clone();
             let cfg = self.cfg.clone();
             let fetch = fetch && cats != "none";
+            let generation=self.lookup_generation;
+            self.lookup_request_generation=generation;
+            s["segment_fetch_status"]=json!(if fetch{"pending"}else{"disabled"});
+            s["segment_fetch_ms"]=Value::Null;
             let key = key.clone();
             let lookup=move |#[cfg(any(test, feature = "handoff-runtime"))] stop:Option<super::teardown_trial::Cancel>|{
                 #[cfg(any(test, feature = "handoff-runtime"))]
                 if stop.as_ref().is_some_and(|t|t.stopped()){return;}
-                let mut data=if fetch{segments(&cfg,&id,&cats,minimum).unwrap_or_default()}else{json!([])};
+                let (mut data,status,ms)=if fetch{
+                    let at=Instant::now();let result=segments(&cfg,&id,&cats,minimum);
+                    let ms=Some(at.elapsed().as_millis() as u64);
+                    match result{
+                        Ok(v)=>{let status=if v.as_array().is_some_and(|a|a.is_empty()){"empty"}else if v.is_array(){"ready"}else{"failed"};(v,status,ms)},
+                        Err(_)=>(Value::Null,"failed",ms)
+                    }
+                }else{(json!([]),"disabled",None)};
                 #[cfg(any(test, feature = "handoff-runtime"))]
                 if stop.as_ref().is_some_and(|t|t.stopped()){return;}
                 if let Some(list)=cfg["channel_whitelist"].as_array().filter(|v|!v.is_empty()){
@@ -1677,7 +1740,7 @@ impl Player {
                 let meta=net::json(&format!("https://www.youtube.com/oembed?url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3D{id}&format=json"),None).unwrap_or_default();
                 #[cfg(any(test, feature = "handoff-runtime"))]
                 if stop.as_ref().is_some_and(|t|t.stopped()){return;}
-                let _=tx.send((key,data,meta));
+                let _=tx.send((generation,key,data,meta,status,ms));
             };
             #[cfg(not(any(test, feature = "handoff-runtime")))]
             let _=thread::Builder::new().name("metadata".into()).spawn(lookup);
@@ -1697,9 +1760,10 @@ impl Player {
         }
         if let Some(rx) = &self.lookup {
             match rx.try_recv() {
-                Ok((k, list, meta)) => {
+                Ok((g,k,list,meta,status,ms)) => {
                     self.lookup = None;
-                    if k == key {
+                    if g==self.lookup_generation && k == key {
+                        s["segment_fetch_status"]=json!(status);s["segment_fetch_ms"]=json!(ms);
                         s["title"] = meta["title"].clone();
                         s["author"] = meta["author_name"].clone();
                         if list.is_array() {
@@ -1709,10 +1773,15 @@ impl Player {
                             self.lookup_key.clear();
                             self.retry = Instant::now() + Duration::from_secs(30)
                         }
+                    }else{
+                        self.lookup_key.clear();
                     }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.lookup = None;
+                    if self.lookup_key==key&&self.lookup_request_generation==self.lookup_generation&&fetch&&cats!="none"{
+                        s["segment_fetch_status"]=json!("failed");s["segment_fetch_ms"]=Value::Null;
+                    }
                     self.lookup_key.clear();
                     self.retry = Instant::now() + Duration::from_secs(30)
                 }
@@ -1737,6 +1806,7 @@ impl Player {
                     && end <= num(&s["duration"]).unwrap_or(0.) + 0.5
                 {
                     self.seek = Some((pos, end, Instant::now()));
+                    self.seek_measure_at=self.seek.map(|(_,_,t)|t);s["seek_confirm_ms"]=Value::Null;
                     s["auto_seek_pending"] = json!(true);
                     return Some(("seekTo".into(), json!({"newTime":end})));
                 }
@@ -1827,7 +1897,7 @@ mod tests {
             started.send(()).unwrap();
             wait.recv().unwrap();
             assert!(stop.stopped());
-            assert!(tx.send(("stale".into(),json!([]),json!({}))).is_err());
+            assert!(tx.send((0,"stale".into(),json!([]),json!({}),"empty",Some(0))).is_err());
         }).unwrap();
         p.trial_metadata_task=Some(token.clone());
         seen.recv_timeout(Duration::from_secs(1)).unwrap();
@@ -2062,6 +2132,53 @@ mod tests {
         p.reset();
         assert!(command(&p.state.lock().unwrap(), &json!({"action":"next"})).is_err())
     }
+    #[test] fn diagnostic_segment_malformed_is_not_empty(){
+        assert!(segment_items(&json!({"bad":true}),"fixture").is_err());
+        assert!(segment_items(&json!([{"videoID":"fixture"}]),"fixture").is_err());
+        assert!(segment_items(&json!([]),"fixture").unwrap().is_none());
+        assert!(segment_items(&json!([{"videoID":"fixture","segments":[]}]),"fixture").unwrap().unwrap().is_empty());
+    }
+    #[test] fn diagnostic_matching_only_and_epoch_reset(){
+        let mut p=player();p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1,"currentTime":12,"duration":60}));
+        p.state.lock().unwrap()["command_pending"]=json!(true);assert!(p.manual(json!({"action":"pause"})).is_some());
+        p.event("onStateChange",&json!({"state":1}));assert!(p.state.lock().unwrap()["command_confirm_ms"].is_null());
+        p.event("onStateChange",&json!({"state":2}));assert!(p.state.lock().unwrap()["command_confirm_ms"].is_u64());
+        p.invalidate_command_timing();assert!(p.state.lock().unwrap()["command_confirm_ms"].is_null());
+        p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1,"currentTime":12,"duration":60}));
+        p.state.lock().unwrap()["command_pending"]=json!(true);assert!(p.manual(json!({"action":"seek","value":30})).is_some());
+        p.event("onStateChange",&json!({"state":1,"currentTime":30}));assert!(p.state.lock().unwrap()["seek_confirm_ms"].is_u64());
+        p.reset();assert!(p.state.lock().unwrap()["seek_confirm_ms"].is_null());
+    }
+    #[test] fn diagnostic_ad_skip_explicit_only(){
+        for (code,failed,measured) in [(0,false,false),(1082,false,true),(1082,true,false)] {
+            let mut p=player();p.event("adPlaying",&json!({"isSkipEnabled":true}));assert_eq!(p.tick().unwrap().0,"skipAd");
+            if failed{p.auto_command_failed("auto");}
+            p.event("onAdStateChange",&json!({"adState":code}));assert_eq!(p.state.lock().unwrap()["ad_skip_confirm_ms"].is_u64(),measured);
+        }
+    }
+    #[test] fn diagnostic_segment_status_generation_and_backoff(){
+        let mut p=player();p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1,"currentTime":12,"duration":60}));
+        p.tick();let key=p.lookup_diag_key.clone();assert!(!key.is_empty());
+        let (tx,rx)=mpsc::channel();p.lookup=Some(rx);p.lookup_key=key.clone();tx.send((p.lookup_generation,key.clone(),Value::Null,json!({}),"failed",Some(13))).unwrap();
+        p.tick();assert_eq!(p.state.lock().unwrap()["segment_fetch_status"],"failed");assert_eq!(p.state.lock().unwrap()["segment_fetch_ms"],13);
+        p.tick();assert_eq!(p.state.lock().unwrap()["segment_fetch_status"],"failed");
+        let (tx,rx)=mpsc::channel();p.lookup=Some(rx);p.lookup_key=key.clone();tx.send((p.lookup_generation.wrapping_sub(1),key,json!([]),json!({}),"empty",Some(0))).unwrap();
+        p.tick();assert_ne!(p.state.lock().unwrap()["segment_fetch_status"],"empty");
+        p.reset();assert!(p.state.lock().unwrap()["segment_fetch_ms"].is_null());
+    }
+    #[test] fn diagnostic_failed_timed_out_or_old_epoch_not_measured(){
+        for scenario in 0..3 {
+            let mut p=player();p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1,"currentTime":12,"duration":60}));
+            p.state.lock().unwrap()["command_pending"]=json!(true);assert!(p.manual(json!({"action":"seek","value":30})).is_some());
+            match scenario {0=>p.delivered(false),1=>{p.pending.as_mut().unwrap().3=Instant::now()-Duration::from_secs(8);p.confirm("",&Value::Null);},_=>p.invalidate_command_timing()}
+            p.event("onStateChange",&json!({"state":1,"currentTime":30}));let s=p.state.lock().unwrap();assert!(s["command_confirm_ms"].is_null());assert!(s["seek_confirm_ms"].is_null());
+        }
+        let mut p=player();p.event("adPlaying",&json!({"isSkipEnabled":true}));assert_eq!(p.tick().unwrap().0,"skipAd");
+        p.ad.as_mut().unwrap().skip_measure_at=Some(Instant::now()-Duration::from_secs(8));p.event("onAdStateChange",&json!({"adState":1082}));assert!(p.state.lock().unwrap()["ad_skip_confirm_ms"].is_null());
+        let mut p=player();p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1,"currentTime":12,"duration":60}));
+        p.lookup_key="abcdefghijk:sponsor:1:\"1\"".into();p.state.lock().unwrap()["segments"]=json!([{"start":10,"end":30}]);
+        assert_eq!(p.tick().unwrap().0,"seekTo");p.invalidate_command_timing();p.event("onStateChange",&json!({"state":1,"currentTime":30}));assert!(p.state.lock().unwrap()["seek_confirm_ms"].is_null());
+    }
     #[test]
     fn segments_once() {
         let mut p = player();
@@ -2074,7 +2191,8 @@ mod tests {
         assert_eq!(p.tick().unwrap().1["newTime"], 30.);
         assert!(p.tick().is_none());
         p.event("onStateChange", &json!({"state":"1","currentTime":30}));
-        assert!(p.seek.is_none())
+        assert!(p.seek.is_none());
+        assert!(p.state.lock().unwrap()["seek_confirm_ms"].is_u64());
     }
     #[test]
     fn passive() {
@@ -2149,9 +2267,12 @@ fn cached_stats_follow_policy() {
     .unwrap();
     p.tick();
     assert_eq!(state.lock().unwrap()["segment_stats"]["ad_mutes"], 0);
+    if statistics::utc_day().is_some(){assert_eq!(state.lock().unwrap()["period_stats"]["day"]["ad_mutes"],0);}
     state.lock().unwrap()["policy_overrides"]["statistics"] = json!("0");
     p.tick();
     assert!(state.lock().unwrap()["segment_stats"].is_null());
+    assert!(state.lock().unwrap()["lifetime_stats"].is_null());
+    assert!(state.lock().unwrap()["period_stats"].is_null());
 }
 
 #[cfg(test)]

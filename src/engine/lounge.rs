@@ -505,6 +505,7 @@ fn session_inner(p:&mut Player,commands:&mpsc::Receiver<Value>,mut s:Session,
                 if matches!(kind, Kind::Manual) {
                     p.delivered(err.is_none());
                 }
+                if matches!(kind, Kind::Auto) && err.is_some() {p.auto_command_failed("auto");}
                 if matches!(kind, Kind::AutoVolume) && err.is_some() {
                     p.auto_command_failed("setVolume");
                 }
@@ -549,6 +550,7 @@ fn session_inner(p:&mut Player,commands:&mpsc::Receiver<Value>,mut s:Session,
                 }
                 reader.close();
                 epoch += 1;
+                p.invalidate_command_timing();
                 reader = make_reader(epoch, &s, tx.clone())?;
                 s.debug_reader =
                     rustwrt_cast_core::survey_diag::ReaderEpoch::begin(p.debug_handle());
@@ -581,6 +583,7 @@ fn session_inner(p:&mut Player,commands:&mpsc::Receiver<Value>,mut s:Session,
             drop(s.debug_reader.take());
             reader.close();
             epoch += 1;
+                p.invalidate_command_timing();
             reader = make_reader(epoch, &s, tx.clone())?;
             s.debug_reader =
                 rustwrt_cast_core::survey_diag::ReaderEpoch::begin(p.debug_handle());
@@ -751,6 +754,7 @@ fn run_loop(p: &mut Player, commands: mpsc::Receiver<Value>, screen: String, con
     let mut last_error = String::new();
     let mut last_refresh: Option<Instant> = None;
     loop {
+        p.refresh_statistics();
         // Synchronized admission for THIS actual auth -> availability -> bind
         // -> session attempt. The worker owns the lease until cleanup is
         // complete. The runtime feature attaches this gate during real startup.

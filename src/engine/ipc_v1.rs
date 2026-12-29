@@ -74,6 +74,38 @@ fn state_name(s:&Value)->&'static str {
 }
 struct CommandRecord {id:String,device:String,state:&'static str,updated:Instant}
 struct Replay {id:String,method:String,params:Value,response:Value,at:Instant}
+// Per-process measurements only. CPU is one-core percent (can exceed 100).
+// A first sample or unavailable counter is unknown, never fabricated zero.
+#[derive(Default)]
+struct ProcessResources { base: Option<(Instant,u64)>, percent: Option<f64> }
+fn cpu_micros()->Option<u64>{
+    let mut r=unsafe{std::mem::zeroed::<libc::rusage>()};
+    if unsafe{libc::getrusage(libc::RUSAGE_SELF,&mut r)}!=0{return None;}
+    let micros=|t:libc::timeval|->Option<u64>{let s=u64::try_from(t.tv_sec).ok()?;let u=u64::try_from(t.tv_usec).ok()?;if u>=1_000_000{return None;}s.checked_mul(1_000_000)?.checked_add(u)};
+    micros(r.ru_utime)?.checked_add(micros(r.ru_stime)?)
+}
+fn rss_bytes(statm:&str,page:u64)->Option<u64>{
+    if page==0{return None;}
+    statm.split_ascii_whitespace().nth(1)?.parse::<u64>().ok()?.checked_mul(page)
+}
+impl ProcessResources {
+    fn cpu_at(&mut self,now:Instant,cpu:Option<u64>)->Option<f64>{
+        let Some(cpu)=cpu else{self.base=None;self.percent=None;return None;};
+        if let Some((old_at,old_cpu))=self.base {
+            let Some(elapsed)=now.checked_duration_since(old_at) else{self.base=Some((now,cpu));self.percent=None;return None;};
+            if cpu<old_cpu{self.base=Some((now,cpu));self.percent=None;return None;}
+            if elapsed<Duration::from_secs(1){return self.percent;}
+            let value=(cpu-old_cpu) as f64/elapsed.as_secs_f64()/10_000.;
+            self.percent=value.is_finite().then_some((value*10.).round()/10.);
+        }
+        self.base=Some((now,cpu));self.percent
+    }
+    fn snapshot(&mut self)->Value{
+        let page=unsafe{libc::sysconf(libc::_SC_PAGESIZE)};
+        let rss=u64::try_from(page).ok().and_then(|p|std::fs::read_to_string("/proc/self/statm").ok().and_then(|s|rss_bytes(&s,p)));
+        json!({"cpu_percent":self.cpu_at(Instant::now(),cpu_micros()),"memory_rss_bytes":rss})
+    }
+}
 pub struct Server {
     epoch:String,
     sequence:u64,
@@ -81,16 +113,18 @@ pub struct Server {
     commands:VecDeque<CommandRecord>,
     replay:VecDeque<Replay>,
     debug:HashMap<String,rustwrt_cast_core::survey_diag::Handle>,
+    resources:ProcessResources,
     #[cfg(any(test, feature = "handoff-runtime"))]
     trial_gate: Option<std::sync::Arc<super::quiesce_trial::Coordinator>>,
 }
 impl Server {
+    pub(super) fn resource_snapshot(&mut self)->Value{self.resources.snapshot()}
     pub fn new()->super::Result<Self> {
         let mut bytes=[0u8;16];openssl::rand::rand_bytes(&mut bytes)?;
         Ok(Self::with_epoch(bytes.iter().map(|b|format!("{b:02x}")).collect()))
     }
     fn with_epoch(epoch:String)->Self {
-        Self{epoch,sequence:0,active:HashMap::new(),commands:VecDeque::new(),replay:VecDeque::new(),debug:HashMap::new(),
+        Self{epoch,sequence:0,active:HashMap::new(),commands:VecDeque::new(),replay:VecDeque::new(),debug:HashMap::new(),resources:Default::default(),
             #[cfg(any(test, feature = "handoff-runtime"))] trial_gate: None,
         }
     }
@@ -176,10 +210,10 @@ impl Server {
     fn call(&mut self,devices:&[Device],method:&str,p:&Map<String,Value>)->ApiResult {
         if matches!(method,"health"|"status"|"device.list") {
             if !p.is_empty(){return Err(ApiError::invalid())}
-            if method=="health" {return Ok(json!({"service":"running","epoch":self.epoch,"pid":std::process::id(),"core":identity::engine_info(),"limits":{"request_bytes":MAX_REQUEST,"response_bytes":MAX_RESPONSE,"replay_seconds":RETENTION.as_secs(),"history_entries":MAX_HISTORY,"debug_window_seconds":60,"debug_max_events":256,"debug_retained_events":32}}))}
+            if method=="health" {let resources=self.resource_snapshot();return Ok(json!({"resources":resources,"service":"running","epoch":self.epoch,"pid":std::process::id(),"core":identity::engine_info(),"limits":{"request_bytes":MAX_REQUEST,"response_bytes":MAX_RESPONSE,"replay_seconds":RETENTION.as_secs(),"history_entries":MAX_HISTORY,"debug_window_seconds":60,"debug_max_events":256,"debug_retained_events":32}}))}
             let mut snapshots=Vec::new();
             for d in devices {let s=d.state.lock().map_err(|_|ApiError::internal())?;self.observe(&s);snapshots.push(self.snapshot(&s));}
-            return Ok(json!({"devices":snapshots}));
+            return Ok(json!({"devices":snapshots,"resources":self.resource_snapshot()}));
         }
         let device=p.get("id").and_then(Value::as_str).filter(|s|safe_id(s,128)).ok_or_else(ApiError::invalid)?;
         if matches!(method,"debug.events.start"|"debug.events.read"|"debug.events.stop") {
@@ -238,6 +272,8 @@ impl Server {
                 s["_command_ticket"]=json!(command_id);
                 self.active.insert(device.into(),command_id.clone());
                 self.commands.push_back(CommandRecord{id:command_id.clone(),device:device.into(),state:"pending",updated:Instant::now()});
+                s["command_confirm_ms"]=Value::Null;
+                if matches!(action,"seek"|"back10"|"forward10"|"skip_segment"){s["seek_confirm_ms"]=Value::Null;}
                 s["command_action"]=json!(action);s["command_status"]=json!("pending");s["command_pending"]=json!(true);
                 Ok(json!({"accepted":true,"command_id":command_id}))
             }
@@ -257,7 +293,7 @@ impl Server {
             "has_next","has_previous","queue","queue_complete","up_next","autoplay","quality","speed",
             "ad_active","ad_can_skip","ad_skip_pending","ad_position","ad_duration","ad_skip_at","ad_skip_in",
             "ad_skip_estimated","ad_skippable","ad_first_event","ad_dispatch_ms","ad_mute_ms","ad_mute_attempts","ad_restore_ms","ad_mute_reason","ad_mute_blocked_count","ad_mute_eligible_ms","ad_skip_dispatch_ms","ad_volume_age_ms","ad_playback_age_ms","auto_seek_pending","command_pending","command_status",
-            "command_action","controller_count","policy_ready"];
+            "command_action","controller_count","policy_ready","segment_fetch_status","segment_fetch_ms","seek_confirm_ms","ad_skip_confirm_ms","command_confirm_ms"];
         // Same strict two-state rule as legacy RPC, even if an
         // internal writer ever stored something else.
         let mut normalized=s.clone();normalize_connection(&mut normalized);
@@ -273,6 +309,7 @@ impl Server {
                 }
             }
         }
+        if let Some(v)=s.get("period_stats"){out.insert("period_stats".into(),super::statistics::public_periods(v));}
         if let Some(a)=s["segments"].as_array(){
             out.insert("segments".into(),json!(a.iter().take(1024).map(|seg|json!({"start":seg["start"],"end":seg["end"]})).collect::<Vec<_>>()));
         }
@@ -335,6 +372,9 @@ mod tests {
         let(d,_)=fixture();let devices=[d];let mut srv=Server::with_epoch("epoch".into());
         let status=srv.dispatch(&devices,request("a","status",json!({})));
         assert_eq!(status["ok"],true);let device=&status["result"]["devices"][0];
+        assert_eq!(status["result"]["resources"].as_object().unwrap().len(),2);
+        assert!(status["result"]["resources"].get("memory_rss_bytes").is_some());
+        assert!(status["result"]["resources"].get("cpu_percent").is_some());
         assert_eq!(device["connection"],"connected");
         assert!(device.get("access_token").is_none());assert!(device.get("screen_id").is_none());
         assert_eq!(srv.dispatch(&devices,request("b","pair.code",json!({})))["error"]["code"],"UNSUPPORTED");
@@ -353,13 +393,14 @@ mod tests {
         for old in ["connecting","checking","reconnecting","offline","auth_error"] {
             {let mut s=devices[0].state.lock().unwrap();
              s["connection"]=json!(old);s["connection_reason"]=json!("offline");
-             s["retry_count"]=json!(2);s["retry_in_ms"]=json!(1000);}
+             s["retry_count"]=json!(2);s["retry_in_ms"]=json!(1000);s["ad_skip_confirm_ms"]=json!(42);s["segment_fetch_ms"]=json!(17);s["command_confirm_ms"]=json!(9);}
             let status=srv.dispatch(&devices,request("s","status",json!({})));
             let device=&status["result"]["devices"][0];
             assert_eq!(device["connection"],"disconnected","{old}");
             assert_eq!(device["connection_reason"],"offline");
             assert_eq!(device["retry_count"],2);
             assert_eq!(device["retry_in_ms"],1000);
+            for field in ["ad_skip_confirm_ms","segment_fetch_ms","command_confirm_ms"]{assert!(device[field].is_null());}
             assert!(device.get("access_token").is_none());
             let show=srv.dispatch(&devices,request("d","device.show",json!({"id":"dev"})));
             assert_eq!(show["result"]["device"]["connection"],"disconnected","{old}");
@@ -546,4 +587,21 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
+}
+
+#[cfg(test)]
+#[test]
+fn resource_measurements_are_bounded_and_monotonic(){
+    assert_eq!(rss_bytes("100 25 0 0",4096),Some(102400));
+    assert_eq!(rss_bytes("100 invalid",4096),None);
+    assert_eq!(rss_bytes("100 25",0),None);
+    assert_eq!(rss_bytes("100 18446744073709551615",4096),None);
+    let t=Instant::now();let mut r=ProcessResources::default();
+    assert_eq!(r.cpu_at(t,Some(100000)),None);
+    assert_eq!(r.cpu_at(t+Duration::from_millis(500),Some(350000)),None);
+    assert_eq!(r.cpu_at(t+Duration::from_secs(1),Some(600000)),Some(50.0));
+    assert_eq!(r.cpu_at(t+Duration::from_secs(2),Some(2100000)),Some(150.0));
+    assert_eq!(r.cpu_at(t+Duration::from_secs(3),Some(0)),None);
+    assert_eq!(r.cpu_at(t+Duration::from_secs(4),None),None);
+    assert_eq!(r.cpu_at(t+Duration::from_secs(5),Some(1000)),None);
 }
