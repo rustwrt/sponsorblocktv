@@ -11,6 +11,7 @@ import gzip
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -611,6 +612,22 @@ def smoke(entry, out_dir):
     return {"status": "pass", "qemu": qemu, "checks": results}
 
 
+def valid_resources(value):
+    """Validate the additive v1/legacy telemetry, including unknown samples."""
+    if not isinstance(value, dict) or set(value) != {"cpu_percent", "memory_rss_bytes"}:
+        return False
+    cpu, rss = value["cpu_percent"], value["memory_rss_bytes"]
+    cpu_valid = (cpu is None or (type(cpu) is int and cpu >= 0)
+                 or (type(cpu) is float and math.isfinite(cpu) and cpu >= 0))
+    rss_valid = rss is None or (type(rss) is int and 0 < rss <= 2**64 - 1)
+    return cpu_valid and rss_valid
+
+
+def valid_empty_status(value):
+    return (isinstance(value, dict) and set(value) == {"devices", "resources"}
+            and value["devices"] == [] and valid_resources(value["resources"]))
+
+
 def legacy_arm_ipc_probe(entry, out_dir):
     """Exercise the real engine, CLI and rpcd on the exact QEMU CPU.
     Empty device configuration means no TV or external network activity.
@@ -646,10 +663,12 @@ def legacy_arm_ipc_probe(entry, out_dir):
                 health = call([ctl, "--json", "--socket", str(sock), "health"])
                 if health.get("ok") is not True or health["result"].get("service") != "running" or health["result"].get("limits", {}).get("request_bytes") != 8192:
                     fail("legacy ARM IPC health mismatch")
+                if not valid_resources(health["result"].get("resources")):
+                    fail("legacy ARM IPC health resources mismatch")
                 status = call([ctl, "--json", "--socket", str(sock), "status"])
-                if status.get("ok") is not True or status["result"].get("devices") != []:
+                if status.get("ok") is not True or not valid_empty_status(status.get("result")):
                     fail("legacy ARM IPC status mismatch")
-                if call([engine, "rpcd", "call", "status"]) != {"devices": []}:
+                if not valid_empty_status(call([engine, "rpcd", "call", "status"])):
                     fail("legacy ARM rpcd status mismatch")
                 rejected = call([ctl, "--json", "--socket", str(sock), "debug", "events", "start", "nope"], 3)
                 if rejected.get("error", {}).get("code") != "NOT_FOUND":
@@ -657,7 +676,8 @@ def legacy_arm_ipc_probe(entry, out_dir):
                 duplicate = subprocess.run(prefix + [engine, str(folder)], env=env, capture_output=True, text=True, timeout=15)
                 if duplicate.returncode == 0 or child.poll() is not None:
                     fail("legacy ARM daemon lock failed")
-                if call([ctl, "--json", "--socket", str(sock), "status"])["result"].get("devices") != []:
+                status = call([ctl, "--json", "--socket", str(sock), "status"])
+                if status.get("ok") is not True or not valid_empty_status(status.get("result")):
                     fail("legacy ARM original daemon status failed")
                 print(f"legacy ARM IPC {entry['arch']}: health/status/rpcd/debug guard/duplicate lock PASS")
                 return {"status": "pass", "checks": ["health", "status", "rpcd", "debug_unknown", "duplicate_lock", "original_daemon"]}

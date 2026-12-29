@@ -32,6 +32,28 @@ def fake_elf(elf_class=64, endian="little", machine=62, flags=0, interp=False):
 
 
 class MatrixTest(unittest.TestCase):
+    def test_legacy_empty_status_resource_contract(self):
+        for cpu, rss in [(None, None), (None, 8847360), (0, 1), (137.25, 123456)]:
+            payload = {"devices": [], "resources": {"cpu_percent": cpu,
+                                                    "memory_rss_bytes": rss}}
+            self.assertTrue(build_arch.valid_empty_status(payload), payload)
+        invalid = [
+            {"devices": []}, {"devices": [], "resources": {}},
+            {"devices": [], "resources": {"cpu_percent": None}},
+            {"devices": [], "resources": {"cpu_percent": True, "memory_rss_bytes": 1}},
+            {"devices": [], "resources": {"cpu_percent": -1, "memory_rss_bytes": 1}},
+            {"devices": [], "resources": {"cpu_percent": float("nan"), "memory_rss_bytes": 1}},
+            {"devices": [], "resources": {"cpu_percent": float("inf"), "memory_rss_bytes": 1}},
+            {"devices": [], "resources": {"cpu_percent": 0, "memory_rss_bytes": False}},
+            {"devices": [], "resources": {"cpu_percent": 0, "memory_rss_bytes": 0}},
+            {"devices": [], "resources": {"cpu_percent": 0, "memory_rss_bytes": 1.5}},
+            {"devices": [], "resources": {"cpu_percent": 0, "memory_rss_bytes": 2**64}},
+            {"devices": [{}], "resources": {"cpu_percent": None, "memory_rss_bytes": None}},
+            {"devices": [], "resources": {"cpu_percent": None, "memory_rss_bytes": None, "extra": 1}},
+        ]
+        for payload in invalid:
+            self.assertFalse(build_arch.valid_empty_status(payload), payload)
+
     def test_validate(self):
         doc = build_arch.validate(quiet=True)
         self.assertEqual(len(doc["targets"]), 35)
