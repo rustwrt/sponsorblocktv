@@ -64,7 +64,15 @@ fn actual_daemon_cli_and_legacy_empty_fixture() {
     assert_eq!(dbg.status.code(),Some(3));assert_eq!(serde_json::from_slice::<Value>(&dbg.stdout).unwrap()["error"]["code"],"NOT_FOUND");
     let status=output(CTL,&["--json","--socket",sock,"status"]);assert_eq!(status["result"]["devices"],json!([]));
     let v0=Command::new(ENGINE).args(["rpcd","call","status"]).env("SBTV_SOCKET",&socket).output().unwrap();
-    assert!(v0.status.success());assert_eq!(serde_json::from_slice::<Value>(&v0.stdout).unwrap(),json!({"devices":[]}));
+    assert!(v0.status.success());let legacy=serde_json::from_slice::<Value>(&v0.stdout).unwrap();
+    assert_eq!(legacy["devices"],json!([]));assert_eq!(legacy.as_object().unwrap().len(),2);
+    for resources in [&health["result"]["resources"],&status["result"]["resources"],&legacy["resources"]]{
+        let fields=resources.as_object().expect("resource snapshot object");assert_eq!(fields.len(),2);
+        let cpu=fields.get("cpu_percent").expect("CPU sample");
+        assert!(cpu.is_null()||cpu.as_f64().is_some_and(|n|n.is_finite()&&n>=0.0));
+        let rss=fields.get("memory_rss_bytes").expect("RSS sample");
+        assert!(rss.is_null()||rss.as_u64().is_some_and(|n|n>0));
+    }
     let listed=output(ENGINE,&["rpcd","list"]);assert_eq!(listed,json!({"status":{},"control":{"id":"","action":"","text":"","value":0},"policy":{"id":"","key":"","value":""}}));
     let duplicate=Command::new(ENGINE).arg(&dir.0).env("SBTV_SOCKET",&socket).output().unwrap();assert!(!duplicate.status.success());
     let status=output(CTL,&["--json","--socket",sock,"status"]);assert_eq!(status["result"]["devices"],json!([]));
