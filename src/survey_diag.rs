@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Privacy-bounded TV event shape diagnostic (debug.events IPC).
 //! Explicit same-UID local capture only: 60 s window, 256 events seen,
-//! last 32 sanitized shape records retained. No raw values, no token,
+//! last 32 sanitized records retained. Only normalized bounded playback/ad/audio values; no raw strings, no token,
 //! no disk log, no upload, and no automatic survey/Premium dismissal:
 //! dismissal stays disabled until receiver controls are verified.
 use openssl::{hash::MessageDigest,pkey::PKey,sign::Signer};
@@ -12,8 +12,28 @@ const MAX_EVENTS:u16=256;
 const WINDOW:Duration=Duration::from_secs(60);
 // The non-playback names are hypotheses only, not confirmed Lounge events.
 const EVENTS:&[&str]=&["adPlaying","onAdStateChange","nowPlaying","onStateChange","onVolumeChanged","onSurveyStateChange","surveyPlaying","onAdSurveyStateChange","onOverlayStateChange","onAdOverlayStateChange","onVoteStateChange","onPremiumOfferStateChange"];
-const FIELDS:&[&str]=&["state","adState","isSkippable","isSkipEnabled","isDismissEnabled","canDismiss","canSkip","isSurvey","isVote","surveyState","overlayType","actionType","overlay"];
-struct Entry{ordinal:u16,event:String,fields:Vec<(&'static str,&'static str)>}
+const FIELDS:&[&str]=&["state","adState","isSkippable","isSkipEnabled","isDismissEnabled","canDismiss","canSkip","isSurvey","isVote","surveyState","overlayType","actionType","overlay","muted","volume","currentTime","duration","adCurrentTime","adDuration"];
+// Values are never arbitrary JSON strings or recursively traversed objects.
+// Match the actual receiver event and field, then normalize a strict primitive.
+fn number(v:&Value)->Option<f64>{
+    v.as_f64().or_else(||v.as_str().filter(|s|s.len()<=16 && !s.is_empty() && s.bytes().all(|b|b.is_ascii_digit()||b==b'-'||b==b'.')).and_then(|s|s.parse().ok())).filter(|n|n.is_finite())
+}
+fn flag(v:&Value)->Option<bool>{
+    v.as_bool().or_else(||match v.as_str(){Some("true"|"1")=>Some(true),Some("false"|"0")=>Some(false),_=>match v.as_i64(){Some(1)=>Some(true),Some(0)=>Some(false),_=>None}})
+}
+fn safe_value(event:&str,field:&str,v:&Value)->Option<Value>{
+    let playback=matches!(event,"nowPlaying"|"onStateChange"|"adPlaying"|"onAdStateChange");
+    match field {
+        "state"|"adState" if playback=>number(v).filter(|n|n.fract()==0.&&((-2. ..=5.).contains(n)||(1080. ..=1085.).contains(n))).map(|n|json!(n as i64)),
+        "isSkippable"|"isSkipEnabled" if playback=>flag(v).map(|b|json!(b)),
+        "muted" if event=="onVolumeChanged"=>flag(v).map(|b|json!(b)),
+        "volume" if event=="onVolumeChanged"=>number(v).filter(|n|(0. ..=100.).contains(n)).map(|n|json!(n as i64)),
+        "currentTime"|"duration"|"adCurrentTime"|"adDuration" if playback=>number(v).filter(|n|(0. ..=86400.).contains(n)).map(|n|json!((n*1000.).round()/1000.)),
+        _=>None
+    }
+}
+struct Field{name:&'static str,kind:&'static str,value:Option<Value>}
+struct Entry{ordinal:u16,event:String,elapsed_ms:u64,fields:Vec<Field>}
 #[derive(Default)]
 pub struct Diagnostic{until:Option<Instant>,last:Option<Instant>,key:[u8;32],count:u16,ring:VecDeque<Entry>}
 impl Diagnostic {
@@ -38,19 +58,35 @@ impl Diagnostic {
         if !self.valid(now)||self.count>=MAX_EVENTS{return;}
         self.count+=1;
         let event=self.event_label(name);
-        let fields=FIELDS.iter().filter_map(|&k|payload.as_object()?.get(k).map(|v|(k,match v{Value::Null=>"null",Value::Bool(_)=>"bool",Value::Number(_)=>"number",Value::String(_)=>"string",Value::Array(_)=>"array",Value::Object(_)=>"object"}))).collect();
+        let fields=FIELDS.iter().filter_map(|&k|payload.as_object()?.get(k).map(|v|Field{name:k,kind:match v{Value::Null=>"null",Value::Bool(_)=>"bool",Value::Number(_)=>"number",Value::String(_)=>"string",Value::Array(_)=>"array",Value::Object(_)=>"object"},value:safe_value(name,k,v)})).collect();
+        let elapsed_ms=self.until.and_then(|end|end.checked_sub(WINDOW)).and_then(|start|now.checked_duration_since(start)).map(|t|t.as_millis().min(60_000) as u64).unwrap_or(0);
         if self.ring.len()==LIMIT{self.ring.pop_front();}
-        self.ring.push_back(Entry{ordinal:self.count,event,fields});
+        self.ring.push_back(Entry{ordinal:self.count,event,elapsed_ms,fields});
     }
     pub fn snapshot(&mut self,now:Instant)->Value{
         let active=self.valid(now)&&self.count<MAX_EVENTS;
-        json!({"active":active,"records":self.ring.iter().map(|e|json!({"ordinal":e.ordinal,"event":e.event,"fields":e.fields.iter().map(|(k,t)|json!({"name":k,"type":t})).collect::<Vec<_>>() })).collect::<Vec<_>>()})
+        json!({"active":active,"records":self.ring.iter().map(|e|json!({"ordinal":e.ordinal,"event":e.event,"elapsed_ms":e.elapsed_ms,"fields":e.fields.iter().map(|f|{let mut out=json!({"name":f.name,"type":f.kind});if let Some(v)=&f.value{out["value"]=v.clone();}out}).collect::<Vec<_>>() })).collect::<Vec<_>>()})
     }
 }
 #[cfg(test)] mod tests {
     use super::*;
     #[test] fn off_expired_and_reset(){let t=Instant::now();let mut d=Diagnostic::default();d.observe("adPlaying",&json!({"state":13}),t);assert_eq!(d.snapshot(t),json!({"active":false,"records":[]}));d.start(t).unwrap();d.observe("adPlaying",&json!({"state":13}),t);assert_eq!(d.snapshot(t)["records"].as_array().unwrap().len(),1);assert_eq!(d.snapshot(t+WINDOW),json!({"active":false,"records":[]}));d.start(t+WINDOW).unwrap();d.stop();assert_eq!(d.snapshot(t+WINDOW)["records"],json!([]));}
-    #[test] fn safe_types_never_values_or_nested_names(){let t=Instant::now();let mut d=Diagnostic::default();d.start(t).unwrap();let p=json!({"state":424242,"isSkipEnabled":true,"adState":null,"overlay":{"secretNestedName":"PRIVATE-QUESTION"},"surveyState":["PRIVATE-ANSWER"],"overlayType":"PRIVATE-VALUE","videoId":"PRIVATE-ID","question":"PRIVATE-QUESTION","PRIVATE-KEY":"PRIVATE-ACCOUNT"});d.observe("onAdStateChange",&p,t);let v=d.snapshot(t);assert_eq!(v["records"][0]["event"],"onAdStateChange");assert_eq!(v["records"][0]["fields"],json!([{"name":"state","type":"number"},{"name":"adState","type":"null"},{"name":"isSkipEnabled","type":"bool"},{"name":"surveyState","type":"array"},{"name":"overlayType","type":"string"},{"name":"overlay","type":"object"}]));let txt=v.to_string();for secret in ["424242","PRIVATE-","secretNestedName","videoId","question"]{assert!(!txt.contains(secret),"leaked {secret}");}}
+    #[test] fn safe_types_and_normalized_values_never_private_data(){let t=Instant::now();let mut d=Diagnostic::default();d.start(t).unwrap();let p=json!({"state":424242,"isSkipEnabled":true,"adState":null,"overlay":{"secretNestedName":"PRIVATE-QUESTION"},"surveyState":["PRIVATE-ANSWER"],"overlayType":"PRIVATE-VALUE","videoId":"PRIVATE-ID","question":"PRIVATE-QUESTION","PRIVATE-KEY":"PRIVATE-ACCOUNT"});d.observe("onAdStateChange",&p,t);let v=d.snapshot(t);assert_eq!(v["records"][0]["event"],"onAdStateChange");assert_eq!(v["records"][0]["fields"],json!([{"name":"state","type":"number"},{"name":"adState","type":"null"},{"name":"isSkipEnabled","type":"bool","value":true},{"name":"surveyState","type":"array"},{"name":"overlayType","type":"string"},{"name":"overlay","type":"object"}]));let txt=v.to_string();for secret in ["424242","PRIVATE-","secretNestedName","videoId","question"]{assert!(!txt.contains(secret),"leaked {secret}");}}
+    #[test] fn value_scope_and_elapsed_are_bounded(){
+        let t=Instant::now();let mut d=Diagnostic::default();d.start(t).unwrap();
+        d.observe("adPlaying",&json!({"adState":"1081","isSkipEnabled":"true","currentTime":"12.3456","adDuration":"9999999","state":"PRIVATE","videoId":"PRIVATE"}),t+Duration::from_millis(420));
+        d.observe("onVolumeChanged",&json!({"muted":"0","volume":"35","state":"1"}),t+Duration::from_millis(500));
+        d.observe("onVoteStateChange",&json!({"state":"1","isSkipEnabled":"true","overlay":{"private":"SECRET"}}),t+Duration::from_millis(600));
+        d.observe("unknownSurveyThing",&json!({"state":"1","muted":true,"volume":100}),t+Duration::from_millis(700));
+        let v=d.snapshot(t+Duration::from_millis(800));let r=v["records"].as_array().unwrap();
+        assert_eq!(r[0]["elapsed_ms"],420);assert_eq!(r[1]["elapsed_ms"],500);
+        let values=|r:&Value|r["fields"].as_array().unwrap().iter().filter(|f|f.get("value").is_some()).cloned().collect::<Vec<_>>();
+        assert_eq!(values(&r[0]),vec![json!({"name":"adState","type":"string","value":1081}),json!({"name":"isSkipEnabled","type":"string","value":true}),json!({"name":"currentTime","type":"string","value":12.346})]);
+        assert_eq!(values(&r[1]),vec![json!({"name":"muted","type":"string","value":false}),json!({"name":"volume","type":"string","value":35})]);
+        assert!(values(&r[2]).is_empty()&&values(&r[3]).is_empty());
+        assert!(!v.to_string().contains("PRIVATE")&&!v.to_string().contains("SECRET"));
+        for invalid in [json!({"x":1}),json!([1]),json!("true-private"),json!(-1),json!("1e0")]{assert!(safe_value("onVolumeChanged","muted",&invalid).is_none());}
+    }
     #[test] fn unknown_names_keyed_and_bounded(){let t=Instant::now();let mut d=Diagnostic::default();d.start(t).unwrap();d.observe("unknownSurveyThing",&Value::Null,t);d.observe("unknownSurveyThing",&Value::Null,t);d.observe("someone@example.com",&Value::Null,t);d.observe(&"a".repeat(65),&Value::Null,t);let v=d.snapshot(t);let r=v["records"].as_array().unwrap();let digest=r[0]["event"].as_str().unwrap().to_owned();assert!(digest.starts_with("unknown:")&&digest.len()==24);assert_eq!(r[1]["event"],digest);assert_eq!(r[2]["event"],"other");assert_eq!(r[3]["event"],"other");assert!(!v.to_string().contains("unknownSurveyThing"));d.start(t).unwrap();d.observe("unknownSurveyThing",&Value::Null,t);assert_ne!(d.snapshot(t)["records"][0]["event"],digest);}
     #[test] fn ring_and_capture_caps(){let t=Instant::now();let mut d=Diagnostic::default();d.start(t).unwrap();for _ in 0..300{d.observe("nowPlaying",&json!({"state":1}),t);}let v=d.snapshot(t);let r=v["records"].as_array().unwrap();assert_eq!(v["active"],false);assert_eq!(r.len(),32);assert_eq!(r[0]["ordinal"],225);assert_eq!(r[31]["ordinal"],256);}
     #[test] fn backwards_time_clears(){let t=Instant::now();let mut d=Diagnostic::default();d.start(t).unwrap();d.observe("adPlaying",&Value::Null,t+Duration::from_secs(2));assert_eq!(d.snapshot(t+Duration::from_secs(1)),json!({"active":false,"records":[]}));}

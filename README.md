@@ -70,9 +70,11 @@ matching is inferred ownership, not authenticated attribution.
 ## Debug events
 
 `debug.events.start|read|stop {id}` (CLI: `debug events start ID`)
-captures TV event *shapes* for 60 s: at most 256 events seen, last 32
-sanitized records retained (allowlisted event names, field names/types
-only, unknown names as per-window keyed labels). No raw values, no
+captures TV events for 60 s: at most 256 events seen, last 32
+sanitized records retained (allowlisted event names, field names/types,
+optional normalized bounded playback/ad/audio primitives and relative
+elapsed milliseconds; unknown names are per-window keyed labels).
+No raw strings or nested values, no
 token (exact `{id}` params; same-UID Unix IPC only), no disk log, no
 upload. Capture requires a confirmed current receiver stream and is
 cleared on disconnect/reader replacement/expiry. Survey/Premium

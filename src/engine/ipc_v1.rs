@@ -546,6 +546,11 @@ mod tests {
         let read = srv.dispatch(&devices, request("s4", "debug.events.read", json!({"id": "dev"})));
         assert_eq!(read["result"]["records"].as_array().unwrap().len(), 1);
         assert!(!read.to_string().contains("SECRET"));
+        reader.observe("onVolumeChanged",&json!({"muted":"false","volume":"37","token":"PRIVATE"}));
+        let audio=srv.dispatch(&devices,request("s10","debug.events.read",json!({"id":"dev"})));
+        assert_eq!(audio["result"]["records"][1]["fields"],json!([{"name":"muted","type":"string","value":false},{"name":"volume","type":"string","value":37}]));
+        assert!(audio["result"]["records"][1]["elapsed_ms"].is_u64());
+        assert!(!audio.to_string().contains("PRIVATE"));
         // Other TV capture is isolated and still offline.
         let r = srv.dispatch(&devices, request("s5", "debug.events.start", json!({"id": "dev2"})));
         assert_eq!(r["error"]["code"], "OFFLINE");

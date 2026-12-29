@@ -39,6 +39,8 @@ pub fn info(binary: &str, capabilities: &[&str]) -> Value {
             "max_events":256,
             "retained_events":32,
             "raw_values":false,
+            "normalized_values":true,
+            "elapsed_ms":true,
             "premium_dismiss":false,
         })}else{Value::Null},
         // Strict two-state contract, legacy RPC and API v1 alike:
