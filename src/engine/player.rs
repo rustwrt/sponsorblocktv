@@ -286,49 +286,17 @@ struct Ad {
 // Receiver display metadata is not identity or proof of a connection.
 // Inspect only the current authenticated roster's single screen row.
 // Never infer a friendly name from an opaque identifier or model.
-fn receiver_display_name(d: &Value, screen: &str, private_ids: &[&str])
+const RECEIVER_NAME_KEYS: [&str; 3] = ["name", "screenName", "deviceName"];
+
+fn classify_receiver_name(row: &Value, key: &str, screen: &str, private_ids: &[&str])
     -> (Option<String>, &'static str)
 {
-    let parsed;
-    let roster = if let Some(raw) = d["devices"].as_str() {
-        if raw.len() > 64 * 1024 { return (None, "rejected"); }
-        parsed = serde_json::from_str::<Value>(raw).unwrap_or(Value::Null);
-        parsed.as_array()
-    } else {
-        d["devices"].as_array()
-    };
-    let Some(roster) = roster else { return (None, "rejected"); };
-    if roster.len() > 128 || roster.iter().any(|r|
-        r["type"].as_str().is_none_or(str::is_empty))
-    {
-        return (None, "rejected");
-    }
-    let mut screens = roster.iter().filter(|r| r["type"] == "LOUNGE_SCREEN");
-    let Some(row) = screens.next() else { return (None, "absent"); };
-    if screens.next().is_some() { return (None, "ambiguous"); }
-    if screen.is_empty() || ["screenId", "screen_id"].iter().any(|k|
-        row.get(*k).is_some_and(|v| v.as_str() != Some(screen)))
-    {
-        return (None, "identity_mismatch");
-    }
-    // "name" is the roster field already consumed for controller rows.
-    // Other aliases have not been verified on this receiver protocol.
-    // Do not extract a value from them; a contradictory alias rejects
-    // an otherwise valid name rather than selecting a possibly wrong one.
-    let Some(raw) = row["name"].as_str() else {
-        return (None, if row["name"].is_null() { "absent" } else { "rejected" });
+    let Some(raw) = row[key].as_str() else {
+        return (None, if row[key].is_null() { "absent" } else { "rejected" });
     };
     if raw.len() > 400 { return (None, "rejected"); }
     let name = raw.trim();
     if name.is_empty() { return (None, "absent"); }
-    if name.eq_ignore_ascii_case("YouTube on TV") || name.eq_ignore_ascii_case("YouTube") {
-        return (None, "generic");
-    }
-    if ["screenName", "deviceName"].iter().any(|k| row.get(*k).is_some_and(|v|
-        !v.is_null() && v.as_str().is_none_or(|a| !a.trim().is_empty() && a.trim() != name)))
-    {
-        return (None, "ambiguous");
-    }
     let lower = name.to_ascii_lowercase();
     let opaque = name.len() >= 24 && name.bytes().all(|b|
         b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'=' | b'+' | b'/'));
@@ -349,7 +317,87 @@ fn receiver_display_name(d: &Value, screen: &str, private_ids: &[&str])
     {
         return (None, "rejected");
     }
-    (Some(name.to_owned()), "available")
+    if name.eq_ignore_ascii_case("YouTube on TV") || name.eq_ignore_ascii_case("YouTube") {
+        return (None, "generic");
+    }
+    (Some(name.to_owned()), "distinct")
+}
+
+// Exact known fields only. Distinct values must agree, generic
+// placeholders never override a real display name, and an invalid
+// supplied field or conflict fails closed. Diagnostics contain enums only.
+pub(super) fn receiver_name_fields(row: &Value, screen: &str, private_ids: &[&str])
+    -> (Option<String>, &'static str, Value)
+{
+    let mut selected: Option<String> = None;
+    let mut fields = json!({});
+    let mut generic = false;
+    let mut rejected = false;
+    let mut conflict = false;
+    for key in RECEIVER_NAME_KEYS {
+        let (name, status) = classify_receiver_name(row, key, screen, private_ids);
+        fields[key] = json!(status);
+        generic |= status == "generic";
+        rejected |= status == "rejected";
+        if let Some(name) = name {
+            if let Some(previous) = selected.as_ref() {
+                conflict |= previous != &name;
+            } else {
+                selected = Some(name);
+            }
+        }
+    }
+    if conflict {
+        for key in RECEIVER_NAME_KEYS {
+            if fields[key] == "distinct" { fields[key] = json!("conflict"); }
+        }
+        return (None, "ambiguous", fields);
+    }
+    if rejected { return (None, "rejected", fields); }
+    if selected.is_some() { return (selected, "available", fields); }
+    (None, if generic { "generic" } else { "absent" }, fields)
+}
+
+// Never expose arbitrary nested state in either public snapshot.
+pub(super) fn public_name_fields(fields: &Value) -> Value {
+    if !fields.is_object() { return Value::Null; }
+    let mut out = json!({});
+    for k in RECEIVER_NAME_KEYS {
+        let Some(status) = fields[k].as_str() else { return Value::Null; };
+        if !matches!(status, "distinct" | "generic" | "absent" | "rejected" | "conflict") {
+            return Value::Null;
+        }
+        out[k] = json!(status);
+    }
+    out
+}
+
+fn receiver_display_name(d: &Value, screen: &str, private_ids: &[&str])
+    -> (Option<String>, &'static str, Value)
+{
+    let parsed;
+    let roster = if let Some(raw) = d["devices"].as_str() {
+        if raw.len() > 64 * 1024 { return (None, "rejected", Value::Null); }
+        parsed = serde_json::from_str::<Value>(raw).unwrap_or(Value::Null);
+        parsed.as_array()
+    } else {
+        d["devices"].as_array()
+    };
+    let Some(roster) = roster else { return (None, "rejected", Value::Null); };
+    if roster.len() > 128 || roster.iter().any(|r|
+        r["type"].as_str().is_none_or(str::is_empty))
+    {
+        return (None, "rejected", Value::Null);
+    }
+    let mut screens = roster.iter().filter(|r| r["type"] == "LOUNGE_SCREEN");
+    let Some(row) = screens.next() else { return (None, "absent", Value::Null); };
+    if screens.next().is_some() { return (None, "ambiguous", Value::Null); }
+    if screen.is_empty() || ["screenId", "screen_id"].iter().any(|k|
+        row.get(*k).is_some_and(|v| v.as_str() != Some(screen)))
+    {
+        return (None, "identity_mismatch", Value::Null);
+    }
+    receiver_name_fields(row, screen, private_ids)
 }
 
 pub struct Player {
@@ -548,16 +596,22 @@ impl Player {
     }
     // Called only by the authenticated Session, after its sequence check.
     pub(super) fn observe_receiver_name(&mut self, d: &Value, screen: &str, ids: &[&str]) {
-        let (name, status) = receiver_display_name(d, screen, ids);
+        let (name, status, fields) = receiver_display_name(d, screen, ids);
         self.receiver_name = name;
         let mut s = self.state.lock().unwrap();
         s["reported_name_status"] = json!(status);
+        s["reported_name_fields"] = fields;
         if s["connection"] == "connected" {
             Self::publish_receiver_name(&self.receiver_name, &mut s);
         } else {
             s["reported_name"] = Value::Null;
             s["reported_name_source"] = Value::Null;
         }
+    }
+    pub(super) fn observe_name_lookup_fields(&mut self, auth: &Value, availability: &Value) {
+        let mut s = self.state.lock().unwrap();
+        s["reported_name_auth_fields"] = public_name_fields(auth);
+        s["reported_name_availability_fields"] = public_name_fields(availability);
     }
     fn publish_receiver_name(name: &Option<String>, s: &mut Value) {
         s["reported_name"] = json!(name);
@@ -566,6 +620,7 @@ impl Player {
     fn clear_receiver_name(s: &mut Value) {
         Self::publish_receiver_name(&None, s);
         s["reported_name_status"] = json!("unobserved");
+        for k in ["reported_name_fields","reported_name_auth_fields","reported_name_availability_fields"] { s[k]=Value::Null; }
     }
     pub fn debug_handle(&self) -> rustwrt_cast_core::survey_diag::Handle {
         self.debug.clone()

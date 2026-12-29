@@ -118,6 +118,11 @@ impl Session {
     }
 }
 pub fn auth(screen: &str) -> Result<String> {
+    Ok(auth_with_name_fields(screen)?.0)
+}
+// Presence diagnostics piggyback on the already-required lookup.
+// They are never used to choose a receiver name or authorize anything.
+fn auth_with_name_fields(screen: &str) -> Result<(String,Value)> {
     let v = net::json(
         &format!("{BASE}/pairing/get_lounge_token_batch"),
         Some(&form(&[("screen_ids", screen)])),
@@ -128,13 +133,32 @@ pub fn auth(screen: &str) -> Result<String> {
         .and_then(|s| s["loungeToken"].as_str())
         .filter(|s| !s.is_empty())
         .ok_or("auth")?;
-    Ok(token.into())
+    Ok((token.into(), lookup_name_fields(&v, screen, token, true)))
 }
 fn availability_response(token: &str) -> Result<Value> {
     net::json(
         &format!("{BASE}/pairing/get_screen_availability"),
         Some(&form(&[("lounge_token", token)])),
     )
+}
+// Require one exact, unambiguous response row. Existing availability
+// semantics intentionally permit missing identity and are unchanged;
+// such a result must not provide name diagnostics.
+fn lookup_name_fields(v: &Value, screen: &str, token: &str, auth: bool) -> Value {
+    if screen.is_empty() || token.is_empty() { return Value::Null; }
+    let Some(rows) = v["screens"].as_array() else { return Value::Null; };
+    if rows.len() != 1 { return Value::Null; }
+    let row = &rows[0];
+    let same_screen = row["screenId"].as_str() == Some(screen);
+    let same_token = row["loungeToken"].as_str() == Some(token);
+    if ["screenId","screen_id"].iter().any(|k|
+        row.get(*k).is_some_and(|v|v.as_str()!=Some(screen)))
+        || row.get("loungeToken").is_some_and(|v|v.as_str()!=Some(token))
+        || (auth && !(same_screen && same_token))
+        || (!auth && !(same_screen || same_token))
+    { return Value::Null; }
+    // Discard all actual text; only per-field enums survive this call.
+    player::receiver_name_fields(row,screen,&[token]).2
 }
 fn available(v: &Value, screen: &str, token: &str) -> bool {
     v["screens"].as_array().is_some_and(|a| {
@@ -780,6 +804,7 @@ fn run_loop(p: &mut Player, commands: mpsc::Receiver<Value>, screen: String, con
     });
     let mut renewed = Instant::now();
     let mut token = String::new();
+    let mut auth_name_fields = Value::Null;
     let mut failures = 0u32;
     let mut retry_count = 0u32;
     let mut direct_bind = false;
@@ -806,30 +831,29 @@ fn run_loop(p: &mut Player, commands: mpsc::Receiver<Value>, screen: String, con
                 return Err("trial transport draining".into());
             }
             if token.is_empty() || renewed.elapsed().as_secs() > 1800 {
-                token = auth(&screen)?;
+                (token, auth_name_fields) = auth_with_name_fields(&screen)?;
                 renewed = Instant::now();
             }
             // A recent successful bind already proved availability. Retry once
             // with the same token before paying for another availability lookup.
+            let mut availability_name_fields = Value::Null;
             if !std::mem::take(&mut direct_bind) {
-                #[cfg(not(any(test, feature = "handoff-runtime")))]
-                let available_now = online(&screen, &token)?;
+                let response=availability_response(&token)?;
+                availability_name_fields = lookup_name_fields(&response,&screen,&token,false);
                 #[cfg(any(test, feature = "handoff-runtime"))]
-                let available_now = if trial.is_some() {
-                    let response=availability_response(&token)?;
-                    if trial_explicit_offline(&response,&screen,&token) {
-                        explicit_offline=Some(Instant::now());
-                    }
-                    available(&response,&screen,&token)
-                } else { online(&screen,&token)? };
-                if !available_now {
+                if trial.is_some() && trial_explicit_offline(&response,&screen,&token) {
+                    explicit_offline=Some(Instant::now());
+                }
+                if !available(&response,&screen,&token) {
                     if renewed.elapsed().as_secs() > 120 {
-                        token.clear()
+                        token.clear();
+                        auth_name_fields=Value::Null;
                     }
                     return Err("offline".into());
                 }
             }
             p.reset();
+            p.observe_name_lookup_fields(&auth_name_fields,&availability_name_fields);
             // Prior bind invalidates the earlier offline proof. The trial
             // can restore it only with fresh explicit offline and complete
             // retained-task/audio/idle-close evidence, never drop == join.
@@ -870,6 +894,7 @@ fn run_loop(p: &mut Player, commands: mpsc::Receiver<Value>, screen: String, con
         );
         if plan.clear_token {
             token.clear();
+            auth_name_fields=Value::Null;
         }
         if plan.direct_bind {
             direct_bind = true;
@@ -1406,5 +1431,64 @@ fn receiver_name_requires_current_authenticated_roster_and_receiver_evidence() -
     p.event("nowPlaying",&json!({"state":1}));
     assert!(state.lock().unwrap()["reported_name"].is_null());
     assert_eq!(state.lock().unwrap()["reported_name_status"],"unobserved");
+    Ok(())
+}
+
+#[test]
+fn receiver_aliases_are_consistent_and_lookup_fields_never_return_names() -> Result<()> {
+    let state=Arc::new(Mutex::new(json!({})));
+    let mut p=Player::new(state.clone(),PathBuf::from("/nonexistent/test"),json!({}),0.)?;
+    p.reset();
+    let mut s=Session {
+        debug_reader:None,sid:"fixture-sid".into(),gsession:"fixture-session".into(),
+        aid:0,rid:1,offset:1,token:"fixture-token".into(),screen:"fixture-screen".into(),
+        controller_id:"fixture-controller".into(),name:"test".into(),
+    };
+    let expected_name="google sdk_google_atv64_amati_x86_64";
+    let event=|seq:i64,row:Value|json!([seq,["loungeStatus",{"devices":[row,{"type":"REMOTE_CONTROL","deviceName":"Not the TV"}]}]]);
+    s.apply(event(1,json!({"type":"LOUNGE_SCREEN","name":"YouTube on TV","screenName":expected_name})),&mut p)?;
+    assert!(state.lock().unwrap()["reported_name"].is_null());
+    s.apply(json!([2,["nowPlaying",{"state":1}]]),&mut p)?;
+    {
+        let st=state.lock().unwrap();
+        assert_eq!(st["reported_name"],expected_name);
+        assert_eq!(st["reported_name_fields"],json!({"name":"generic","screenName":"distinct","deviceName":"absent"}));
+    }
+    let cases=[
+        (json!({"type":"LOUNGE_SCREEN","deviceName":expected_name}),Some(expected_name),"available",json!({"name":"absent","screenName":"absent","deviceName":"distinct"})),
+        (json!({"type":"LOUNGE_SCREEN","name":"YouTube on TV","screenName":expected_name,"deviceName":expected_name}),Some(expected_name),"available",json!({"name":"generic","screenName":"distinct","deviceName":"distinct"})),
+        (json!({"type":"LOUNGE_SCREEN","name":"YouTube on TV","screenName":"One","deviceName":"Two"}),None,"ambiguous",json!({"name":"generic","screenName":"conflict","deviceName":"conflict"})),
+        (json!({"type":"LOUNGE_SCREEN","name":"YouTube on TV","deviceName":"fixture-token","screenName":expected_name}),None,"rejected",json!({"name":"generic","screenName":"distinct","deviceName":"rejected"})),
+        (json!({"type":"LOUNGE_SCREEN","name":"YouTube on TV","deviceName":"YouTube"}),None,"generic",json!({"name":"generic","screenName":"absent","deviceName":"generic"})),
+        (json!({"type":"LOUNGE_SCREEN","screenId":"wrong","deviceName":expected_name}),None,"identity_mismatch",Value::Null),
+    ];
+    for (i,(row,want,status,fields)) in cases.into_iter().enumerate() {
+        s.apply(event(3+i as i64,row),&mut p)?;
+        let st=state.lock().unwrap();
+        assert_eq!(st["reported_name"],json!(want));
+        assert_eq!(st["reported_name_status"],status);
+        assert_eq!(st["reported_name_fields"],fields);
+    }
+    let response=json!({"screens":[{"screenId":"fixture-screen","loungeToken":"fixture-token","name":"YouTube on TV","deviceName":expected_name}]});
+    let fields=json!({"name":"generic","screenName":"absent","deviceName":"distinct"});
+    assert_eq!(lookup_name_fields(&response,"fixture-screen","fixture-token",true),fields);
+    assert_eq!(lookup_name_fields(&response,"fixture-screen","fixture-token",false),fields);
+    assert!(lookup_name_fields(&response,"wrong","fixture-token",true).is_null());
+    assert!(lookup_name_fields(&response,"fixture-screen","wrong",false).is_null());
+    assert!(lookup_name_fields(&json!({"screens":[{"status":"online","deviceName":expected_name}]}),"fixture-screen","fixture-token",false).is_null());
+    assert_eq!(lookup_name_fields(&json!({"screens":[{"screenId":"fixture-screen","deviceName":expected_name}]}),"fixture-screen","fixture-token",false),
+        json!({"name":"absent","screenName":"absent","deviceName":"distinct"}));
+    assert!(lookup_name_fields(&json!({"screens":[response["screens"][0].clone(),response["screens"][0].clone()]}),"fixture-screen","fixture-token",true).is_null());
+    p.observe_name_lookup_fields(&fields,&fields);
+    let st=state.lock().unwrap();
+    assert!(st["reported_name"].is_null(),"lookup names are not adopted");
+    assert_eq!(st["reported_name_auth_fields"],fields);
+    assert_eq!(st["reported_name_availability_fields"],fields);
+    drop(st);
+    p.reset();
+    let st=state.lock().unwrap();
+    assert!(st["reported_name_fields"].is_null());
+    assert!(st["reported_name_auth_fields"].is_null());
+    assert!(st["reported_name_availability_fields"].is_null());
     Ok(())
 }
