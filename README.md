@@ -163,3 +163,21 @@ The implementation is informed by Cast V2 / MDX protocol references
 (cast-sender, oxicast, PyChromecast) and originated from iSponsorBlockTV by
 dmunozv04. GPL-3.0-or-later; see `LICENSE`. Cargo dependencies retain their
 own licenses, pinned in `Cargo.lock`.
+
+
+### Core update while the TV is playing (r8)
+The new engine can offer a clean Playing/Paused boundary, close only its
+controller transports, join all retained tasks and adopt the next signed
+image in the existing process. It never sends a playback stop/pause or
+volume mutation to make an update eligible. With multiple TVs, all workers
+must offer or park before the online readers detach. An uncertain/muted/ad,
+pending-command, active capture or unjoined-task condition remains a deferral:
+the backend holds the staged signed payload and retries automatically. A
+never-bound receiver with no local ownership can park without pretending
+that the remote TV is offline. The optional health readiness hint only
+schedules an attempt; it does not authorize the signed handoff. On abort,
+the old worker resumes/rebinds. Active video continues independently of a
+short controller reconnection, and a real-TV test is needed to quantify
+that control gap. An r7-to-r8 transition still obeys the running r7 engine's
+older admission rules; stopping service deliberately remains an immediate
+alternative.

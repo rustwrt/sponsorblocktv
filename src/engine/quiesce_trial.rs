@@ -12,11 +12,13 @@ const MAX_PREPARE: Duration = Duration::from_secs(2);
 const OFFLINE_TTL: Duration = Duration::from_secs(4);
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct OfflineProof {
+pub(super) struct ParkProof {
     observed: Instant,
+    generation: Option<u64>,
 }
-impl OfflineProof {
-    pub(super) fn at(observed: Instant) -> Self { Self { observed } }
+impl ParkProof {
+    pub(super) fn at(observed: Instant) -> Self { Self { observed, generation:None } }
+    fn controlled(observed:Instant,generation:u64)->Self { Self {observed,generation:Some(generation)} }
     fn expires(self) -> Instant { self.observed + OFFLINE_TTL }
     fn fresh(self, now: Instant) -> bool { now >= self.observed && now < self.expires() }
 }
@@ -39,7 +41,8 @@ impl Candidate {
 struct Preparation {
     generation: u64,
     until: Instant,
-    parked: BTreeMap<u32, OfflineProof>,
+    parked: BTreeMap<u32, ParkProof>,
+    online_offers:BTreeSet<u32>,
     candidate: Option<Candidate>,
     committing: bool,
 }
@@ -48,6 +51,7 @@ struct State {
     generation: u64,
     workers: BTreeSet<u32>,
     active: BTreeSet<u32>,
+    hints:BTreeSet<u32>,
     mutation_active: bool,
     preparation: Option<Preparation>,
 }
@@ -62,6 +66,7 @@ impl Coordinator {
                 generation: 0,
                 workers: workers.into_iter().collect(),
                 active: BTreeSet::new(),
+                hints:BTreeSet::new(),
                 mutation_active: false,
                 preparation: None,
             }),
@@ -97,10 +102,50 @@ impl Coordinator {
             generation,
             until: Instant::now() + wait,
             parked: BTreeMap::new(),
+            online_offers:BTreeSet::new(),
             candidate, committing:false,
         });
         self.changed.notify_all();
         Some(generation)
+    }
+    // Scheduling hint only. The manager must still verify the candidate,
+    // run prepare, and commit after actual joins. No authorization here.
+    pub(super) fn ready_hint(&self)->bool{
+        let Ok(mut s)=self.state.lock()else{return false;};
+        self.expire(&mut s);
+        !s.mutation_active && s.preparation.is_none() && s.hints.len()==s.workers.len()
+    }
+    fn set_hint(&self,id:u32,eligible:bool){
+        let Ok(mut s)=self.state.lock()else{return;};
+        if !s.workers.contains(&id){return;}
+        if eligible{s.hints.insert(id);}else{s.hints.remove(&id);}
+    }
+    // Workers observe the exact current preparation at an ordinary session
+    // boundary. Waking a retry sleeper is not proof of quiescence.
+    pub(super) fn requested_generation(&self)->Option<u64>{
+        let mut s=self.state.lock().ok()?;
+        self.expire(&mut s);
+        s.preparation.as_ref().filter(|p|!p.committing).map(|p|p.generation)
+    }
+    // Do not disrupt a clean online worker merely because another TV is
+    // busy. Offer readiness from a live lease; only when every registered
+    // worker is either parked or offering may the online workers detach.
+    // An offer is never sufficient for final commit.
+    fn online_offer(&self,id:u32,generation:u64,eligible:bool)->bool{
+        let Ok(mut s)=self.state.lock()else{return false;};
+        self.expire(&mut s);
+        if !s.active.contains(&id){return false;}
+        let count=s.workers.len();
+        let Some(p)=s.preparation.as_mut().filter(|p|p.generation==generation&&!p.committing) else{return false;};
+        if eligible{p.online_offers.insert(id);}else{p.online_offers.remove(&id);}
+        eligible && p.parked.len()+p.online_offers.iter().filter(|i|!p.parked.contains_key(i)).count()==count
+    }
+    fn wait_retry(&self,delay:Duration){
+        let Ok(mut s)=self.state.lock() else{return;};
+        self.expire(&mut s);
+        if s.preparation.is_none(){
+            let _guard=self.changed.wait_timeout_while(s,delay,|s|s.preparation.is_none());
+        }
     }
     /// Mutation admission and network admission share the same mutex.
     /// Hold the mutation lease until the command enqueue or policy save AND
@@ -119,7 +164,7 @@ impl Coordinator {
     /// and resume the existing worker rather than stalling vital restores.
     /// A parked worker remains blocked until abort/expiry; it cannot race a
     /// reconnect against a coordinator's readiness observation.
-    pub(super) fn enter(self: &Arc<Self>, id: u32, proof: Option<OfflineProof>) -> Option<NetworkLease> {
+    pub(super) fn enter(self: &Arc<Self>, id: u32, proof: Option<ParkProof>) -> Option<NetworkLease> {
         let mut s = self.state.lock().ok()?;
         if !s.workers.contains(&id) || s.active.contains(&id) { return None; }
         let mut parked_generation = None;
@@ -145,7 +190,7 @@ impl Coordinator {
                 continue;
             }
             let now = Instant::now();
-            let Some(proof) = proof.filter(|proof| proof.fresh(now)) else {
+            let Some(proof) = proof.filter(|proof| proof.fresh(now) && proof.generation.is_none_or(|g|g==p.generation)) else {
                 // Fail closed, never turn an unknown/reconnecting worker
                 // into an artificial disconnected one to force readiness.
                 s.preparation = None;
@@ -153,6 +198,7 @@ impl Coordinator {
                 continue;
             };
             parked_generation = Some(p.generation);
+            p.online_offers.remove(&id);
             p.parked.insert(id, proof);
             let until = Self::deadline(p);
             self.changed.notify_all();
@@ -253,7 +299,7 @@ impl Drop for NetworkLease {
 pub(super) struct Worker {
     gate: Arc<Coordinator>,
     id: u32,
-    proof: Option<OfflineProof>,
+    proof: Option<ParkProof>,
     bind_ever_started: bool,
     pub(super) tasks: Arc<super::teardown_trial::TaskGroup>,
 }
@@ -265,8 +311,44 @@ impl Worker {
         // Consume the previous observation on entry into a real attempt;
         // it can never authorize subsequent prepare generations.
         self.tasks.reap_finished();
-        let proof = self.proof.take().filter(|_| player_clean && !self.bind_ever_started && self.tasks.drained());
-        self.gate.enter(self.id, proof)
+        let clean=player_clean && !self.bind_ever_started && self.tasks.drained();
+        let proof=if clean {
+            self.proof.take().filter(|p|p.fresh(Instant::now())).or_else(|| {
+                // This is local ownership evidence, not a claim that the TV
+                // is offline. No bind was attempted since the last certified
+                // teardown and no retained task or audio/command exists.
+                Some(ParkProof::at(Instant::now()))
+            })
+        } else { self.proof=None; None };
+        let lease=self.gate.enter(self.id, proof);
+        self.gate.set_hint(self.id,false);
+        lease
+    }
+    pub(super) fn requested_generation(&self)->Option<u64>{self.gate.requested_generation()}
+    pub(super) fn wait_retry(&self,delay:Duration,clean:bool){
+        self.gate.set_hint(self.id,clean && !self.bind_ever_started && self.tasks.drained());
+        self.gate.wait_retry(delay)
+    }
+    pub(super) fn set_hint(&self,eligible:bool){self.gate.set_hint(self.id,eligible)}
+    pub(super) fn offer_online(&self,generation:u64,eligible:bool)->bool{self.gate.online_offer(self.id,generation,eligible)}
+    // All session handles must actually join, within the original prepare
+    // generation. Never turn a still-running task into a proof.
+    pub(super) fn drain_for(&self,generation:u64)->bool{
+        loop {
+            self.tasks.reap_finished();
+            if self.tasks.drained(){return self.requested_generation()==Some(generation);}
+            if self.requested_generation()!=Some(generation){return false;}
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    pub(super) fn finish_controlled(&mut self,generation:u64,clean_before:bool,clean_after:bool,
+                                    discarded:bool,idle_closed:bool){
+        self.proof=None;
+        if clean_before && clean_after && !discarded && idle_closed && self.tasks.drained() &&
+            self.requested_generation()==Some(generation) {
+            self.bind_ever_started=false;
+            self.proof=Some(ParkProof::controlled(Instant::now(),generation));
+        }
     }
     pub(super) fn started_bind(&mut self) {
         self.bind_ever_started = true;
@@ -279,7 +361,7 @@ impl Worker {
     pub(super) fn finish_certified(&mut self, explicit_offline:Option<Instant>, clean_before_reset:bool,
                                   clean_after_reset:bool,discarded_commands:bool,idle_closed:bool) {
         if idle_closed && clean_before_reset && clean_after_reset && !discarded_commands &&
-            self.tasks.drained() && explicit_offline.is_some_and(|t|OfflineProof::at(t).fresh(Instant::now())) {
+            self.tasks.drained() && explicit_offline.is_some_and(|t|ParkProof::at(t).fresh(Instant::now())) {
             self.bind_ever_started=false;
         }
         self.finish(explicit_offline,clean_before_reset,clean_after_reset,discarded_commands);
@@ -289,7 +371,7 @@ impl Worker {
         self.proof = explicit_offline
             .filter(|_| clean_before_reset && clean_after_reset && !discarded_commands
                 && !self.bind_ever_started && self.tasks.drained())
-            .map(OfflineProof::at);
+            .map(ParkProof::at);
     }
 }
 
@@ -306,13 +388,13 @@ fn quiesce_trial_ready_requires_all_workers_and_abort_resumes_same_worker() {
         let gate = Arc::clone(&gate);
         let tx = tx.clone();
         joins.push(thread::spawn(move || {
-            let lease = gate.enter(id, Some(OfflineProof::at(Instant::now()))).unwrap();
+            let lease = gate.enter(id, Some(ParkProof::at(Instant::now()))).unwrap();
             tx.send(id).unwrap();
             drop(lease);
         }));
     }
     assert!(gate.wait_ready(generation));
-    assert!(gate.enter(1,Some(OfflineProof::at(Instant::now()))).is_none()); // duplicate parked worker
+    assert!(gate.enter(1,Some(ParkProof::at(Instant::now()))).is_none()); // duplicate parked worker
     assert!(rx.try_recv().is_err()); // neither worker could begin a new attempt
     assert!(!gate.abort(generation + 1));
     assert!(gate.abort(generation));
@@ -346,7 +428,7 @@ fn quiesce_trial_timeout_releases_parked_worker_and_stale_proof_aborts() {
     let (tx, rx) = mpsc::channel();
     let g = Arc::clone(&gate);
     let worker = thread::spawn(move || {
-        let _lease = g.enter(1, Some(OfflineProof::at(Instant::now()))).unwrap();
+        let _lease = g.enter(1, Some(ParkProof::at(Instant::now()))).unwrap();
         tx.send(()).unwrap();
     });
     // Missing worker #2 means never ready; expiry unblocks #1 autonomously,
@@ -356,7 +438,7 @@ fn quiesce_trial_timeout_releases_parked_worker_and_stale_proof_aborts() {
     worker.join().unwrap();
     let next = gate.prepare(MAX_PREPARE).unwrap();
     let stale = Instant::now().checked_sub(OFFLINE_TTL + Duration::from_secs(1)).unwrap();
-    let _lease = gate.enter(1, Some(OfflineProof::at(stale))).unwrap();
+    let _lease = gate.enter(1, Some(ParkProof::at(stale))).unwrap();
     assert!(!gate.ready(next));
 }
 
@@ -415,7 +497,7 @@ fn quiesce_trial_commit_lease_holds_worker_past_prepare_expiry() {
     let g=gate.prepare_candidate(Duration::from_millis(600),candidate.clone()).unwrap();
     let (tx,rx)=mpsc::channel();
     let other=gate.clone();
-    let w=thread::spawn(move || {let _lease=other.enter(1,Some(OfflineProof::at(Instant::now()))).unwrap();tx.send(()).unwrap();});
+    let w=thread::spawn(move || {let _lease=other.enter(1,Some(ParkProof::at(Instant::now()))).unwrap();tx.send(()).unwrap();});
     assert!(gate.wait_ready(g));
     let commit=gate.commit(g,&candidate).unwrap();
     thread::sleep(Duration::from_millis(650));
@@ -439,4 +521,79 @@ fn quiesce_trial_certified_prior_bind_requires_drain_offline_and_audio() {
     w.finish_certified(Some(Instant::now()),false,true,false,true);assert!(w.proof.is_none());
     w.finish_certified(Some(Instant::now()),true,true,true,true);assert!(w.proof.is_none());
     w.finish_certified(Some(Instant::now()),true,true,false,true);assert!(w.proof.is_some());
+}
+
+#[test]
+fn handoff_online_offers_are_not_commit_and_wait_for_other_receivers(){
+    let gate=Coordinator::new([1,2]);
+    let a=gate.enter(1,None).unwrap();
+    let b=gate.enter(2,None).unwrap();
+    let generation=gate.prepare(MAX_PREPARE).unwrap();
+    assert!(!gate.online_offer(1,generation,true));
+    assert!(!gate.online_offer(2,generation,false));
+    assert!(!gate.ready(generation));
+    assert!(gate.online_offer(2,generation,true));
+    assert!(gate.online_offer(1,generation,true));
+    assert!(!gate.ready(generation)); // offers do not substitute actual drained leases
+    assert!(!gate.online_offer(2,generation,false));
+    assert!(!gate.online_offer(1,generation,true));
+    drop(a);drop(b);assert!(gate.abort(generation));
+}
+
+#[test]
+fn handoff_never_bound_unknown_can_park_without_claiming_offline(){
+    use std::{sync::mpsc,thread};
+    let gate=Coordinator::new([1]);
+    let generation=gate.prepare(MAX_PREPARE).unwrap();
+    let g=gate.clone();
+    let (tx,rx)=mpsc::channel();
+    let worker=thread::spawn(move|| {
+        let mut w=Worker::new(g,1);
+        let _lease=w.enter(true).unwrap();
+        tx.send(()).unwrap();
+    });
+    assert!(gate.wait_ready(generation));
+    assert!(rx.try_recv().is_err());
+    assert!(gate.abort(generation));
+    worker.join().unwrap();
+}
+
+#[test]
+fn handoff_retry_is_woken_by_prepare_not_long_backoff(){
+    use std::{sync::mpsc,thread};
+    let gate=Coordinator::new([1]);let g=gate.clone();
+    let (tx,rx)=mpsc::channel();
+    let w=thread::spawn(move|| {
+        let mut worker=Worker::new(g,1);
+        worker.wait_retry(Duration::from_secs(30),true);
+        let _lease=worker.enter(true).unwrap();
+        tx.send(()).unwrap();
+    });
+    let generation=gate.prepare(MAX_PREPARE).unwrap();
+    assert!(gate.wait_ready(generation));
+    assert!(rx.try_recv().is_err());assert!(gate.abort(generation));
+    w.join().unwrap();
+}
+
+#[test]
+fn handoff_controlled_teardown_requires_actual_join_and_exact_generation(){
+    use std::sync::mpsc;
+    let gate=Coordinator::new([1]);let mut w=Worker::new(gate.clone(),1);
+    w.started_bind();let lease=gate.enter(1,None).unwrap();
+    let (tx,rx)=mpsc::channel();
+    let token=w.tasks.spawn("retained-test",move |_|{rx.recv().unwrap();}).unwrap();
+    let generation=gate.prepare(MAX_PREPARE).unwrap();
+    w.finish_controlled(generation,true,true,false,true);
+    assert!(w.bind_ever_started && w.proof.is_none());
+    tx.send(()).unwrap();
+    assert!(w.drain_for(generation));assert!(token.joined());
+    w.finish_controlled(generation,true,true,true,true);
+    assert!(w.bind_ever_started && w.proof.is_none());
+    w.finish_controlled(generation,true,true,false,true);
+    assert!(!w.bind_ever_started && w.proof.is_some());
+    assert!(!gate.ready(generation));drop(lease);
+    assert!(gate.abort(generation));
+    let next=gate.prepare(MAX_PREPARE).unwrap();
+    // A stale generation-bound proof cannot authorize a second generation.
+    let _lease=w.enter(true).unwrap();assert!(!gate.ready(next));
 }

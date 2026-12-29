@@ -108,6 +108,7 @@ mod runtime {
             self.ring.start(now).map_err(|_|CaptureError::Internal)?;
             Ok(json!({"started":true,"window_seconds":60,"max_events":256,"retained_events":32}))
         }
+        pub fn active(&mut self)->bool{self.ring.valid(Instant::now())}
         pub fn read(&mut self)->Value{self.ring.snapshot(Instant::now())}
         pub fn stop(&mut self)->Value{self.ring.stop();json!({"stopped":true})}
     }

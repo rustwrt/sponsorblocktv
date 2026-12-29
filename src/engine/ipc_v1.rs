@@ -210,10 +210,19 @@ impl Server {
     fn call(&mut self,devices:&[Device],method:&str,p:&Map<String,Value>)->ApiResult {
         if matches!(method,"health"|"status"|"device.list") {
             if !p.is_empty(){return Err(ApiError::invalid())}
-            if method=="health" {let resources=self.resource_snapshot();return Ok(json!({"resources":resources,"service":"running","epoch":self.epoch,"pid":std::process::id(),"core":identity::engine_info(),"limits":{"request_bytes":MAX_REQUEST,"response_bytes":MAX_RESPONSE,"replay_seconds":RETENTION.as_secs(),"history_entries":MAX_HISTORY,"debug_window_seconds":60,"debug_max_events":256,"debug_retained_events":32}}))}
+            if method=="health" {
+                let resources=self.resource_snapshot();
+                #[cfg(any(test, feature = "handoff-runtime"))]
+                let hint=self.trial_gate.as_ref().map(|g|json!(g.ready_hint())).unwrap_or(Value::Null);
+                #[cfg(not(any(test, feature = "handoff-runtime")))]
+                let hint=Value::Null;
+                let result=json!({"handoff_ready_hint":hint,"resources":resources,"service":"running","epoch":self.epoch,"pid":std::process::id(),"core":identity::engine_info(),"limits":{"request_bytes":MAX_REQUEST,"response_bytes":MAX_RESPONSE,"replay_seconds":RETENTION.as_secs(),"history_entries":MAX_HISTORY,"debug_window_seconds":60,"debug_max_events":256,"debug_retained_events":32}});
+                return Ok(result);
+            } else {
             let mut snapshots=Vec::new();
             for d in devices {let s=d.state.lock().map_err(|_|ApiError::internal())?;self.observe(&s);snapshots.push(self.snapshot(&s));}
             return Ok(json!({"devices":snapshots,"resources":self.resource_snapshot()}));
+            }
         }
         let device=p.get("id").and_then(Value::as_str).filter(|s|safe_id(s,128)).ok_or_else(ApiError::invalid)?;
         if matches!(method,"debug.events.start"|"debug.events.read"|"debug.events.stop") {

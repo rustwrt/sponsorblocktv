@@ -420,10 +420,12 @@ fn session(p: &mut Player, commands: &mpsc::Receiver<Value>, s: Session) -> Resu
     #[cfg(not(any(test, feature = "handoff-runtime")))]
     { session_inner(p,commands,s) }
     #[cfg(any(test, feature = "handoff-runtime"))]
-    { session_inner(p,commands,s,None) }
+    { session_inner(p,commands,s,None,None,&mut None) }
 }
 fn session_inner(p:&mut Player,commands:&mpsc::Receiver<Value>,mut s:Session,
-                 #[cfg(any(test, feature = "handoff-runtime"))] tasks:Option<Arc<super::teardown_trial::TaskGroup>>) -> Result<()> {
+                 #[cfg(any(test, feature = "handoff-runtime"))] tasks:Option<Arc<super::teardown_trial::TaskGroup>>,
+                 #[cfg(any(test, feature = "handoff-runtime"))] worker:Option<&super::quiesce_trial::Worker>,
+                 #[cfg(any(test, feature = "handoff-runtime"))] handoff:&mut Option<u64>) -> Result<()> {
     // All early returns (including partial spawn failure) cancel owned trial
     // tasks. The worker still retains the group and reaps outside quiescence.
     #[cfg(any(test, feature = "handoff-runtime"))]
@@ -469,6 +471,8 @@ fn session_inner(p:&mut Player,commands:&mpsc::Receiver<Value>,mut s:Session,
     // An idle TV can stay in Lounge without emitting playback updates.
     // Probe an unconfirmed bind promptly instead of waiting for a playback timeout.
     let mut waiting_for_playback = !p.connected();
+    #[cfg(any(test, feature = "handoff-runtime"))]
+    let mut sampled_prepare=None;
     loop {
         #[cfg(any(test, feature = "handoff-runtime"))]
         if let Some(group)=tasks.as_ref() { group.reap_finished(); }
@@ -558,6 +562,28 @@ fn session_inner(p:&mut Player,commands:&mpsc::Receiver<Value>,mut s:Session,
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => return Err("reader".into()),
             _ => {}
+        }
+        #[cfg(any(test, feature = "handoff-runtime"))]
+        if let Some(w)=worker{w.set_hint(!gate.control && p.handoff_online_candidate());}
+        #[cfg(any(test, feature = "handoff-runtime"))]
+        if let Some((w,generation))=worker.and_then(|w|w.requested_generation().map(|g|(w,g))) {
+            let eligible=!gate.control && !gate.probe && p.handoff_online_clean();
+            if w.offer_online(generation,eligible){
+                // No command is sent to the TV. Close the old receive
+                // stream and cancel idle writers; the outer worker proves
+                // actual joins before it can park for this generation.
+                *handoff=Some(generation);
+                reader.close();
+                return Err("controlled handoff boundary".into());
+            }
+            // Stay online and consume receiver events while other workers
+            // reach a boundary; no new commands are scheduled during the
+            // short clean offer. An ad/audio event withdraws it next loop.
+            if eligible {continue;}
+            if sampled_prepare!=Some(generation) && !p.in_ad() && !p.audio_waiting(){
+                sampled_prepare=Some(generation);
+                poll=Instant::now();volume=true;volume_retry=poll;
+            }
         }
         if p.connected() {
             waiting_for_playback = false;
@@ -763,6 +789,8 @@ fn run_loop(p: &mut Player, commands: mpsc::Receiver<Value>, screen: String, con
             .expect("trial worker admission"));
         #[cfg(any(test, feature = "handoff-runtime"))]
         let mut explicit_offline = None;
+        #[cfg(any(test, feature = "handoff-runtime"))]
+        let mut handoff=None;
         let outcome = (|| -> Result<()> {
             if token.is_empty() || renewed.elapsed().as_secs() > 1800 {
                 token = auth(&screen)?;
@@ -803,7 +831,7 @@ fn run_loop(p: &mut Player, commands: mpsc::Receiver<Value>, screen: String, con
             p.last = Instant::now();
             #[cfg(any(test, feature = "handoff-runtime"))]
             if let Some(t)=trial.as_ref() {
-                return session_inner(p,&commands,s,Some(t.tasks.clone()));
+                return session_inner(p,&commands,s,Some(t.tasks.clone()),Some(t),&mut handoff);
             }
             session(p, &commands, s)
         })();
@@ -830,7 +858,7 @@ fn run_loop(p: &mut Player, commands: mpsc::Receiver<Value>, screen: String, con
         }
         // Disconnected immediately, with reason/counter/timer apart.
         #[cfg(any(test, feature = "handoff-runtime"))]
-        let clean_before_reset=p.handoff_trial_clean();
+        let clean_before_reset=if handoff.is_some(){p.handoff_online_clean()}else{p.handoff_trial_clean()};
         p.reset();
         p.set_retry(plan.retry_count, plan.wait_ms, plan.reason);
         #[cfg(any(test, feature = "handoff-runtime"))]
@@ -844,8 +872,13 @@ fn run_loop(p: &mut Player, commands: mpsc::Receiver<Value>, screen: String, con
             // The outer worker's own cached TLS stream would otherwise stay
             // live after a matching negative availability observation.
             drop(net::take_idle());
-            t.tasks.reap_finished();
-            t.finish_certified(explicit_offline,clean_before_reset,p.handoff_trial_clean(),trial_discarded,true);
+            if let Some(generation)=handoff {
+                let drained=t.drain_for(generation);
+                t.finish_controlled(generation,clean_before_reset,p.handoff_trial_clean(),trial_discarded,drained);
+            }else{
+                t.tasks.reap_finished();
+                t.finish_certified(explicit_offline,clean_before_reset,p.handoff_trial_clean(),trial_discarded,true);
+            }
         }
         #[cfg(any(test, feature = "handoff-runtime"))]
         drop(trial_lease);
@@ -866,6 +899,8 @@ fn run_loop(p: &mut Player, commands: mpsc::Receiver<Value>, screen: String, con
             );
         }
         last_error = category.to_owned();
+        #[cfg(any(test, feature = "handoff-runtime"))]
+        if let Some(t)=trial.as_ref(){t.wait_retry(Duration::from_millis(wait),p.handoff_trial_clean());continue;}
         thread::sleep(Duration::from_millis(wait));
     }
 }
@@ -1020,11 +1055,34 @@ pub mod fixture {
     use std::sync::atomic::AtomicUsize;
     static READS: AtomicUsize = AtomicUsize::new(0);
     static SKIPS: AtomicUsize = AtomicUsize::new(0);
+    static ACTIVE_MUTATIONS:AtomicUsize=AtomicUsize::new(0);
     pub fn reply(
         url: &str,
         post: Option<&str>,
         mut send: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<()> {
+        // Separate synthetic playing fixture; no actual Lounge traffic or
+        // playback mutations, and the reader remains live until cancelled.
+        if url.contains("loungeIdToken=fixture-active") || post.is_some_and(|v|v.contains("loungeIdToken=fixture-active")){
+            let mut frame=|events:Value|->Result<()> {
+                let data=events.to_string();send(format!("{}\n{data}",data.len()).as_bytes())
+            };
+            if url.contains("RID=1&VER=8"){
+                return frame(json!([[0,["c","session"]],[1,["S","global"]],[2,["nowPlaying",{"state":1}]]]));
+            }
+            if let Some(body)=post{
+                if !body.contains("req0__sc=getVolume")&&!body.contains("req0__sc=getNowPlaying"){
+                    ACTIVE_MUTATIONS.fetch_add(1,Ordering::SeqCst);
+                }
+                return Ok(());
+            }
+            frame(json!([[3,["onVolumeChanged",{"muted":false,"volume":32}]]]))?;
+            for n in 4..64 {
+                thread::sleep(Duration::from_millis(20));
+                frame(json!([[n,["nowPlaying",{"state":1}]]]))?;
+            }
+            return Err("fixture reader did not stop".into());
+        }
         let events = if url.contains("RID=1&VER=8") {
             json!([[0,["c","session"]],[1,["S","global"]],[2,["nowPlaying",{"state":"1"}]]])
         } else if let Some(body) = post {
@@ -1059,6 +1117,35 @@ pub mod fixture {
         for part in wire.as_bytes().chunks(7) {
             send(part)?
         }
+        Ok(())
+    }
+    #[test]
+    fn active_playing_handoff_drains_real_session_without_playback_or_volume_write()->Result<()>{
+        use super::super::quiesce_trial::{Coordinator,Worker};
+        let coord=Coordinator::new([0]);
+        let mut worker=Worker::new(coord.clone(),0);
+        let state=Arc::new(Mutex::new(json!({"policy_overrides":{"mute_ads":"0","skip_ads":"0","skip_sponsorblock":"0"}})));
+        let mut p=Player::new(state,PathBuf::from("/nonexistent/sbtv-active-stats"),json!({}),0.)?;
+        p.reset();
+        p.attach_trial_metadata(worker.tasks.clone());
+        let (_tx,rx)=mpsc::sync_channel(1);
+        let lease=worker.enter(p.handoff_trial_clean()).unwrap();
+        worker.started_bind();
+        let s=bind(&mut p,"active-test","fixture-active")?;
+        let generation=coord.prepare(Duration::from_secs(2)).unwrap();
+        let mut boundary=None;
+        let error=session_inner(&mut p,&rx,s,Some(worker.tasks.clone()),Some(&worker),&mut boundary).unwrap_err();
+        assert_eq!(error.to_string(),"controlled handoff boundary");
+        assert_eq!(boundary,Some(generation));
+        assert!(p.playing() && p.handoff_online_clean());
+        assert_eq!(ACTIVE_MUTATIONS.load(Ordering::SeqCst),0);
+        p.reset();drop(net::take_idle());
+        assert!(worker.drain_for(generation));
+        worker.finish_controlled(generation,true,p.handoff_trial_clean(),false,true);
+        drop(lease);
+        let thread=thread::spawn(move||{let _lease=worker.enter(true).unwrap();});
+        assert!(coord.wait_ready(generation));
+        assert!(coord.abort(generation));thread.join().unwrap();
         Ok(())
     }
     #[test]

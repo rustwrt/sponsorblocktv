@@ -438,6 +438,37 @@ impl Player {
             // Active debug capture occurs only on a confirmed stream.
             // The trial worker also forbids prior bind/session transports.
     }
+    /// An online control session may be detached without a TV playback
+    /// command only at a fresh, confirmed clean content boundary. Remote
+    /// playback continues independently; the next image rebinds. Do not
+    /// hand over an unresolved mute, seek, manual command or debug capture.
+    #[cfg(any(test, feature = "handoff-runtime"))]
+    pub(super) fn handoff_online_candidate(&self)->bool{
+        if self.stats_dirty || self.audio_suppressed || self.audio_urgent() ||
+            self.trial_metadata_task.as_ref().is_some_and(|t|!t.joined()) ||
+            self.debug.lock().map_or(true,|mut c|c.active()){return false;}
+        let Ok(s)=self.state.lock() else{return false;};
+        s["connection"]=="connected" && matches!(s["playback"].as_i64(),Some(1|2)) &&
+            s["muted"]!=true &&
+            s["command_pending"]==false && s["ad_active"]!=true && s["ad_skip_pending"]!=true &&
+            s["auto_seek_pending"]!=true &&
+            !self.owned && self.owned_volume.is_none() && self.restore.is_none() &&
+            self.restore_until.is_none() && self.mute_sent.is_none() && self.unmute_sent.is_none() &&
+            self.mute_at.is_none() && self.ad.is_none() && self.ad_started.is_none() &&
+            self.pending.is_none() && self.pending_video.is_empty() && self.manual_deadline.is_none_or(|t|Instant::now()>=t) &&
+            self.seek.is_none() && self.lookup.is_none()
+    }
+    #[cfg(any(test, feature = "handoff-runtime"))]
+    pub(super) fn handoff_online_clean(&self)->bool{
+        if !self.handoff_online_candidate() ||
+            self.content_at.is_none_or(|t|t.elapsed()>=Duration::from_secs(5)) ||
+            self.volume_at.is_none_or(|t|t.elapsed()>=Duration::from_secs(5)){return false;}
+        if self.trial_audio_unresolved && !self.trial_unmuted_serial.is_some_and(|serial|
+            self.trial_metadata_group.as_ref().is_some_and(|g|g.write_serial()==Some(serial))){return false;}
+        let Ok(s)=self.state.lock()else{return false;};
+        s["mute_known"]==true && s["muted"]==false &&
+            s["volume"].as_i64().is_some_and(|v|(0..=100).contains(&v))
+    }
     pub fn playing(&self) -> bool {
         self.state.lock().unwrap()["playback"] == 1
     }
@@ -1863,6 +1894,29 @@ mod tests {
         p.reset();
         p.retry = Instant::now() + Duration::from_secs(300);
         p
+    }
+    #[test]
+    fn handoff_online_playing_paused_requires_fresh_clean_audio_and_no_pending(){
+        let mut p=player();
+        {let mut s=p.state.lock().unwrap();s["connection"]=json!("connected");s["playback"]=json!(1);
+         s["mute_known"]=json!(true);s["muted"]=json!(false);s["volume"]=json!(32);}
+        p.content_at=Some(Instant::now());
+        p.volume_at=Some(Instant::now());
+        assert!(p.handoff_online_clean());
+        p.state.lock().unwrap()["playback"]=json!(2);
+        assert!(p.handoff_online_clean());
+        p.state.lock().unwrap()["command_pending"]=json!(true);
+        assert!(!p.handoff_online_clean());
+        p.state.lock().unwrap()["command_pending"]=json!(false);
+        p.owned=true;assert!(!p.handoff_online_clean());p.owned=false;
+        p.state.lock().unwrap()["muted"]=json!(true);
+        assert!(!p.handoff_online_clean());
+        p.state.lock().unwrap()["muted"]=json!(false);
+        p.volume_at=Some(Instant::now()-Duration::from_secs(6));
+        assert!(!p.handoff_online_clean());
+        p.volume_at=Some(Instant::now());
+        p.state.lock().unwrap()["ad_active"]=json!(true);
+        assert!(!p.handoff_online_clean());
     }
     #[test]
     fn transport_trial_audio_expiry_requires_complete_unmuted_sample_and_no_later_write() {
