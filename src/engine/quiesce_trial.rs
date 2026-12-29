@@ -164,10 +164,15 @@ impl Coordinator {
     /// and resume the existing worker rather than stalling vital restores.
     /// A parked worker remains blocked until abort/expiry; it cannot race a
     /// reconnect against a coordinator's readiness observation.
+    #[cfg(test)]
     pub(super) fn enter(self: &Arc<Self>, id: u32, proof: Option<ParkProof>) -> Option<NetworkLease> {
+        self.enter_with_cleanup(id, proof, || {})
+    }
+    fn enter_with_cleanup(self: &Arc<Self>, id: u32, proof: Option<ParkProof>, cleanup: impl FnOnce()) -> Option<NetworkLease> {
         let mut s = self.state.lock().ok()?;
         if !s.workers.contains(&id) || s.active.contains(&id) { return None; }
         let mut parked_generation = None;
+        let mut cleanup=Some(cleanup);
         loop {
             self.expire(&mut s);
             let Some(p) = s.preparation.as_mut() else {
@@ -197,6 +202,17 @@ impl Coordinator {
                 self.changed.notify_all();
                 continue;
             };
+            // A never-bound worker may retain its verified idle HTTPS socket
+            // between availability checks. Close it BEFORE publishing any park
+            // proof. The preparation decision and park insertion both occur
+            // under this mutex, so a prepare racing ordinary retry cannot miss
+            // the close. The cleanup is only dropping local idle TLS (no
+            // protocol shutdown, DNS, socket read/write or task join). Recheck
+            // generation/expiry on the next iteration before claiming a park.
+            if let Some(close)=cleanup.take(){
+                close();
+                continue;
+            }
             parked_generation = Some(p.generation);
             p.online_offers.remove(&id);
             p.parked.insert(id, proof);
@@ -320,9 +336,15 @@ impl Worker {
                 Some(ParkProof::at(Instant::now()))
             })
         } else { self.proof=None; None };
-        let lease=self.gate.enter(self.id, proof);
+        let lease=self.gate.enter_with_cleanup(self.id, proof, || drop(super::net::take_idle()));
         self.gate.set_hint(self.id,false);
         lease
+    }
+    // No previous binding or outstanding transport ownership. Retaining a
+    // verified idle connection is only a performance optimization, not an
+    // offline assertion. The gate closes it before publishing any park proof.
+    pub(super) fn can_keep_idle(&self,clean_before:bool,clean_after:bool,discarded:bool)->bool{
+        !self.bind_ever_started && clean_before && clean_after && !discarded && self.tasks.drained()
     }
     pub(super) fn requested_generation(&self)->Option<u64>{self.gate.requested_generation()}
     pub(super) fn wait_retry(&self,delay:Duration,clean:bool){
@@ -596,4 +618,44 @@ fn handoff_controlled_teardown_requires_actual_join_and_exact_generation(){
     let next=gate.prepare(MAX_PREPARE).unwrap();
     // A stale generation-bound proof cannot authorize a second generation.
     let _lease=w.enter(true).unwrap();assert!(!gate.ready(next));
+}
+
+#[test]
+fn reconnect_idle_cleanup_precedes_park_and_normal_admission_keeps_idle(){
+    use std::{sync::{mpsc, Arc, atomic::{AtomicBool,Ordering}},thread};
+    let gate=Coordinator::new([1]);let closed=Arc::new(AtomicBool::new(false));
+    let flag=closed.clone();
+    let lease=gate.enter_with_cleanup(1,Some(ParkProof::at(Instant::now())),move||flag.store(true,Ordering::SeqCst)).unwrap();
+    assert!(!closed.load(Ordering::SeqCst));drop(lease);
+    let generation=gate.prepare(MAX_PREPARE).unwrap();
+    let (close_start,close_seen)=mpsc::channel();
+    let g=gate.clone();let flag=closed.clone();
+    let worker=thread::spawn(move||{
+        let _lease=g.enter_with_cleanup(1,Some(ParkProof::at(Instant::now())),move||{
+            flag.store(true,Ordering::SeqCst);close_start.send(()).unwrap();
+        }).unwrap();
+    });
+    assert!(gate.wait_ready(generation));assert!(closed.load(Ordering::SeqCst));
+    close_seen.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert!(gate.abort(generation));worker.join().unwrap();
+}
+
+#[test]
+fn reconnect_keeps_idle_only_without_ownership_or_retained_tasks(){
+    let gate=Coordinator::new([1]);let mut worker=Worker::new(gate,1);
+    assert!(worker.can_keep_idle(true,true,false));
+    assert!(!worker.can_keep_idle(false,true,false));
+    assert!(!worker.can_keep_idle(true,false,false));
+    assert!(!worker.can_keep_idle(true,true,true));
+    let (tx,rx)=std::sync::mpsc::channel();
+    let token=worker.tasks.spawn("idle-retention-test",move |_|{rx.recv().unwrap();}).unwrap();
+    assert!(!worker.can_keep_idle(true,true,false));
+    tx.send(()).unwrap();
+    let deadline=Instant::now()+Duration::from_secs(1);
+    while !token.joined(){
+        assert!(Instant::now()<deadline);worker.tasks.reap_finished();std::thread::yield_now();
+    }
+    assert!(worker.can_keep_idle(true,true,false));
+    worker.started_bind();
+    assert!(!worker.can_keep_idle(true,true,false));
 }

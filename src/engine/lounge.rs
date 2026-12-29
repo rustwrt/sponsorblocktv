@@ -707,18 +707,16 @@ struct RetryPlan {
 }
 /// Map a session failure to the separate reason/retry fields. The
 /// connection value itself is always "disconnected" here; backoff
-/// timing and token/direct-bind recovery keep their previous rules.
+/// remains fast for offline TVs; auth/direct-bind recovery stays unchanged.
 fn retry_plan(
     error: &str,
     was_connected: bool,
     urgent_refresh: bool,
     failures: &mut u32,
-    offline_count: &mut u32,
     retry_count: &mut u32,
 ) -> RetryPlan {
     if was_connected {
         *failures = 0;
-        *offline_count = 0;
         *retry_count = 0;
     }
     let mut clear_token = false;
@@ -745,8 +743,7 @@ fn retry_plan(
         0
     } else if reason == "offline" {
         *failures = 0;
-        *offline_count = offline_count.saturating_add(1);
-        if *offline_count <= 30 { 1000 } else { 2000 }
+        1000
     } else {
         *failures = (*failures + 1).min(6);
         (200u64 << (*failures - 1)).min(1500)
@@ -774,7 +771,6 @@ fn run_loop(p: &mut Player, commands: mpsc::Receiver<Value>, screen: String, con
     let mut renewed = Instant::now();
     let mut token = String::new();
     let mut failures = 0u32;
-    let mut offline_count = 0u32;
     let mut retry_count = 0u32;
     let mut direct_bind = false;
     let mut last_error = String::new();
@@ -847,7 +843,6 @@ fn run_loop(p: &mut Player, commands: mpsc::Receiver<Value>, screen: String, con
             p.connected(),
             urgent_refresh,
             &mut failures,
-            &mut offline_count,
             &mut retry_count,
         );
         if plan.clear_token {
@@ -869,15 +864,25 @@ fn run_loop(p: &mut Player, commands: mpsc::Receiver<Value>, screen: String, con
         }
         #[cfg(any(test, feature = "handoff-runtime"))]
         if let Some(t)=trial.as_mut() {
-            // The outer worker's own cached TLS stream would otherwise stay
-            // live after a matching negative availability observation.
-            drop(net::take_idle());
+            // Keep the same-origin HTTPS transport across read-only offline
+            // retries only with no previous binding/retained ownership. A
+            // prepare closes it at gate admission, before any worker parks.
+            // Prior bindings still require actual idle close, fresh explicit
+            // offline evidence and task joins before retiring their latch.
             if let Some(generation)=handoff {
+                drop(net::take_idle());
                 let drained=t.drain_for(generation);
                 t.finish_controlled(generation,clean_before_reset,p.handoff_trial_clean(),trial_discarded,drained);
             }else{
                 t.tasks.reap_finished();
-                t.finish_certified(explicit_offline,clean_before_reset,p.handoff_trial_clean(),trial_discarded,true);
+                let clean_after=p.handoff_trial_clean();
+                if plan.reason=="offline" && t.can_keep_idle(clean_before_reset,clean_after,trial_discarded){
+                    // Do not publish an offline certificate with idle TLS open.
+                    t.finish(None,clean_before_reset,clean_after,trial_discarded);
+                }else{
+                    drop(net::take_idle());
+                    t.finish_certified(explicit_offline,clean_before_reset,clean_after,trial_discarded,true);
+                }
             }
         }
         #[cfg(any(test, feature = "handoff-runtime"))]
@@ -1193,34 +1198,34 @@ fn no_screen_then_join() -> Result<()> {
 
 #[test]
 fn retry_plan_keeps_reason_counter_and_timer_separate() {
-    let (mut f, mut o, mut r) = (0, 0, 0);
-    // TV off from a proven connection: first retry, 1 s, then 2 s
-    // after 30 offline attempts; counter keeps counting.
-    let plan = retry_plan("offline:screenDisconnected", true, false, &mut f, &mut o, &mut r);
+    let (mut f, mut r) = (0, 0);
+    // TV off from a proven connection: 1s, including long offline periods,
+    // while the retry counter keeps counting.
+    let plan = retry_plan("offline:screenDisconnected", true, false, &mut f, &mut r);
     assert_eq!((plan.reason, plan.wait_ms, plan.retry_count), ("offline", 1000, 1));
-    for _ in 0..29 {
-        retry_plan("offline", false, false, &mut f, &mut o, &mut r);
+    for i in 2..=3600 {
+        let plan=retry_plan("offline", false, false, &mut f, &mut r);
+        assert_eq!((plan.reason, plan.wait_ms, plan.retry_count), ("offline", 1000, i));
+        assert!(!plan.clear_token && !plan.direct_bind);
     }
-    let plan = retry_plan("offline", false, false, &mut f, &mut o, &mut r);
-    assert_eq!((plan.reason, plan.wait_ms, plan.retry_count), ("offline", 2000, 31));
-    assert_eq!(retry_plan("screen_missing", false, false, &mut f, &mut o, &mut r).reason, "offline");
+    assert_eq!(retry_plan("screen_missing", false, false, &mut f, &mut r).reason, "offline");
     // Auth: sanitized reason, token cleared, exponential backoff.
-    let (mut f, mut o, mut r) = (0, 0, 0);
-    let plan = retry_plan("HTTP 401", true, false, &mut f, &mut o, &mut r);
+    let (mut f, mut r) = (0, 0);
+    let plan = retry_plan("HTTP 401", true, false, &mut f, &mut r);
     assert_eq!((plan.reason, plan.wait_ms, plan.retry_count, plan.clear_token),
                ("auth_error", 200, 1, true));
-    let plan = retry_plan("auth", false, false, &mut f, &mut o, &mut r);
+    let plan = retry_plan("auth", false, false, &mut f, &mut r);
     assert_eq!((plan.wait_ms, plan.retry_count), (400, 2));
     // Urgent refresh: due now, backoff counter untouched.
-    let plan = retry_plan("HTTP 401", true, true, &mut f, &mut o, &mut r);
+    let plan = retry_plan("HTTP 401", true, true, &mut f, &mut r);
     assert_eq!((plan.wait_ms, plan.retry_count), (0, 1));
     assert_eq!(f, 0);
     // Stale stream recovery order is unchanged.
-    let (mut f, mut o, mut r) = (0, 0, 0);
-    assert!(retry_plan("stale", false, false, &mut f, &mut o, &mut r).direct_bind);
-    assert!(retry_plan("stream", false, false, &mut f, &mut o, &mut r).clear_token);
+    let (mut f, mut r) = (0, 0);
+    assert!(retry_plan("stale", false, false, &mut f, &mut r).direct_bind);
+    assert!(retry_plan("stream", false, false, &mut f, &mut r).clear_token);
     // Unknown failures never leak their text into the reason.
-    let plan = retry_plan("secret-token-fixture", false, false, &mut f, &mut o, &mut r);
+    let plan = retry_plan("secret-token-fixture", false, false, &mut f, &mut r);
     assert_eq!(plan.reason, "network_error");
 }
 #[test]

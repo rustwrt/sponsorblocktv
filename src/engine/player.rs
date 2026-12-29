@@ -294,7 +294,7 @@ pub struct Player {
     unmute_sent: Option<Instant>,
     ad_started: Option<Instant>,
     stats_visible: Option<bool>,
-    stats_day: Option<i64>,
+    stats_day: Option<statistics::CalendarStamp>,
     stats_dirty: bool,
     stats_retry: Instant,
     stats_path: PathBuf,
@@ -699,28 +699,38 @@ impl Player {
         if !self.stats_dirty {return;}
         self.stats_retry=Instant::now();
         if let Some(stats)=&self.stats {
-            if save(&self.stats_path,&stats.value()).is_ok(){self.stats_dirty=false;}
-            else{eprintln!("Unable to save statistics");}
+            let canonical=stats.value();
+            if save(&self.stats_path,&canonical).is_ok(){
+                self.stats_dirty=false;
+                // Canonical schema1 remains durable and rollback compatible;
+                // optional local history is written only on actual delta, not
+                // UI polling. Failed sidecar write cannot hold up handoff or
+                // lose lifetime counters; next load conservatively marks partial.
+                if save(&statistics::local_path(&self.stats_path),&stats.local_value(&canonical)).is_err(){
+                    eprintln!("Unable to save local statistics history");
+                }
+            }else{eprintln!("Unable to save statistics");}
         }
     }
     fn record(&mut self,s:&mut Value,kind:&str,seconds:f64){
         if s["policy_overrides"]["statistics"]!="1" {return;}
         let Some(delta)=statistics::Counts::event(kind,seconds)else{return;};
         self.session.add(delta);
-        if let Some(stats)=self.stats.as_mut(){if stats.record(delta,statistics::utc_day()){self.stats_dirty=true;}}
+        if let Some(stats)=self.stats.as_mut(){if stats.record_at(delta,statistics::utc_now()){self.stats_dirty=true;}}
         self.stats_visible=None;self.flush_statistics();
     }
     pub(super) fn refresh_statistics(&mut self){
         let state=self.state.clone();let mut s=state.lock().unwrap();
         let visible=s["policy_overrides"]["statistics"]=="1";
-        let day=statistics::utc_day();
+        let cal=statistics::Calendar::current();
+        let day=self.stats.as_ref().and_then(|v|v.calendar_stamp(cal));
         if visible&&self.stats_dirty&&self.stats_retry.elapsed()>=Duration::from_secs(30){self.flush_statistics();}
         if self.stats_visible==Some(visible)&&self.stats_day==day{return;}
         self.stats_visible=Some(visible);self.stats_day=day;
         if visible{
             s["segment_stats"]=self.session.public();
             s["lifetime_stats"]=self.stats.as_ref().map(|v|v.total().public()).unwrap_or(Value::Null);
-            s["period_stats"]=self.stats.as_ref().map(|v|v.periods(day)).unwrap_or(Value::Null);
+            s["period_stats"]=self.stats.as_ref().map(|v|v.calendar_periods(cal)).unwrap_or(Value::Null);
         }else{s["segment_stats"]=Value::Null;s["lifetime_stats"]=Value::Null;s["period_stats"]=Value::Null;}
     }
     fn finish_ad(&mut self, s: &mut Value, skipped: bool) {
