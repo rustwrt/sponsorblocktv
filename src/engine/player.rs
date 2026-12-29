@@ -283,6 +283,75 @@ struct Ad {
     duration: f64,
     manual: bool,
 }
+// Receiver display metadata is not identity or proof of a connection.
+// Inspect only the current authenticated roster's single screen row.
+// Never infer a friendly name from an opaque identifier or model.
+fn receiver_display_name(d: &Value, screen: &str, private_ids: &[&str])
+    -> (Option<String>, &'static str)
+{
+    let parsed;
+    let roster = if let Some(raw) = d["devices"].as_str() {
+        if raw.len() > 64 * 1024 { return (None, "rejected"); }
+        parsed = serde_json::from_str::<Value>(raw).unwrap_or(Value::Null);
+        parsed.as_array()
+    } else {
+        d["devices"].as_array()
+    };
+    let Some(roster) = roster else { return (None, "rejected"); };
+    if roster.len() > 128 || roster.iter().any(|r|
+        r["type"].as_str().is_none_or(str::is_empty))
+    {
+        return (None, "rejected");
+    }
+    let mut screens = roster.iter().filter(|r| r["type"] == "LOUNGE_SCREEN");
+    let Some(row) = screens.next() else { return (None, "absent"); };
+    if screens.next().is_some() { return (None, "ambiguous"); }
+    if screen.is_empty() || ["screenId", "screen_id"].iter().any(|k|
+        row.get(*k).is_some_and(|v| v.as_str() != Some(screen)))
+    {
+        return (None, "identity_mismatch");
+    }
+    // "name" is the roster field already consumed for controller rows.
+    // Other aliases have not been verified on this receiver protocol.
+    // Do not extract a value from them; a contradictory alias rejects
+    // an otherwise valid name rather than selecting a possibly wrong one.
+    let Some(raw) = row["name"].as_str() else {
+        return (None, if row["name"].is_null() { "absent" } else { "rejected" });
+    };
+    if raw.len() > 400 { return (None, "rejected"); }
+    let name = raw.trim();
+    if name.is_empty() { return (None, "absent"); }
+    if name.eq_ignore_ascii_case("YouTube on TV") || name.eq_ignore_ascii_case("YouTube") {
+        return (None, "generic");
+    }
+    if ["screenName", "deviceName"].iter().any(|k| row.get(*k).is_some_and(|v|
+        !v.is_null() && v.as_str().is_none_or(|a| !a.trim().is_empty() && a.trim() != name)))
+    {
+        return (None, "ambiguous");
+    }
+    let lower = name.to_ascii_lowercase();
+    let opaque = name.len() >= 24 && name.bytes().all(|b|
+        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'=' | b'+' | b'/'));
+    if name.chars().count() > 100 || opaque
+        || raw.chars().any(|c| c.is_control() || matches!(c,
+            '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' |
+            '\u{2028}' | '\u{2029}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}'))
+        || name.chars().any(|c| matches!(c, '/' | '\\' | '<' | '>' | '=' | '?' | '@'))
+        || lower.starts_with("www.") || lower.starts_with("http:")
+        || lower.starts_with("https:") || lower.starts_with("bearer ")
+        || lower.starts_with("token:") || lower.starts_with("token ")
+        || !name.chars().any(char::is_alphabetic)
+        || std::iter::once(screen).chain(private_ids.iter().copied())
+            .any(|id| !id.is_empty() && (name == id || (id.len() >= 8 && name.contains(id))))
+        || ["id", "screenId", "screen_id", "loungeToken", "loungeIdToken", "authToken"]
+            .iter().filter_map(|k|row[*k].as_str()).any(|id|
+                !id.is_empty() && (name == id || (id.len() >= 8 && name.contains(id))))
+    {
+        return (None, "rejected");
+    }
+    (Some(name.to_owned()), "available")
+}
+
 pub struct Player {
     debug: rustwrt_cast_core::survey_diag::Handle,
     state: State,
@@ -290,6 +359,7 @@ pub struct Player {
     pub last: Instant,
     screen_present: bool,
     roster_seen: bool,
+    receiver_name: Option<String>,
     mute_sent: Option<Instant>,
     unmute_sent: Option<Instant>,
     ad_started: Option<Instant>,
@@ -360,6 +430,7 @@ impl Player {
             last: now,
             screen_present: false,
             roster_seen: false,
+            receiver_name: None,
             mute_sent: None,
             unmute_sent: None,
             ad_started: None,
@@ -474,6 +545,27 @@ impl Player {
     }
     pub fn connected(&self) -> bool {
         self.state.lock().unwrap()["connection"] == "connected"
+    }
+    // Called only by the authenticated Session, after its sequence check.
+    pub(super) fn observe_receiver_name(&mut self, d: &Value, screen: &str, ids: &[&str]) {
+        let (name, status) = receiver_display_name(d, screen, ids);
+        self.receiver_name = name;
+        let mut s = self.state.lock().unwrap();
+        s["reported_name_status"] = json!(status);
+        if s["connection"] == "connected" {
+            Self::publish_receiver_name(&self.receiver_name, &mut s);
+        } else {
+            s["reported_name"] = Value::Null;
+            s["reported_name_source"] = Value::Null;
+        }
+    }
+    fn publish_receiver_name(name: &Option<String>, s: &mut Value) {
+        s["reported_name"] = json!(name);
+        s["reported_name_source"] = if name.is_some() { json!("lounge_receiver") } else { Value::Null };
+    }
+    fn clear_receiver_name(s: &mut Value) {
+        Self::publish_receiver_name(&None, s);
+        s["reported_name_status"] = json!("unobserved");
     }
     pub fn debug_handle(&self) -> rustwrt_cast_core::survey_diag::Handle {
         self.debug.clone()
@@ -612,8 +704,10 @@ impl Player {
         for k in ["seek_confirm_ms","ad_skip_confirm_ms","command_confirm_ms"]{s[k]=Value::Null;}
     }
     pub fn disconnect(&mut self, reason: &str) {
+        self.receiver_name = None;
         self.invalidate_command_timing();
         let mut s = self.state.lock().unwrap();
+        Self::clear_receiver_name(&mut s);
         s["connection"] = json!("disconnected");
         s["connection_reason"] = json!(reason);
     }
@@ -621,7 +715,9 @@ impl Player {
     /// consecutive attempts since the last proven connection and the
     /// scheduled delay before the next attempt.
     pub fn set_retry(&mut self, count: u32, wait_ms: u64, reason: &str) {
+        self.receiver_name = None;
         let mut s = self.state.lock().unwrap();
+        Self::clear_receiver_name(&mut s);
         s["connection"] = json!("disconnected");
         s["connection_reason"] = json!(reason);
         s["retry_count"] = json!(count);
@@ -633,6 +729,7 @@ impl Player {
     /// can explain the disconnect; `retry_in_ms` 0 means an attempt
     /// is due now. Auto Mute ownership handling is unchanged.
     pub fn reset(&mut self) {
+        self.receiver_name = None;
         self.invalidate_command_timing();
         self.lookup_generation=self.lookup_generation.wrapping_add(1);
         self.lookup_diag_key.clear();
@@ -682,6 +779,7 @@ impl Player {
             self.unmute_sent = None;
         }
         let mut s = self.state.lock().unwrap();
+        Self::clear_receiver_name(&mut s);
         if s["command_pending"] == true {
             s["command_status"] = json!("failed")
         }
@@ -774,6 +872,9 @@ impl Player {
         let code = num(&d["state"]).unwrap_or(-99.) as i32;
         if receiver_evidence(name, d) {
             self.last = Instant::now();
+            if s["connection"] != "connected" {
+                Self::publish_receiver_name(&self.receiver_name, &mut s);
+            }
             s["connection"] = json!("connected");
             s["connection_reason"] = Value::Null;
             s["retry_count"] = json!(0);

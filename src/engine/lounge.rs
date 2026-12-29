@@ -19,6 +19,8 @@ struct Session {
     rid: u64,
     offset: u64,
     token: String,
+    screen: String,
+    controller_id: String,
     name: String,
 }
 impl Session {
@@ -86,6 +88,12 @@ impl Session {
                 let screen_was_here = p.screen_here();
                 if let Some(d) = &self.debug_reader {
                     d.observe(name, &e[1][1]);
+                }
+                // Metadata must not confirm a connection. Publish only the
+                // bounded receiver name after independent receiver evidence.
+                if name == "loungeStatus" && !self.sid.is_empty() && !self.gsession.is_empty() {
+                    p.observe_receiver_name(&e[1][1], &self.screen,
+                        &[&self.token, &self.sid, &self.gsession, &self.controller_id]);
                 }
                 p.event(name, &e[1][1]);
                 // A full, newly sequenced roster removing the
@@ -156,7 +164,7 @@ fn trial_explicit_offline(v: &Value, screen: &str, token: &str) -> bool {
         && (row["screenId"].is_null() || screen_matches)
         && (row["loungeToken"].is_null() || token_matches)
 }
-fn bind(p: &mut Player, controller: &str, token: &str) -> Result<Session> {
+fn bind(p: &mut Player, screen: &str, controller: &str, token: &str) -> Result<Session> {
     let name = p.cfg["join_name"]
         .as_str()
         .unwrap_or("SponsorBlockTV")
@@ -192,6 +200,8 @@ fn bind(p: &mut Player, controller: &str, token: &str) -> Result<Session> {
         rid: 1,
         offset: 1,
         token: token.into(),
+        screen: screen.into(),
+        controller_id: controller.into(),
         name,
     };
     let mut frames = Frames::default();
@@ -836,7 +846,7 @@ fn run_loop(p: &mut Player, commands: mpsc::Receiver<Value>, screen: String, con
                 if !t.wait_prebind_transport(Duration::from_secs(3)) { return Err("trial transport draining".into()); }
                 t.started_bind();
             }
-            let s = bind(p, &controller, &token)?;
+            let s = bind(p, &screen, &controller, &token)?;
             p.last = Instant::now();
             #[cfg(any(test, feature = "handoff-runtime"))]
             if let Some(t)=trial.as_ref() {
@@ -989,7 +999,7 @@ fn resume_and_disconnect() -> Result<()> {
         aid: 1,
         rid: 1,
         offset: 1,
-        token: "dummy".into(),
+        screen: "fixture-screen".into(), controller_id: "fixture-controller".into(), token: "dummy".into(),
         name: "test".into(),
     };
     s.apply(json!([2,["nowPlaying",{"state":1}]]), &mut p)?;
@@ -1013,7 +1023,7 @@ fn resume_and_disconnect() -> Result<()> {
 fn full_roster_screen_loss_is_immediate_but_initial_or_bad_roster_is_not() -> Result<()> {
     let mut p = Player::new(Arc::new(Mutex::new(json!({}))), PathBuf::from("/nonexistent/test"), json!({}), 0.)?;
     p.reset();
-    let mut s = Session { debug_reader: None, sid: "a".into(), gsession: "b".into(), aid: 0, rid: 1, offset: 1, token: "dummy".into(), name: "test".into() };
+    let mut s = Session { debug_reader: None, sid: "a".into(), gsession: "b".into(), aid: 0, rid: 1, offset: 1, screen: "fixture-screen".into(), controller_id: "fixture-controller".into(), token: "dummy".into(), name: "test".into() };
     let event = |n, devices| json!([n, ["loungeStatus", {"devices": devices}]]);
     s.apply(event(1, json!([])), &mut p)?;
     assert!(p.waiting_for_screen());
@@ -1048,7 +1058,7 @@ fn debug_lounge_dedup_and_disconnect() -> Result<()> {
     let mut p = Player::new(Arc::new(Mutex::new(json!({}))), PathBuf::from("/nonexistent/test"), json!({}), 0.)?;
     let mut s = Session {
         sid: "a".into(), gsession: "b".into(), aid: 0, rid: 1, offset: 1,
-        token: "dummy".into(), name: "test".into(),
+        screen: "fixture-screen".into(), controller_id: "fixture-controller".into(), token: "dummy".into(), name: "test".into(),
         debug_reader: rustwrt_cast_core::survey_diag::ReaderEpoch::begin(p.debug_handle()),
     };
     // Capture cannot start before confirmed receiver evidence.
@@ -1150,7 +1160,7 @@ pub mod fixture {
         let (_tx,rx)=mpsc::sync_channel(1);
         let lease=worker.enter(p.handoff_trial_clean()).unwrap();
         worker.started_bind();
-        let s=bind(&mut p,"active-test","fixture-active")?;
+        let s=bind(&mut p,"fixture-screen","active-test","fixture-active")?;
         let generation=coord.prepare(Duration::from_secs(2)).unwrap();
         let mut boundary=None;
         let error=session_inner(&mut p,&rx,s,Some(worker.tasks.clone()),Some(&worker),&mut boundary).unwrap_err();
@@ -1172,7 +1182,7 @@ pub mod fixture {
         let state = Arc::new(Mutex::new(json!({"policy_overrides":{"skip_ads":"1"}})));
         let mut p = Player::new(state, PathBuf::from("/nonexistent/stats"), json!({}), 0.)?;
         let (_tx, rx) = mpsc::sync_channel(1);
-        let s = bind(&mut p, "test", "fixture")?;
+        let s = bind(&mut p, "fixture-screen", "test", "fixture")?;
         assert_eq!(session(&mut p, &rx, s).unwrap_err().to_string(), "offline:screenDisconnected");
         assert!(!p.connected());
         assert_eq!(READS.load(Ordering::SeqCst), 2);
@@ -1284,7 +1294,7 @@ fn volume_verification_keeps_request_sequence() -> Result<()> {
         aid: 2,
         rid: 1,
         offset: 1,
-        token: "test".into(),
+        screen: "fixture-screen".into(), controller_id: "fixture-controller".into(), token: "test".into(),
         name: "test".into(),
     };
     for (i, m) in [true, false].iter().enumerate() {
@@ -1326,5 +1336,75 @@ fn reader_shutdown_interrupts_idle_stream() -> Result<()> {
     drop(Reader { control: ctl.clone(), trial_cancel: None });
     assert_eq!(peer.read(&mut [0; 1])?, 0);
     assert!(ctl.attach(&sock).is_err());
+    Ok(())
+}
+
+#[test]
+fn receiver_name_requires_current_authenticated_roster_and_receiver_evidence() -> Result<()> {
+    let state = Arc::new(Mutex::new(json!({})));
+    let mut p = Player::new(state.clone(), PathBuf::from("/nonexistent/test"), json!({}), 0.)?;
+    p.reset();
+    let mut s = Session {
+        debug_reader: None, sid: "fixture-sid".into(), gsession: "fixture-session".into(),
+        aid: 0, rid: 1, offset: 1, token: "fixture-private-token".into(),
+        screen: "fixture-screen".into(), controller_id: "fixture-controller-id".into(),
+        name: "test".into(),
+    };
+    let event = |seq: i64, devices: Value| json!([seq,["loungeStatus",{"devices":devices}]]);
+    let name = "google sdk_google_atv64_amati_x86_64";
+    s.apply(event(1, json!([
+        {"type":"LOUNGE_SCREEN","screenId":"fixture-screen","name":name},
+        {"type":"REMOTE_CONTROL","name":"Not the TV"}
+    ])), &mut p)?;
+    assert!(!p.connected());
+    assert!(state.lock().unwrap()["reported_name"].is_null());
+    s.apply(json!([2,["nowPlaying",{"state":1}]]), &mut p)?;
+    assert!(p.connected());
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st["reported_name"],name);
+        assert_eq!(st["reported_name_source"],"lounge_receiver");
+        assert_eq!(st["reported_name_status"],"available");
+    }
+    // A stale roster cannot overwrite the current session name.
+    s.apply(event(1,json!([{"type":"LOUNGE_SCREEN","name":"Stale name"}])),&mut p)?;
+    assert_eq!(state.lock().unwrap()["reported_name"],name);
+    // Roster without explicit screenId is scoped by the authenticated
+    // session, never by the unrelated device id.
+    s.apply(event(3,json!([{"type":"LOUNGE_SCREEN","id":"endpoint-id","name":"Living room"}]).to_string().into()),&mut p)?;
+    assert_eq!(state.lock().unwrap()["reported_name"],"Living room");
+    let cases = [
+        (json!([{"type":"LOUNGE_SCREEN","name":"YouTube on TV"}]), "generic"),
+        (json!([{"type":"LOUNGE_SCREEN","screenId":"wrong","name":"Other TV"}]), "identity_mismatch"),
+        (json!([{"type":"LOUNGE_SCREEN","screenId":null,"name":"Other TV"}]), "identity_mismatch"),
+        (json!([{"type":"LOUNGE_SCREEN","name":"One"},{"type":"LOUNGE_SCREEN","name":"Two"}]), "ambiguous"),
+        (json!([{"type":"LOUNGE_SCREEN","name":"One","deviceName":"Two"}]), "ambiguous"),
+        (json!([{"type":"LOUNGE_SCREEN"},{"type":"REMOTE_CONTROL","name":"Other controller"}]), "absent"),
+        (json!([{"type":"LOUNGE_SCREEN","name":"fixture-private-token"}]), "rejected"),
+        (json!([{"type":"LOUNGE_SCREEN","name":"prefix fixture-screen"}]), "rejected"),
+        (json!([{"type":"LOUNGE_SCREEN","id":"endpoint-id","name":"endpoint-id"}]), "rejected"),
+        (json!([{"type":"LOUNGE_SCREEN","name":"https://example.invalid"}]), "rejected"),
+        (json!([{"type":"LOUNGE_SCREEN","name":"bad\u{202E}name"}]), "rejected"),
+        (json!([{"type":"LOUNGE_SCREEN","name":"bad\nname"}]), "rejected"),
+        (json!([{"type":"LOUNGE_SCREEN","name":"n".repeat(101)}]), "rejected"),
+        (json!([{"type":"LOUNGE_SCREEN","name":"0123456789abcdef0123456789abcdef"}]), "rejected"),
+        (json!([null]), "rejected"),
+    ];
+    for (i,(roster,reason)) in cases.into_iter().enumerate() {
+        s.apply(event(4+i as i64,roster),&mut p)?;
+        let st=state.lock().unwrap();
+        assert!(st["reported_name"].is_null(),"{reason}");
+        assert!(st["reported_name_source"].is_null(),"{reason}");
+        assert_eq!(st["reported_name_status"],reason);
+    }
+    s.apply(event(30,json!([{"type":"LOUNGE_SCREEN","name":"  Phòng khách  "}])),&mut p)?;
+    assert_eq!(state.lock().unwrap()["reported_name"],"Phòng khách");
+    // Recognized full roster removal clears metadata immediately.
+    assert!(s.apply(event(31,json!([{"type":"REMOTE_CONTROL","name":"Controller"}])),&mut p).is_err());
+    assert!(state.lock().unwrap()["reported_name"].is_null());
+    p.reset();
+    p.event("nowPlaying",&json!({"state":1}));
+    assert!(state.lock().unwrap()["reported_name"].is_null());
+    assert_eq!(state.lock().unwrap()["reported_name_status"],"unobserved");
     Ok(())
 }

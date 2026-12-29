@@ -302,7 +302,7 @@ impl Server {
             "has_next","has_previous","queue","queue_complete","up_next","autoplay","quality","speed",
             "ad_active","ad_can_skip","ad_skip_pending","ad_position","ad_duration","ad_skip_at","ad_skip_in",
             "ad_skip_estimated","ad_skippable","ad_first_event","ad_dispatch_ms","ad_mute_ms","ad_mute_attempts","ad_restore_ms","ad_mute_reason","ad_mute_blocked_count","ad_mute_eligible_ms","ad_skip_dispatch_ms","ad_volume_age_ms","ad_playback_age_ms","auto_seek_pending","command_pending","command_status",
-            "command_action","controller_count","policy_ready","segment_fetch_status","segment_fetch_ms","seek_confirm_ms","ad_skip_confirm_ms","command_confirm_ms"];
+            "command_action","controller_count","reported_name","reported_name_source","reported_name_status","policy_ready","segment_fetch_status","segment_fetch_ms","seek_confirm_ms","ad_skip_confirm_ms","command_confirm_ms"];
         // Same strict two-state rule as legacy RPC, even if an
         // internal writer ever stored something else.
         let mut normalized=s.clone();normalize_connection(&mut normalized);
@@ -394,6 +394,30 @@ mod tests {
         assert_eq!(h["result"]["core"]["connection_states"],json!(["connected","disconnected"]));
         assert_eq!(h["result"]["core"]["connection_reasons"],json!([null,"offline","auth_error","network_error"]));
         assert_eq!(h["result"]["core"]["connection_retry_fields"],json!(["connection_reason","retry_count","retry_in_ms"]));
+    }
+    #[test]
+    fn v1_reported_name_fields_are_optional_and_hidden_when_disconnected() {
+        let(d,_)=fixture();let devices=[d];let mut srv=Server::with_epoch("epoch".into());
+        {
+            let mut s=devices[0].state.lock().unwrap();
+            s["connection"]=json!("connected");
+            s["reported_name"]=json!("Living room");
+            s["reported_name_source"]=json!("lounge_receiver");
+            s["reported_name_status"]=json!("available");
+            s["receiver_raw_roster"]=json!({"name":"private fixture"});
+        }
+        let r=srv.dispatch(&devices,request("s","status",json!({})));
+        let d=&r["result"]["devices"][0];
+        assert_eq!(d["reported_name"],"Living room");
+        assert_eq!(d["reported_name_source"],"lounge_receiver");
+        assert_eq!(d["reported_name_status"],"available");
+        assert!(d.get("receiver_raw_roster").is_none());
+        devices[0].state.lock().unwrap()["connection"]=json!("disconnected");
+        let r=srv.dispatch(&devices,request("s2","status",json!({})));
+        let d=&r["result"]["devices"][0];
+        assert!(d["reported_name"].is_null());
+        assert!(d["reported_name_source"].is_null());
+        assert_eq!(d["reported_name_status"],"unobserved");
     }
     #[test]
     fn v1_snapshot_is_strictly_two_state_with_retry_fields(){
