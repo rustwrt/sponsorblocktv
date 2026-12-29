@@ -346,6 +346,19 @@ impl Worker {
     pub(super) fn can_keep_idle(&self,clean_before:bool,clean_after:bool,discarded:bool)->bool{
         !self.bind_ever_started && clean_before && clean_after && !discarded && self.tasks.drained()
     }
+    // A TLS dial returns its result before its thread necessarily exits.
+    // Reap completed handles before the pre-bind boundary; drained() alone
+    // sees retained handles and would reject even a successful fresh TLS
+    // connection. Running or poisoned tasks still prevent admission.
+    pub(super) fn wait_prebind_transport(&self, wait:Duration)->bool{
+        let deadline=Instant::now()+wait;
+        loop {
+            self.tasks.reap_finished();
+            if self.tasks.drained(){return true;}
+            if self.requested_generation().is_some() || Instant::now()>=deadline{return false;}
+            std::thread::sleep(Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now())));
+        }
+    }
     pub(super) fn requested_generation(&self)->Option<u64>{self.gate.requested_generation()}
     pub(super) fn wait_retry(&self,delay:Duration,clean:bool){
         self.gate.set_hint(self.id,clean && !self.bind_ever_started && self.tasks.drained());
@@ -658,4 +671,40 @@ fn reconnect_keeps_idle_only_without_ownership_or_retained_tasks(){
     assert!(worker.can_keep_idle(true,true,false));
     worker.started_bind();
     assert!(!worker.can_keep_idle(true,true,false));
+}
+
+#[test]
+fn reconnect_prebind_joins_completed_dials_and_refuses_live_loser(){
+    let gate=Coordinator::new([1]);let mut worker=Worker::new(gate,1);
+    let _lease=worker.enter(true).unwrap();
+    let (won,received)=std::sync::mpsc::channel();
+    let winner=worker.tasks.spawn("dial-winner-fixture",move |_|won.send(()).unwrap()).unwrap();
+    let (release,blocked)=std::sync::mpsc::channel();
+    let loser=worker.tasks.spawn("dial-loser-fixture",move |_|blocked.recv().unwrap()).unwrap();
+    received.recv_timeout(Duration::from_secs(1)).unwrap();
+    // A successful dial result does not itself prove the underlying task
+    // joined. The old pre-bind guard always refused this retained handle.
+    assert!(!worker.tasks.drained());
+    assert!(!worker.wait_prebind_transport(Duration::ZERO));
+    assert!(!loser.joined());
+    release.send(()).unwrap();
+    assert!(worker.wait_prebind_transport(Duration::from_secs(1)));
+    assert!(winner.joined() && loser.joined());
+    worker.started_bind();
+    assert!(!worker.can_keep_idle(true,true,false));
+}
+
+#[test]
+fn reconnect_prebind_does_not_park_or_wait_through_prepare_with_live_dial(){
+    let gate=Coordinator::new([1]);let mut worker=Worker::new(gate.clone(),1);
+    let lease=worker.enter(true).unwrap();
+    let (release,blocked)=std::sync::mpsc::channel();
+    let task=worker.tasks.spawn("dial-live-fixture",move |_|blocked.recv().unwrap()).unwrap();
+    let generation=gate.prepare(MAX_PREPARE).unwrap();
+    assert!(!worker.wait_prebind_transport(Duration::from_secs(30)));
+    assert!(!task.joined() && !gate.ready(generation));
+    release.send(()).unwrap();
+    assert!(gate.abort(generation));
+    assert!(worker.wait_prebind_transport(Duration::from_secs(1)));
+    assert!(task.joined());drop(lease);
 }

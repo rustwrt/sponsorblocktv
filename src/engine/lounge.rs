@@ -788,6 +788,13 @@ fn run_loop(p: &mut Player, commands: mpsc::Receiver<Value>, screen: String, con
         #[cfg(any(test, feature = "handoff-runtime"))]
         let mut handoff=None;
         let outcome = (|| -> Result<()> {
+            #[cfg(any(test, feature = "handoff-runtime"))]
+            if trial.as_ref().is_some_and(|t|!t.wait_prebind_transport(Duration::ZERO)) {
+                // Do not start another auth/availability dial while the old
+                // transport tasks (including a losing handshake) still own
+                // resources. The outer retry releases the gate then reaps.
+                return Err("trial transport draining".into());
+            }
             if token.is_empty() || renewed.elapsed().as_secs() > 1800 {
                 token = auth(&screen)?;
                 renewed = Instant::now();
@@ -820,7 +827,13 @@ fn run_loop(p: &mut Player, commands: mpsc::Receiver<Value>, screen: String, con
             if let Some(t)=trial.as_mut() {
                 // Never initiate a new binding while a retained old writer
                 // or reader might still act. This is restricted to retained-task mode.
-                if !t.tasks.drained() { return Err("trial transport draining".into()); }
+                // auth/availability may have created retained TLS dial
+                // handles during this attempt. Joining them now is essential:
+                // a fresh successful TLS dial otherwise makes drained() false
+                // forever on every retry, even when its thread has exited.
+                // A racing loser is allowed a bounded drain without issuing
+                // another request; never start a bind with a live handle.
+                if !t.wait_prebind_transport(Duration::from_secs(3)) { return Err("trial transport draining".into()); }
                 t.started_bind();
             }
             let s = bind(p, &controller, &token)?;
@@ -890,7 +903,8 @@ fn run_loop(p: &mut Player, commands: mpsc::Receiver<Value>, screen: String, con
         let wait = plan.wait_ms;
         let category = match error.as_str() {
             "auth" | "stale" | "stream" | "screen_missing" | "bind" | "connect" | "TLS handshake" | "offline"
-            | "offline:compromisedReceiver" | "offline:screenDisconnected" | "offline:stop" => {
+            | "offline:compromisedReceiver" | "offline:screenDisconnected" | "offline:stop"
+            | "trial transport draining" => {
                 error.as_str()
             }
             _ if error.starts_with("HTTP ") && error.len() == 8 => error.as_str(),
