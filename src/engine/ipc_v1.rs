@@ -302,7 +302,7 @@ impl Server {
             "has_next","has_previous","queue","queue_complete","up_next","autoplay","quality","speed",
             "ad_active","ad_can_skip","ad_skip_pending","ad_position","ad_duration","ad_skip_at","ad_skip_in",
             "ad_skip_estimated","ad_skippable","ad_first_event","ad_dispatch_ms","ad_mute_ms","ad_mute_attempts","ad_restore_ms","ad_mute_reason","ad_mute_blocked_count","ad_mute_eligible_ms","ad_skip_dispatch_ms","ad_volume_age_ms","ad_playback_age_ms","auto_seek_pending","command_pending","command_status",
-            "command_action","controller_count","reported_name","reported_name_source","reported_name_status","reported_name_fields","reported_name_auth_fields","reported_name_availability_fields","policy_ready","segment_fetch_status","segment_fetch_ms","seek_confirm_ms","ad_skip_confirm_ms","command_confirm_ms"];
+            "command_action","controller_count","reported_name","reported_name_source","reported_name_status","reported_name_fields","reported_name_auth_fields","reported_name_availability_fields","reported_name_device_info_status","reported_name_device_info_fields","policy_ready","segment_fetch_status","segment_fetch_ms","seek_confirm_ms","ad_skip_confirm_ms","command_confirm_ms"];
         // Same strict two-state rule as legacy RPC, even if an
         // internal writer ever stored something else.
         let mut normalized=s.clone();normalize_connection(&mut normalized);
@@ -423,6 +423,42 @@ mod tests {
         assert!(d["reported_name_source"].is_null());
         assert_eq!(d["reported_name_status"],"unobserved");
         assert!(d["reported_name_fields"].is_null());
+    }
+    #[test]
+    fn v1_device_info_provenance_and_diagnostic_allowlist() {
+        let(d,_)=fixture();let devices=[d];let mut srv=Server::with_epoch("epoch".into());
+        {
+            let mut s=devices[0].state.lock().unwrap();
+            s["connection"]=json!("connected");
+            s["reported_name"]=json!("Brand Model");
+            s["reported_name_source"]=json!("lounge_device_info");
+            s["reported_name_status"]=json!("available");
+            s["reported_name_device_info_status"]=json!("available");
+            s["reported_name_device_info_fields"]=json!({"brand":"distinct","model":"distinct","extra":"private"});
+            s["deviceInfo"]=json!({"private":"fixture"});
+        }
+        let r=srv.dispatch(&devices,request("s","status",json!({})));
+        let d=&r["result"]["devices"][0];
+        assert_eq!(d["reported_name"],"Brand Model");
+        assert_eq!(d["reported_name_source"],"lounge_device_info");
+        assert_eq!(d["reported_name_device_info_status"],"available");
+        assert_eq!(d["reported_name_device_info_fields"],json!({"brand":"distinct","model":"distinct"}));
+        assert!(d.get("deviceInfo").is_none());
+        {
+            let mut s=devices[0].state.lock().unwrap();
+            s["reported_name_source"]=json!("private invalid source");
+            s["reported_name_device_info_fields"]=json!({"brand":"private","model":"distinct"});
+        }
+        let r=srv.dispatch(&devices,request("s2","status",json!({})));
+        let d=&r["result"]["devices"][0];
+        assert!(d["reported_name"].is_null());
+        assert!(d["reported_name_source"].is_null());
+        assert!(d["reported_name_device_info_fields"].is_null());
+        devices[0].state.lock().unwrap()["connection"]=json!("disconnected");
+        let r=srv.dispatch(&devices,request("s3","status",json!({})));
+        let d=&r["result"]["devices"][0];
+        assert_eq!(d["reported_name_device_info_status"],"unobserved");
+        assert!(d["reported_name_device_info_fields"].is_null());
     }
     #[test]
     fn v1_snapshot_is_strictly_two_state_with_retry_fields(){

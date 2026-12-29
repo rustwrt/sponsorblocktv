@@ -1,0 +1,39 @@
+name: Recover failed Core CPUs (terminal helper)
+run-name: Recover Core build ${{ inputs.source_run }}
+on:
+  workflow_dispatch:
+    inputs:
+      source_run:
+        description: Original failed automatic Core run ID
+        required: true
+        type: string
+      source_sha:
+        description: Exact main source SHA
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: write
+
+# No workflow_run trigger: a successful build produces no helper run.
+# Not the source workflow's concurrency group: it must become terminal first.
+concurrency:
+  group: sponsorblocktv-core-recovery-${{ inputs.source_run }}
+  cancel-in-progress: false
+
+jobs:
+  recovery:
+    if: github.repository == 'rustwrt/sponsorblocktv-core' && github.ref == 'refs/heads/main' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Wait terminal, verify original matrix, rerun failed jobs once
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN: ${{ inputs.source_run }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: python3 ci/recover_core.py terminal-retry --repo "$GITHUB_REPOSITORY" --run "$SOURCE_RUN" --source "$SOURCE_SHA"

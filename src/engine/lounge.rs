@@ -1492,3 +1492,73 @@ fn receiver_aliases_are_consistent_and_lookup_fields_never_return_names() -> Res
     assert!(st["reported_name_availability_fields"].is_null());
     Ok(())
 }
+
+#[test]
+fn receiver_device_info_fallback_is_authenticated_bounded_and_current() -> Result<()> {
+    let state=Arc::new(Mutex::new(json!({})));
+    let mut p=Player::new(state.clone(),PathBuf::from("/nonexistent/test"),json!({}),0.)?;
+    p.reset();
+    let mut s=Session{
+        debug_reader:None,sid:"fixture-sid".into(),gsession:"fixture-session".into(),
+        aid:0,rid:1,offset:1,token:"fixture-private-token".into(),screen:"fixture-screen".into(),
+        controller_id:"fixture-controller".into(),name:"test".into()
+    };
+    let info=json!({"brand":"google","model":"sdk_google_atv64_amati_x86_64","other":"private fixture"});
+    let expected="google sdk_google_atv64_amati_x86_64";
+    let event=|seq:i64,rows:Value|json!([seq,["loungeStatus",{"devices":rows}]]);
+    s.apply(event(1,json!([{"type":"LOUNGE_SCREEN","screenId":"fixture-screen","name":"YouTube on TV","deviceInfo":info.to_string()}])),&mut p)?;
+    assert!(!p.connected());
+    assert!(state.lock().unwrap()["reported_name"].is_null());
+    s.apply(json!([2,["nowPlaying",{"state":1}]]),&mut p)?;
+    {
+        let st=state.lock().unwrap();
+        assert_eq!(st["reported_name"],expected);
+        assert_eq!(st["reported_name_source"],"lounge_device_info");
+        assert_eq!(st["reported_name_status"],"available");
+        assert_eq!(st["reported_name_device_info_status"],"available");
+        assert_eq!(st["reported_name_device_info_fields"],json!({"brand":"distinct","model":"distinct"}));
+        assert!(st.get("deviceInfo").is_none());
+        assert!(!st.to_string().contains("private fixture"));
+    }
+    let cases=[
+        (json!([{"type":"LOUNGE_SCREEN","deviceInfo":info.clone()}]),Some(expected),"lounge_device_info","available"),
+        (json!([{"type":"LOUNGE_SCREEN","name":"Living room","deviceInfo":info.clone()}]),Some("Living room"),"lounge_receiver","unobserved"),
+        (json!([{"type":"LOUNGE_SCREEN","name":"One","deviceName":"Two","deviceInfo":info.clone()}]),None,"","unobserved"),
+        (json!([{"type":"LOUNGE_SCREEN","name":"fixture-private-token","deviceInfo":info.clone()}]),None,"","unobserved"),
+        (json!([{"type":"LOUNGE_SCREEN","screenId":"wrong","deviceInfo":info.clone()}]),None,"","unobserved"),
+        (json!([{"type":"LOUNGE_SCREEN","deviceInfo":info.clone()},{"type":"LOUNGE_SCREEN","deviceInfo":info.clone()}]),None,"","unobserved"),
+        (json!([{"type":"LOUNGE_SCREEN"},{"type":"REMOTE_CONTROL","deviceInfo":info.clone()}]),None,"","absent"),
+        (json!([{"type":"LOUNGE_SCREEN","deviceInfo":{"brand":"google"}}]),None,"","absent"),
+        (json!([{"type":"LOUNGE_SCREEN","deviceInfo":{"brand":"google","model":"fixture-private-token"}}]),None,"","rejected"),
+        (json!([{"type":"LOUNGE_SCREEN","deviceInfo":{"brand":"google","id":"private-id","model":"private-id"}}]),None,"","rejected"),
+        (json!([{"type":"LOUNGE_SCREEN","deviceInfo":{"brand":"google","model":"https://example.invalid"}}]),None,"","rejected"),
+        (json!([{"type":"LOUNGE_SCREEN","deviceInfo":{"brand":"google","model":"bad\u{202e}name"}}]),None,"","rejected"),
+        (json!([{"type":"LOUNGE_SCREEN","deviceInfo":{"brand":"google","model":"m".repeat(101)}}]),None,"","rejected"),
+        (json!([{"type":"LOUNGE_SCREEN","deviceInfo":{"brand":"google","model":"sdk_0123456789abcdef0123456789abcdef"}}]),None,"","rejected"),
+        (json!([{"type":"LOUNGE_SCREEN","deviceInfo":{"brand":"google","model":"TV 123","other":"x".repeat(8192)}}]),None,"","rejected"),
+        (json!([{"type":"LOUNGE_SCREEN","deviceInfo":"{invalid JSON"}]),None,"","rejected"),
+        (json!([{"type":"LOUNGE_SCREEN","deviceInfo":r#"{"brand":"google","model":"One","model":"Two"}"#}]),None,"","rejected"),
+        (json!([{"type":"LOUNGE_SCREEN","deviceInfo":{"screenId":"wrong","brand":"google","model":"TV 123"}}]),None,"","rejected"),
+    ];
+    for (i,(rows,want,source,status)) in cases.into_iter().enumerate() {
+        s.apply(event(3+i as i64,rows),&mut p)?;
+        let st=state.lock().unwrap();
+        assert_eq!(st["reported_name"],json!(want),"case {i}");
+        assert_eq!(st["reported_name_device_info_status"],status,"case {i}");
+        if source.is_empty(){assert!(st["reported_name_source"].is_null(),"case {i}");}
+        else{assert_eq!(st["reported_name_source"],source,"case {i}");}
+    }
+    s.apply(event(40,json!([{"type":"LOUNGE_SCREEN","deviceInfo":info}])),&mut p)?;
+    assert_eq!(state.lock().unwrap()["reported_name"],expected);
+    p.disconnect("offline");
+    {
+        let st=state.lock().unwrap();
+        assert!(st["reported_name"].is_null());
+        assert!(st["reported_name_device_info_fields"].is_null());
+        assert_eq!(st["reported_name_device_info_status"],"unobserved");
+    }
+    p.reset();
+    p.event("nowPlaying",&json!({"state":1}));
+    assert!(state.lock().unwrap()["reported_name"].is_null());
+    Ok(())
+}

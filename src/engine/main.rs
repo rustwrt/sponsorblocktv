@@ -163,8 +163,9 @@ struct Device {
 pub fn normalize_connection(s: &mut Value) {
     if s["connection"] != "connected" {
         s["connection"] = json!("disconnected");
-        for k in ["reported_name", "reported_name_source","reported_name_fields","reported_name_auth_fields","reported_name_availability_fields"] { s[k] = Value::Null; }
+        for k in ["reported_name", "reported_name_source","reported_name_fields","reported_name_auth_fields","reported_name_availability_fields","reported_name_device_info_fields"] { s[k] = Value::Null; }
         s["reported_name_status"] = json!("unobserved");
+        s["reported_name_device_info_status"] = json!("unobserved");
         for k in ["ad_dispatch_ms","ad_mute_ms","ad_restore_ms","ad_mute_eligible_ms","ad_mute_attempts","ad_mute_reason","ad_mute_blocked_count","ad_skip_confirm_ms","seek_confirm_ms","command_confirm_ms","segment_fetch_status","segment_fetch_ms"]{s[k]=Value::Null;}
         if !matches!(s["connection_reason"].as_str(), Some("offline" | "auth_error" | "network_error")) {
             s["connection_reason"] = Value::Null;
@@ -172,6 +173,15 @@ pub fn normalize_connection(s: &mut Value) {
         if s["retry_count"].as_u64().is_none() { s["retry_count"] = json!(0); }
         if s["retry_in_ms"].as_u64().is_none() { s["retry_in_ms"] = json!(0); }
     } else {
+        if !matches!(s["reported_name_source"].as_str(),Some("lounge_receiver"|"lounge_device_info"))
+            || s["reported_name_status"]!="available" || !s["reported_name"].is_string() {
+            s["reported_name"]=Value::Null;
+            s["reported_name_source"]=Value::Null;
+        }
+        if !matches!(s["reported_name_device_info_status"].as_str(),Some("unobserved"|"absent"|"rejected"|"available")) {
+            s["reported_name_device_info_status"]=json!("unobserved");
+        }
+        s["reported_name_device_info_fields"]=player::public_device_info_fields(&s["reported_name_device_info_fields"]);
         for k in ["reported_name_fields","reported_name_auth_fields","reported_name_availability_fields"] {
             s[k]=player::public_name_fields(&s[k]);
         }

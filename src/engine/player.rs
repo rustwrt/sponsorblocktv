@@ -285,10 +285,18 @@ struct Ad {
 }
 // Receiver display metadata is not identity or proof of a connection.
 // Inspect only the current authenticated roster's single screen row.
-// Never infer a friendly name from an opaque identifier or model.
+// Never infer a friendly name from an opaque identifier. The reported
+// brand/model fallback is explicitly sourced metadata, not an inferred name.
 const RECEIVER_NAME_KEYS: [&str; 3] = ["name", "screenName", "deviceName"];
 
 fn classify_receiver_name(row: &Value, key: &str, screen: &str, private_ids: &[&str])
+    -> (Option<String>, &'static str)
+{
+    classify_name_component(row,key,screen,private_ids,false,100)
+}
+
+fn classify_name_component(row: &Value, key: &str, screen: &str, private_ids: &[&str],
+                           model: bool, max_chars: usize)
     -> (Option<String>, &'static str)
 {
     let Some(raw) = row[key].as_str() else {
@@ -300,7 +308,13 @@ fn classify_receiver_name(row: &Value, key: &str, screen: &str, private_ids: &[&
     let lower = name.to_ascii_lowercase();
     let opaque = name.len() >= 24 && name.bytes().all(|b|
         b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'=' | b'+' | b'/'));
-    if name.chars().count() > 100 || opaque
+    // A model field may legitimately contain long underscore-separated
+    // hardware descriptors. Still reject an unbroken opaque token, or
+    // a long opaque segment inside an otherwise model-shaped value.
+    let model_shape = model && name.contains('_') &&
+        name.split('_').all(|part| !part.is_empty() && part.len() < 24 &&
+            part.bytes().all(|b|b.is_ascii_alphanumeric() || b == b'-'));
+    if name.chars().count() > max_chars || (opaque && !model_shape)
         || raw.chars().any(|c| c.is_control() || matches!(c,
             '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' |
             '\u{2028}' | '\u{2029}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}'))
@@ -372,32 +386,150 @@ pub(super) fn public_name_fields(fields: &Value) -> Value {
     out
 }
 
-fn receiver_display_name(d: &Value, screen: &str, private_ids: &[&str])
+// Bound both encoded strings and already-decoded objects. The sink
+// counts serialized bytes only, retaining and emitting no deviceInfo data.
+struct MetadataBudget(usize);
+impl std::io::Write for MetadataBudget {
+    fn write(&mut self,b:&[u8])->std::io::Result<usize> {
+        if b.len()>self.0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"metadata size"));
+        }
+        self.0-=b.len(); Ok(b.len())
+    }
+    fn flush(&mut self)->std::io::Result<()> { Ok(()) }
+}
+
+// For the actual Lounge JSON-string representation, reject duplicate
+// known fields rather than silently taking the last one. Unknown fields
+// are skipped without ever entering the retained metadata map.
+fn parse_device_info(raw:&str)->Result<Value> {
+    struct InfoVisitor;
+    impl<'de> serde::de::Visitor<'de> for InfoVisitor {
+        type Value=Value;
+        fn expecting(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+            f.write_str("bounded device metadata object")
+        }
+        fn visit_map<M:serde::de::MapAccess<'de>>(self,mut map:M)->std::result::Result<Value,M::Error> {
+            let mut known=serde_json::Map::new();
+            let mut count=0;
+            while let Some(k)=map.next_key::<String>()? {
+                count+=1;
+                if count>64 {return Err(serde::de::Error::custom("metadata fields"));}
+                if matches!(k.as_str(),"brand"|"model"|"id"|"screenId"|"screen_id"|"loungeToken"|"loungeIdToken"|"authToken") {
+                    if known.contains_key(&k) {return Err(serde::de::Error::custom("duplicate metadata"));}
+                    known.insert(k,map.next_value::<Value>()?);
+                } else {
+                    let _:serde::de::IgnoredAny=map.next_value()?;
+                }
+            }
+            Ok(Value::Object(known))
+        }
+    }
+    let mut de=serde_json::Deserializer::from_str(raw);
+    let value=serde::Deserializer::deserialize_map(&mut de,InfoVisitor)?;
+    de.end()?;
+    Ok(value)
+}
+
+fn device_info_name(row:&Value,screen:&str,private_ids:&[&str])
     -> (Option<String>, &'static str, Value)
+{
+    const LIMIT: usize = 8192;
+    let parsed;
+    let info = match row.get("deviceInfo") {
+        None | Some(Value::Null) => return (None,"absent",Value::Null),
+        Some(Value::String(raw)) => {
+            if raw.len()>LIMIT { return (None,"rejected",Value::Null); }
+            parsed=match parse_device_info(raw) {
+                Ok(v)=>v, Err(_)=>return (None,"rejected",Value::Null)
+            };
+            &parsed
+        }
+        Some(v) => v,
+    };
+    if !info.is_object() || info.as_object().is_none_or(|o|o.len()>64)
+        || serde_json::to_writer(MetadataBudget(LIMIT),info).is_err()
+    { return (None,"rejected",Value::Null); }
+    // If the nested metadata explicitly names a screen identity, it too
+    // must agree. Do not treat a deviceInfo generic id as a screen id.
+    if ["screenId","screen_id"].iter().any(|k|
+        info.get(*k).is_some_and(|v|v.as_str()!=Some(screen)))
+    { return (None,"rejected",Value::Null); }
+    let mut known_ids=private_ids.to_vec();
+    for k in ["id","screenId","screen_id","loungeToken","loungeIdToken","authToken"] {
+        if let Some(id)=row[k].as_str() { known_ids.push(id); }
+    }
+    let component=|key,limit,model| {
+        let (name,status)=classify_name_component(info,key,screen,&known_ids,model,limit);
+        let placeholder=name.as_ref().is_some_and(|v|
+            ["unknown","undefined","null","none","n/a","youtube","youtube on tv"]
+                .iter().any(|p|v.eq_ignore_ascii_case(p)));
+        if status=="generic" || placeholder { (None,"rejected") } else { (name,status) }
+    };
+    let (brand,brand_status)=component("brand",48,false);
+    let (model,model_status)=component("model",100,true);
+    let fields=json!({"brand":brand_status,"model":model_status});
+    let (Some(brand),Some(model))=(brand,model) else {
+        return (None,if brand_status=="rejected"||model_status=="rejected"{"rejected"}else{"absent"},fields);
+    };
+    let display=format!("{brand} {model}");
+    if display.chars().count()>100 || display.len()>400 ||
+        std::iter::once(screen).chain(known_ids.iter().copied()).any(|id|
+            !id.is_empty() && (display==id || (id.len()>=8 && display.contains(id))))
+    { return (None,"rejected",fields); }
+    (Some(display),"available",fields)
+}
+
+pub(super) fn public_device_info_fields(fields:&Value)->Value {
+    if !fields.is_object() { return Value::Null; }
+    let mut out=json!({});
+    for k in ["brand","model"] {
+        let Some(status)=fields[k].as_str() else {return Value::Null;};
+        if !matches!(status,"distinct"|"absent"|"rejected") {return Value::Null;}
+        out[k]=json!(status);
+    }
+    out
+}
+
+type ReceiverName=Option<(String,&'static str)>;
+
+fn receiver_display_name(d: &Value, screen: &str, private_ids: &[&str])
+    -> (ReceiverName, &'static str, Value, &'static str, Value)
 {
     let parsed;
     let roster = if let Some(raw) = d["devices"].as_str() {
-        if raw.len() > 64 * 1024 { return (None, "rejected", Value::Null); }
+        if raw.len() > 64 * 1024 { return (None, "rejected", Value::Null, "unobserved", Value::Null); }
         parsed = serde_json::from_str::<Value>(raw).unwrap_or(Value::Null);
         parsed.as_array()
     } else {
         d["devices"].as_array()
     };
-    let Some(roster) = roster else { return (None, "rejected", Value::Null); };
+    let Some(roster) = roster else { return (None, "rejected", Value::Null, "unobserved", Value::Null); };
     if roster.len() > 128 || roster.iter().any(|r|
         r["type"].as_str().is_none_or(str::is_empty))
     {
-        return (None, "rejected", Value::Null);
+        return (None, "rejected", Value::Null, "unobserved", Value::Null);
     }
     let mut screens = roster.iter().filter(|r| r["type"] == "LOUNGE_SCREEN");
-    let Some(row) = screens.next() else { return (None, "absent", Value::Null); };
-    if screens.next().is_some() { return (None, "ambiguous", Value::Null); }
+    let Some(row) = screens.next() else { return (None, "absent", Value::Null, "unobserved", Value::Null); };
+    if screens.next().is_some() { return (None, "ambiguous", Value::Null, "unobserved", Value::Null); }
     if screen.is_empty() || ["screenId", "screen_id"].iter().any(|k|
         row.get(*k).is_some_and(|v| v.as_str() != Some(screen)))
     {
-        return (None, "identity_mismatch", Value::Null);
+        return (None, "identity_mismatch", Value::Null, "unobserved", Value::Null);
     }
-    receiver_name_fields(row, screen, private_ids)
+    let (name,status,fields)=receiver_name_fields(row,screen,private_ids);
+    if let Some(name)=name {
+        return (Some((name,"lounge_receiver")),status,fields,"unobserved",Value::Null);
+    }
+    if !matches!(status,"absent"|"generic") {
+        return (None,status,fields,"unobserved",Value::Null);
+    }
+    let (name,info_status,info_fields)=device_info_name(row,screen,private_ids);
+    if let Some(name)=name {
+        return (Some((name,"lounge_device_info")),"available",fields,info_status,info_fields);
+    }
+    (None,status,fields,info_status,info_fields)
 }
 
 pub struct Player {
@@ -407,7 +539,7 @@ pub struct Player {
     pub last: Instant,
     screen_present: bool,
     roster_seen: bool,
-    receiver_name: Option<String>,
+    receiver_name: ReceiverName,
     mute_sent: Option<Instant>,
     unmute_sent: Option<Instant>,
     ad_started: Option<Instant>,
@@ -596,11 +728,13 @@ impl Player {
     }
     // Called only by the authenticated Session, after its sequence check.
     pub(super) fn observe_receiver_name(&mut self, d: &Value, screen: &str, ids: &[&str]) {
-        let (name, status, fields) = receiver_display_name(d, screen, ids);
+        let (name, status, fields, info_status, info_fields) = receiver_display_name(d, screen, ids);
         self.receiver_name = name;
         let mut s = self.state.lock().unwrap();
         s["reported_name_status"] = json!(status);
         s["reported_name_fields"] = fields;
+        s["reported_name_device_info_status"] = json!(info_status);
+        s["reported_name_device_info_fields"] = info_fields;
         if s["connection"] == "connected" {
             Self::publish_receiver_name(&self.receiver_name, &mut s);
         } else {
@@ -613,14 +747,15 @@ impl Player {
         s["reported_name_auth_fields"] = public_name_fields(auth);
         s["reported_name_availability_fields"] = public_name_fields(availability);
     }
-    fn publish_receiver_name(name: &Option<String>, s: &mut Value) {
-        s["reported_name"] = json!(name);
-        s["reported_name_source"] = if name.is_some() { json!("lounge_receiver") } else { Value::Null };
+    fn publish_receiver_name(name: &ReceiverName, s: &mut Value) {
+        s["reported_name"] = json!(name.as_ref().map(|(n,_)|n));
+        s["reported_name_source"] = json!(name.as_ref().map(|(_,source)|*source));
     }
     fn clear_receiver_name(s: &mut Value) {
         Self::publish_receiver_name(&None, s);
         s["reported_name_status"] = json!("unobserved");
-        for k in ["reported_name_fields","reported_name_auth_fields","reported_name_availability_fields"] { s[k]=Value::Null; }
+        s["reported_name_device_info_status"]=json!("unobserved");
+        for k in ["reported_name_fields","reported_name_auth_fields","reported_name_availability_fields","reported_name_device_info_fields"] { s[k]=Value::Null; }
     }
     pub fn debug_handle(&self) -> rustwrt_cast_core::survey_diag::Handle {
         self.debug.clone()
