@@ -1807,6 +1807,7 @@ impl Player {
             && r["_command_ticket"] != s["_command_ticket"] {
                 drop(s);self.debug_manual(action,"not_dispatched",Some("stale_request"),None);return None;
             }
+        let mut failure="state_changed";
         if s["command_pending"] == true
             && s["connection"] == "connected"
             && s["policy_overrides"]["controller_mode"] != "passive"
@@ -1842,10 +1843,11 @@ impl Player {
                 drop(s);self.debug_manual(action,"dispatch_ready",None,None);
                 return Some(cmd);
             }
+            failure="dispatch_validation";
         }
         s["command_pending"] = json!(false);
         s["command_status"] = json!("failed");
-        drop(s);self.debug_manual(action,"not_dispatched",Some("state_changed"),None);
+        drop(s);self.debug_manual(action,"not_dispatched",Some(failure),None);
         None
     }
     pub fn delivered(&mut self, ok: bool) {
@@ -1931,8 +1933,8 @@ impl Player {
         if confirmed || at.elapsed().as_secs() >= 7 {
             let action=r["action"].as_str().and_then(rustwrt_cast_core::survey_diag::manual_action);
             let elapsed=at.elapsed();let verified=confirmed&&self.command_measure_valid&&elapsed<Duration::from_secs(7);
-            if confirmed&&self.command_measure_valid&&at.elapsed()<Duration::from_secs(7){
-                let ms=at.elapsed().as_millis() as u64;s["command_confirm_ms"]=json!(ms);
+            if verified{
+                let ms=elapsed.as_millis() as u64;s["command_confirm_ms"]=json!(ms);
                 if matches!(text(&r["action"]),"seek"|"back10"|"forward10"|"skip_segment"){s["seek_confirm_ms"]=json!(ms);}
             }
             self.command_measure_valid=false;

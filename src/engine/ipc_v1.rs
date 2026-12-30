@@ -419,6 +419,13 @@ mod tests {
         let snap=h.lock().unwrap().read();let rows=snap["records"].as_array().unwrap();assert_eq!(rows.len(),2);
         assert_eq!(rows[0]["fields"][1]["value"],"requested");assert_eq!(rows[1]["fields"][1]["value"],"rejected");assert_eq!(rows[1]["fields"][2]["value"],"OFFLINE");
         assert!(!snap.to_string().contains("SECRET-REQUEST")&&!snap.to_string().contains("abcdefghijk"));
+        devices[0].state.lock().unwrap()["connection"]=json!("connected");
+        let req=request("SECRET-ACCEPTED","playback.control",json!({"id":"dev","action":"pause"}));
+        let response=srv.dispatch(&devices,req.clone());assert_eq!(response["ok"],true);
+        assert_eq!(response,srv.dispatch(&devices,req));
+        let snap=h.lock().unwrap().read();let rows=snap["records"].as_array().unwrap();assert_eq!(rows.len(),4);
+        assert_eq!(rows[2]["fields"][1]["value"],"requested");assert_eq!(rows[3]["fields"][1]["value"],"accepted");
+        assert!(!snap.to_string().contains("SECRET-ACCEPTED"));
     }
     #[test]
     fn strict_envelope_errors_and_private_snapshot(){
