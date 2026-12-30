@@ -2594,7 +2594,8 @@ mod tests {
             started.send(()).unwrap();
             wait.recv().unwrap();
             assert!(stop.stopped());
-            assert!(tx.send((0,"stale".into(),json!([]),json!({}),"empty",Some(0))).is_err());
+            assert!(tx.send(LookupReply::Segments(0,"stale".into(),json!([]),"empty",Some(0))).is_err());
+            assert!(tx.send(LookupReply::Metadata(0,"stale".into(),json!({}))).is_err());
         }).unwrap();
         p.trial_metadata_task=Some(token.clone());
         seen.recv_timeout(Duration::from_secs(1)).unwrap();
