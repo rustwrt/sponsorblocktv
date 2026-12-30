@@ -58,14 +58,11 @@ fn valid_receiver_event(name: &str, d: &Value) -> bool {
     let position = |key: &str| num(&d[key]).is_some_and(|n| n >= 0.);
     match name {
         "nowPlaying" | "onStateChange" => {
-            let queue = d["videoIds"].as_str()
-                .map(|v| v.split(',').collect::<Vec<_>>())
-                .or_else(|| d["videoIds"].as_array()
-                    .map(|v| v.iter().map(text).collect()));
+            let queue = queue_list(&d["videoIds"]);
             d["videoId"].as_str().is_some_and(|v| v.is_empty() || video(v))
                 || position("duration") || position("seekableStartTime") || position("seekableEndTime")
                 || flag(&d["hasNext"]).is_some() || flag(&d["hasPrevious"]).is_some()
-                || queue.is_some_and(|v| v.len() <= 200 && v.iter().all(|id| video(id)))
+                || queue.is_some()
         }
         "adPlaying" | "onAdStateChange" => d["adId"].as_str().is_some_and(|id|
             !id.is_empty() && id.len() <= 128 && !id.chars().any(char::is_control)),
@@ -89,6 +86,21 @@ fn video(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+// One bounded parser for incoming frames and cached queue snapshots.
+// Keep repeated IDs for display; individual mutations require unambiguous
+// targets, and confirmation compares the actual current frame.
+fn queue_list(v: &Value) -> Option<Vec<&str>> {
+    let list: Vec<&str> = if let Some(raw) = v.as_str() {
+        raw.split(',').take(201).collect()
+    } else if let Some(rows) = v.as_array().filter(|q|q.len()<=200) {
+        rows.iter().map(text).collect()
+    } else { return None; };
+    (list.len()<=200 && list.iter().all(|id|video(id))).then_some(list)
+}
+fn cached_queue(s: &Value) -> Option<Vec<&str>> {
+    if s["queue_complete"] != true { return None; }
+    queue_list(&s["queue"])
 }
 pub fn command(s: &Value, r: &Value) -> Result<(String, Value)> {
     let op = text(&r["action"]);
@@ -118,8 +130,13 @@ pub fn command(s: &Value, r: &Value) -> Result<(String, Value)> {
             ("skipAd", json!({}))
         }
         "play_video" | "queue_add" | "queue_next" | "queue_remove" if video(t) => {
-            if op == "queue_remove" && (s["queue_complete"] != true || s["video_id"] == t) {
+            if op == "queue_remove" && (s["video_id"] == t ||
+                cached_queue(s).is_none_or(|q|q.iter().filter(|id|**id==t).count()!=1)) {
                 return Err("queue".into());
+            }
+            if op == "queue_next" && cached_queue(s).is_some_and(|q|
+                q.iter().filter(|id|Some(**id)==s["video_id"].as_str()).count()!=1) {
+                return Err("queue index".into());
             }
             (
                 match op {
@@ -138,6 +155,9 @@ pub fn command(s: &Value, r: &Value) -> Result<(String, Value)> {
                 && s["position_known"] == true =>
         {
             let mut q = s["queue"].as_array().ok_or("queue")?.clone();
+            if cached_queue(s).is_none_or(|q|q.iter().filter(|id|Some(**id)==s["video_id"].as_str()).count()!=1) {
+                return Err("queue index".into());
+            }
             let cur = q
                 .iter()
                 .position(|x| x == &s["video_id"])
@@ -243,6 +263,17 @@ fn segments(cfg: &Value, id: &str, cats: &str, minimum: f64) -> Result<Value> {
     }
     merged.retain(|v| num(&v["end"]).unwrap() - num(&v["start"]).unwrap() >= minimum);
     Ok(Value::Array(merged))
+}
+// A required whitelist lookup is a safety gate: unknown must not
+// authorize a skip, but it must not permanently cache an empty result.
+fn channel_gate(data: Value, status: &'static str, whitelist: &[Value], channel: &str)
+    -> (Value, &'static str) {
+    if !data.is_array() || status=="failed" || channel.is_empty() {
+        return (Value::Null,"failed");
+    }
+    if whitelist.iter().any(|c|c["id"]==channel) {
+        (json!([]),"disabled")
+    } else { (data,status) }
 }
 /// Explicit pending restore of a mute this core owns, separate from
 /// the mute-dispatch throttle. First send is immediate once policy
@@ -1649,25 +1680,19 @@ impl Player {
             self.pending_video = id.into();
             self.nav = d.clone();
         }
-        if let Some(list) = d["videoIds"]
-            .as_str()
-            .map(|q| q.split(',').collect::<Vec<_>>())
-            .or_else(|| {
-                d["videoIds"]
-                    .as_array()
-                    .map(|q| q.iter().map(text).collect())
-            })
-        {
-            if list.len() <= 200 && list.iter().all(|v| video(v)) {
-                s["queue"] = json!(list);
-                s["queue_complete"] = json!(true);
-                let current = text(&s["video_id"]);
-                if list.iter().filter(|x| **x == current).count() == 1 {
-                    let pos = list.iter().position(|x| *x == current).unwrap();
-                    s["has_next"] = json!(pos + 1 < list.len());
-                    s["has_previous"] = json!(pos > 0);
-                }
+        if let Some(list) = queue_list(&d["videoIds"]) {
+            s["queue"] = json!(list);
+            s["queue_complete"] = json!(true);
+            let current = text(&s["video_id"]);
+            if list.iter().filter(|x| **x == current).count() == 1 {
+                let pos = list.iter().position(|x| *x == current).unwrap();
+                s["has_next"] = json!(pos + 1 < list.len());
+                s["has_previous"] = json!(pos > 0);
             }
+        } else if !d["videoIds"].is_null() {
+            // A malformed replacement cannot remain authoritative.
+            s["queue"] = Value::Null;
+            s["queue_complete"] = json!(false);
         }
         for (key, field) in [("hasNext", "has_next"), ("hasPrevious", "has_previous")] {
             if let Some(b) = flag(&d[key]) {
@@ -1707,7 +1732,7 @@ impl Player {
             Self::set_ad_mute_reason(&mut s, a, "transport_failed");
         }
     }
-    pub fn manual(&mut self, r: Value) -> Option<(String, Value)> {
+    pub fn manual(&mut self, mut r: Value) -> Option<(String, Value)> {
         let state = self.state.clone();
         let mut s = state.lock().unwrap();
         // A stale queued request from an earlier connection must not execute
@@ -1741,6 +1766,10 @@ impl Player {
                 self.command_measure_valid=true;
                 s["command_confirm_ms"]=Value::Null;
                 if cmd.0=="seekTo"{s["seek_confirm_ms"]=Value::Null;}
+                if matches!(text(&r["action"]), "queue_add"|"queue_next"|"queue_remove"|"queue_move") {
+                    // Local snapshot at dispatch, never caller-supplied.
+                    r["_queue_before"]=json!(cached_queue(&s));
+                }
                 self.pending = Some((r, cmd.1.clone(), s["video_id"].clone(), Instant::now()));
                 return Some(cmd);
             }
@@ -1778,10 +1807,6 @@ impl Player {
         let mut s = self.state.lock().unwrap();
         let t = text(&r["text"]);
         let playback = matches!(name, "nowPlaying" | "onStateChange") && self.ad.is_none();
-        let q = s["queue"]
-            .as_array()
-            .map(|v| v.as_slice())
-            .unwrap_or_default();
         let confirmed = match text(&r["action"]) {
             "next" | "previous" => {
                 playback && video(text(&d["videoId"])) && d["videoId"] != *before
@@ -1804,14 +1829,31 @@ impl Player {
                     })
             }
             "queue_add" | "queue_next" | "queue_remove" | "queue_move"
-                if !d["videoIds"].is_null() && s["queue_complete"] == true =>
+                if s["queue_complete"] == true && s["video_id"] == *before =>
             {
-                match text(&r["action"]) {
-                    "queue_remove" => !q.iter().any(|v| v == t),
-                    "queue_add" => q.last().is_some_and(|v| v == t),
-                    "queue_next" => q.windows(2).any(|w| w[0] == *before && w[1] == t),
-                    _ => args["videoIds"] == q.iter().map(text).collect::<Vec<_>>().join(","),
-                }
+                queue_list(&d["videoIds"]).is_some_and(|q| {
+                    // Never confirm from a stale cached list, malformed
+                    // frame, or unknown dispatch baseline.
+                    if s["queue"] != json!(q) { return false; }
+                    let Some(mut expected)=queue_list(&r["_queue_before"]) else {return false;};
+                    match text(&r["action"]) {
+                        "queue_remove" => {
+                            expected.retain(|id|*id!=t);
+                            expected==q
+                        }
+                        "queue_add" => {
+                            expected.push(t);
+                            expected==q
+                        }
+                        "queue_next" => {
+                            let Some(cur)=expected.iter().position(|id|Some(*id)==before.as_str()) else{return false;};
+                            if expected.iter().filter(|id|Some(**id)==before.as_str()).count()!=1 {return false;}
+                            expected.insert(cur+1,t);
+                            expected==q
+                        }
+                        _ => args["videoIds"] == q.join(","),
+                    }
+                })
             }
             _ => false,
         };
@@ -2234,7 +2276,7 @@ impl Player {
             let lookup=move |#[cfg(any(test, feature = "handoff-runtime"))] stop:Option<super::teardown_trial::Cancel>|{
                 #[cfg(any(test, feature = "handoff-runtime"))]
                 if stop.as_ref().is_some_and(|t|t.stopped()){return;}
-                let (mut data,status,ms)=if fetch{
+                let (mut data,mut status,ms)=if fetch{
                     let at=Instant::now();let result=segments(&cfg,&id,&cats,minimum);
                     let ms=Some(at.elapsed().as_millis() as u64);
                     match result{
@@ -2244,9 +2286,13 @@ impl Player {
                 }else{(json!([]),"disabled",None)};
                 #[cfg(any(test, feature = "handoff-runtime"))]
                 if stop.as_ref().is_some_and(|t|t.stopped()){return;}
-                if let Some(list)=cfg["channel_whitelist"].as_array().filter(|v|!v.is_empty()){
-                    let chan=channel(&id);
-                    if chan.is_empty()||list.iter().any(|c|c["id"]==chan){data=json!([])}
+                // If segment retrieval already failed, preserve Null and
+                // retry; no channel lookup could convert it to success.
+                if fetch && data.is_array() {
+                    if let Some(list)=cfg["channel_whitelist"].as_array().filter(|v|!v.is_empty()){
+                        let chan=channel(&id);
+                        (data,status)=channel_gate(data,status,list,&chan);
+                    }
                 }
                 #[cfg(any(test, feature = "handoff-runtime"))]
                 if stop.as_ref().is_some_and(|t|t.stopped()){return;}
@@ -2725,6 +2771,99 @@ mod tests {
             if failed{p.auto_command_failed("auto");}
             p.event("onAdStateChange",&json!({"adState":code}));assert_eq!(p.state.lock().unwrap()["ad_skip_confirm_ms"].is_u64(),measured);
         }
+    }
+    #[test]
+    fn whitelist_unknown_or_fetch_failure_stays_retryable() {
+        let allow=vec![json!({"id":"UCfixturewhitelist"})];
+        let segments=json!([{"start":10,"end":30}]);
+        for (data,status,channel) in [
+            (Value::Null,"failed","UCfixturewhitelist"),
+            (segments.clone(),"ready",""),
+            (json!([]),"empty",""),
+        ] {
+            let (data,status)=channel_gate(data,status,&allow,channel);
+            assert!(data.is_null());
+            assert_eq!(status,"failed");
+            // Exercise the real bounded retry path with a synthetic
+            // completed lookup; no actual network work is started.
+            let mut p=player();
+            p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1,"currentTime":12,"duration":60}));
+            p.tick();
+            let key=p.lookup_diag_key.clone();
+            let(tx,rx)=mpsc::channel();
+            p.lookup=Some(rx);p.lookup_key=key.clone();
+            tx.send((p.lookup_generation,key,data,json!({}),status,Some(13))).unwrap();
+            p.tick();
+            assert!(p.lookup_key.is_empty());
+            assert!(p.retry>Instant::now());
+            let s=p.state.lock().unwrap();
+            assert_eq!(s["segment_fetch_status"],"failed");
+            assert_eq!(s["segments"],json!([]));
+        }
+        let (data,status)=channel_gate(segments.clone(),"ready",&allow,"UCfixturewhitelist");
+        assert_eq!(data,json!([]));assert_eq!(status,"disabled");
+        let (data,status)=channel_gate(segments.clone(),"ready",&allow,"UCdifferent");
+        assert_eq!(data,segments);assert_eq!(status,"ready");
+    }
+    #[test]
+    fn queue_mutations_require_unique_target_and_current_where_needed() {
+        let state=json!({"queue_complete":true,"position_known":true,"position":12,
+            "video_id":"abcdefghijk","queue":["abcdefghijk","01234567890","01234567891"]});
+        assert!(command(&state,&json!({"action":"queue_remove","text":"01234567899"})).is_err());
+        assert!(command(&state,&json!({"action":"queue_remove","text":"abcdefghijk"})).is_err());
+        assert!(command(&state,&json!({"action":"queue_remove","text":"01234567890"})).is_ok());
+        assert!(command(&state,&json!({"action":"queue_move","text":"01234567890","value":1})).is_ok());
+        let mut duplicate=state.clone();
+        duplicate["queue"]=json!(["abcdefghijk","01234567890","abcdefghijk","01234567891"]);
+        assert!(command(&duplicate,&json!({"action":"queue_move","text":"01234567890","value":1})).is_err());
+        assert!(command(&duplicate,&json!({"action":"queue_next","text":"01234567899"})).is_err());
+        duplicate["queue"]=json!(["abcdefghijk","01234567890","01234567890"]);
+        assert!(command(&duplicate,&json!({"action":"queue_remove","text":"01234567890"})).is_err());
+    }
+    #[test]
+    fn malformed_queue_frame_cannot_confirm_from_cached_result() {
+        let mut p=player();
+        p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1,"currentTime":12,
+            "videoIds":["abcdefghijk","01234567890"]}));
+        p.state.lock().unwrap()["command_pending"]=json!(true);
+        assert!(p.manual(json!({"action":"queue_remove","text":"01234567890"})).is_some());
+        // A stale cached list could already look like the desired result.
+        p.state.lock().unwrap()["queue"]=json!(["abcdefghijk"]);
+        p.event("nowPlaying",&json!({"state":1,"videoIds":[42]}));
+        {
+            let s=p.state.lock().unwrap();
+            assert_eq!(s["queue_complete"],false);
+            assert!(s["command_confirm_ms"].is_null());
+            assert_eq!(s["command_pending"],true);
+        }
+        p.event("nowPlaying",&json!({"state":1,"videoIds":["abcdefghijk"]}));
+        let s=p.state.lock().unwrap();
+        assert_eq!(s["command_pending"],false);
+        assert_eq!(s["command_status"],"sent");
+        assert!(s["command_confirm_ms"].is_u64());
+    }
+    #[test]
+    fn queue_confirmation_requires_actual_changed_list_and_baseline() {
+        for action in ["queue_add","queue_next"] {
+            let mut p=player();
+            // Existing requested video in queue must not by itself be
+            // mistaken for a new addition/next insertion.
+            p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1,
+                "videoIds":["abcdefghijk","01234567890"]}));
+            p.state.lock().unwrap()["command_pending"]=json!(true);
+            assert!(p.manual(json!({"action":action,"text":"01234567890"})).is_some());
+            p.event("nowPlaying",&json!({"state":1,"videoIds":["abcdefghijk","01234567890"]}));
+            assert_eq!(p.state.lock().unwrap()["command_pending"],true);
+            p.event("nowPlaying",&json!({"state":1,"videoIds":["abcdefghijk","01234567890","01234567890"]}));
+            assert_eq!(p.state.lock().unwrap()["command_status"],"sent");
+        }
+        let mut p=player();
+        p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1}));
+        p.state.lock().unwrap()["command_pending"]=json!(true);
+        assert!(p.manual(json!({"action":"queue_add","text":"01234567890"})).is_some());
+        p.event("nowPlaying",&json!({"state":1,"videoIds":["abcdefghijk","01234567890"]}));
+        assert_eq!(p.state.lock().unwrap()["command_pending"],true);
+        assert!(p.state.lock().unwrap()["command_confirm_ms"].is_null());
     }
     #[test] fn diagnostic_segment_status_generation_and_backoff(){
         let mut p=player();p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1,"currentTime":12,"duration":60}));
