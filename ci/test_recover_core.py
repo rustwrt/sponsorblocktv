@@ -124,7 +124,10 @@ class RecoveryTests(unittest.TestCase):
         self.assertIn("run-id: ${{ github.run_id }}",aggregate);self.assertIn("digest-mismatch: error",aggregate)
         self.assertIn("artifact-ids: ${{ steps.exact-artifacts.outputs.ids }}",aggregate)
         self.assertIn("overwrite: ${{ github.run_attempt > 1 }}",core)
-        self.assertIn("needs: [plan, aggregate]",core);self.assertIn("--check-release",core)
+        release=core.split("\n  release:",1)[1]
+        self.assertIn("needs: [plan, aggregate]",release)
+        self.assertIn("if: always() && !cancelled() && needs.plan.result == 'success' && needs.aggregate.result == 'success' && needs.plan.outputs.publish == 'true' && github.ref == 'refs/heads/main'",release)
+        self.assertIn("--check-release",release)
         self.assertIn("Sign manifest.json",core);self.assertIn("Replace stable only after pending draft assets verify",core)
 
 if __name__=="__main__":unittest.main()

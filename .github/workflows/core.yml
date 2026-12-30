@@ -374,7 +374,8 @@ jobs:
 
   release:
     needs: [plan, aggregate]
-    if: needs.plan.outputs.publish == 'true' && github.ref == 'refs/heads/main'
+    # Recovery is skipped on a clean build; only the required successful gates matter.
+    if: always() && !cancelled() && needs.plan.result == 'success' && needs.aggregate.result == 'success' && needs.plan.outputs.publish == 'true' && github.ref == 'refs/heads/main'
     concurrency:
       group: sponsorblocktv-core-stable-release
       cancel-in-progress: false
