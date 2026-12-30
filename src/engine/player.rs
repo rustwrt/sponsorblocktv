@@ -529,9 +529,46 @@ type ReceiverName=Option<(String,&'static str)>;
 // Last-known display metadata is separate from live receiver proof.
 // It never participates in connection, mute, pairing, or handoff decisions.
 const NAME_CACHE_MAX: u64 = 1024;
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 struct NameCacheRecord { schema:u32, device:String, name:String, source:String }
+// The locked serde dependency has no derive feature. Use the existing
+// deserializer directly, retaining strict duplicate/unknown/type checks.
+impl<'de> serde::Deserialize<'de> for NameCacheRecord {
+    fn deserialize<D:serde::Deserializer<'de>>(d:D)->std::result::Result<Self,D::Error>{
+        struct RecordVisitor;
+        impl<'de> serde::de::Visitor<'de> for RecordVisitor {
+            type Value=NameCacheRecord;
+            fn expecting(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+                f.write_str("a strict TV name cache record")
+            }
+            fn visit_map<M:serde::de::MapAccess<'de>>(self,mut map:M)->std::result::Result<Self::Value,M::Error>{
+                use serde::de::Error as _;
+                let (mut schema,mut device,mut name,mut source)=(None,None,None,None);
+                while let Some(key)=map.next_key::<String>()? {
+                    macro_rules! field {
+                        ($slot:ident,$key:literal) => {{
+                            if $slot.is_some(){return Err(M::Error::duplicate_field($key));}
+                            $slot=Some(map.next_value()?);
+                        }};
+                    }
+                    match key.as_str(){
+                        "schema"=>field!(schema,"schema"),
+                        "device"=>field!(device,"device"),
+                        "name"=>field!(name,"name"),
+                        "source"=>field!(source,"source"),
+                        _=>return Err(M::Error::unknown_field(&key,&["schema","device","name","source"])),
+                    }
+                }
+                Ok(NameCacheRecord{
+                    schema:schema.ok_or_else(||M::Error::missing_field("schema"))?,
+                    device:device.ok_or_else(||M::Error::missing_field("device"))?,
+                    name:name.ok_or_else(||M::Error::missing_field("name"))?,
+                    source:source.ok_or_else(||M::Error::missing_field("source"))?,
+                })
+            }
+        }
+        d.deserialize_map(RecordVisitor)
+    }
+}
 pub(super) fn valid_last_receiver_name(name:&Value,source:&Value,screen:&str)->ReceiverName {
     let source=match source.as_str()? {
         "lounge_receiver"=>"lounge_receiver",
@@ -2422,6 +2459,22 @@ mod tests {
         p.reset();
         p.retry = Instant::now() + Duration::from_secs(300);
         p
+    }
+    #[test]
+    fn name_cache_record_strict_without_serde_derive(){
+        let valid=r#"{"schema":1,"device":"fixture","name":"Living Room","source":"lounge_receiver"}"#;
+        let record=serde_json::from_str::<NameCacheRecord>(valid).unwrap();
+        assert_eq!(record.schema,1);assert_eq!(record.device,"fixture");
+        assert_eq!(record.name,"Living Room");assert_eq!(record.source,"lounge_receiver");
+        for invalid in [
+            r#"{"schema":1,"schema":1,"device":"fixture","name":"Living Room","source":"lounge_receiver"}"#,
+            r#"{"schema":1,"device":"fixture","name":"Living Room","name":"Other","source":"lounge_receiver"}"#,
+            r#"{"schema":1,"device":"fixture","name":"Living Room","source":"lounge_receiver","extra":0}"#,
+            r#"{"schema":1,"device":"fixture","name":"Living Room"}"#,
+            r#"{"schema":"1","device":"fixture","name":"Living Room","source":"lounge_receiver"}"#,
+            r#"{"schema":1,"device":"fixture","name":42,"source":"lounge_receiver"}"#,
+            r#"[1,"fixture","Living Room","lounge_receiver"]"#,
+        ] { assert!(serde_json::from_str::<NameCacheRecord>(invalid).is_err()); }
     }
     #[test]
     fn last_known_name_survives_disconnect_restart_and_invalid_samples(){
