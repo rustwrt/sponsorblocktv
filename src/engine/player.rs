@@ -298,6 +298,13 @@ fn restore_retry_delay(attempts: u8) -> Duration {
         _ => Duration::from_millis(2200),
     }
 }
+// Required segment result and optional display metadata are independent
+// messages from the same bounded worker. Keep its receiver until the
+// metadata message or channel closure, so handoff still waits for drain.
+enum LookupReply {
+    Segments(u64,String,Value,&'static str,Option<u64>),
+    Metadata(u64,String,Value),
+}
 struct Ad {
     id: String,
     attempts: u16,
@@ -697,7 +704,8 @@ pub struct Player {
     manual_deadline: Option<Instant>,
     seek: Option<(f64, f64, Instant)>,
     seek_measure_at: Option<Instant>,
-    lookup: Option<mpsc::Receiver<(u64,String,Value,Value,&'static str,Option<u64>)>>,
+    lookup: Option<mpsc::Receiver<LookupReply>>,
+    lookup_segments_delivered: bool,
     lookup_generation:u64,
     lookup_request_generation:u64,
     lookup_diag_key:String,
@@ -770,6 +778,7 @@ impl Player {
             seek: None,
             seek_measure_at: None,
             lookup: None,
+            lookup_segments_delivered: false,
             lookup_generation:0,
             lookup_request_generation:0,
             lookup_diag_key:String::new(),
@@ -1154,6 +1163,7 @@ impl Player {
         self.pending_video.clear();
         self.nav = json!({});
         self.lookup_key.clear();
+        self.lookup_segments_delivered=false;
         #[cfg(any(test, feature = "handoff-runtime"))]
         if self.trial_metadata_group.is_some() {
             if let Some(task)=self.trial_metadata_task.as_ref() {task.stop();}
@@ -2302,6 +2312,7 @@ impl Player {
 
             let (tx, rx) = mpsc::channel();
             self.lookup = Some(rx);
+            self.lookup_segments_delivered=false;
             self.lookup_key = key.clone();
             let cfg = self.cfg.clone();
             let fetch = fetch && cats != "none";
@@ -2333,10 +2344,16 @@ impl Player {
                 }
                 #[cfg(any(test, feature = "handoff-runtime"))]
                 if stop.as_ref().is_some_and(|t|t.stopped()){return;}
+                // A slow title/author lookup must never hide usable, gated
+                // SponsorBlock segments. Do not start optional work if the
+                // receiver has already gone away.
+                if tx.send(LookupReply::Segments(generation,key.clone(),data,status,ms)).is_err(){return;}
+                #[cfg(any(test, feature = "handoff-runtime"))]
+                if stop.as_ref().is_some_and(|t|t.stopped()){return;}
                 let meta=net::json(&format!("https://www.youtube.com/oembed?url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3D{id}&format=json"),None).unwrap_or_default();
                 #[cfg(any(test, feature = "handoff-runtime"))]
                 if stop.as_ref().is_some_and(|t|t.stopped()){return;}
-                let _=tx.send((generation,key,data,meta,status,ms));
+                let _=tx.send(LookupReply::Metadata(generation,key,meta));
             };
             #[cfg(not(any(test, feature = "handoff-runtime")))]
             let _=thread::Builder::new().name("metadata".into()).spawn(lookup);
@@ -2356,12 +2373,10 @@ impl Player {
         }
         if let Some(rx) = &self.lookup {
             match rx.try_recv() {
-                Ok((g,k,list,meta,status,ms)) => {
-                    self.lookup = None;
+                Ok(LookupReply::Segments(g,k,list,status,ms)) => {
+                    self.lookup_segments_delivered=true;
                     if g==self.lookup_generation && k == key {
                         s["segment_fetch_status"]=json!(status);s["segment_fetch_ms"]=json!(ms);
-                        s["title"] = meta["title"].clone();
-                        s["author"] = meta["author_name"].clone();
                         if list.is_array() {
                             s["segments"] = list;
                             self.lookup_key = k
@@ -2373,13 +2388,26 @@ impl Player {
                         self.lookup_key.clear();
                     }
                 }
+                Ok(LookupReply::Metadata(g,k,meta)) => {
+                    self.lookup = None;
+                    self.lookup_segments_delivered=false;
+                    if g==self.lookup_generation && k == key {
+                        s["title"] = meta["title"].clone();
+                        s["author"] = meta["author_name"].clone();
+                    }
+                }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.lookup = None;
-                    if self.lookup_key==key&&self.lookup_request_generation==self.lookup_generation&&fetch&&cats!="none"{
-                        s["segment_fetch_status"]=json!("failed");s["segment_fetch_ms"]=Value::Null;
+                    // Optional metadata failure/cancellation cannot revoke
+                    // a valid required-segment result or its retry decision.
+                    if !self.lookup_segments_delivered {
+                        if self.lookup_key==key&&self.lookup_request_generation==self.lookup_generation&&fetch&&cats!="none"{
+                            s["segment_fetch_status"]=json!("failed");s["segment_fetch_ms"]=Value::Null;
+                        }
+                        self.lookup_key.clear();
+                        self.retry = Instant::now() + Duration::from_secs(30)
                     }
-                    self.lookup_key.clear();
-                    self.retry = Instant::now() + Duration::from_secs(30)
+                    self.lookup_segments_delivered=false;
                 }
                 _ => {}
             }
@@ -2845,7 +2873,7 @@ mod tests {
             let key=p.lookup_diag_key.clone();
             let(tx,rx)=mpsc::channel();
             p.lookup=Some(rx);p.lookup_key=key.clone();
-            tx.send((p.lookup_generation,key,data,json!({}),status,Some(13))).unwrap();
+            tx.send(LookupReply::Segments(p.lookup_generation,key,data,status,Some(13))).unwrap();
             p.tick();
             assert!(p.lookup_key.is_empty());
             assert!(p.retry>Instant::now());
@@ -2918,13 +2946,67 @@ mod tests {
         assert_eq!(p.state.lock().unwrap()["command_pending"],true);
         assert!(p.state.lock().unwrap()["command_confirm_ms"].is_null());
     }
+    #[test]
+    fn segment_result_is_usable_before_optional_metadata_and_survives_its_failure() {
+        for metadata_succeeds in [false,true] {
+            let mut p=player();
+            p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1,"currentTime":12,"duration":60}));
+            p.tick();
+            let key=p.lookup_diag_key.clone();
+            let generation=p.lookup_generation;
+            let(tx,rx)=mpsc::channel();
+            p.lookup=Some(rx);p.lookup_key=key.clone();
+            tx.send(LookupReply::Segments(generation,key.clone(),json!([{"start":10,"end":30}]),"ready",Some(13))).unwrap();
+            // The optional metadata has not even been delivered yet.
+            let (cmd,args)=p.tick().unwrap();
+            assert_eq!(cmd,"seekTo");assert_eq!(args["newTime"],30.);
+            assert!(p.lookup.is_some());
+            assert_eq!(p.state.lock().unwrap()["segment_fetch_status"],"ready");
+            if metadata_succeeds {
+                tx.send(LookupReply::Metadata(generation,key.clone(),json!({"title":"fixture title","author_name":"fixture channel"}))).unwrap();
+            }
+            drop(tx);p.tick();
+            assert!(p.lookup.is_none());
+            let s=p.state.lock().unwrap();
+            assert_eq!(s["segment_fetch_status"],"ready");
+            assert_eq!(s["segments"],json!([{"start":10,"end":30}]));
+            if metadata_succeeds {assert_eq!(s["title"],"fixture title");}
+        }
+    }
+    #[test]
+    fn stale_optional_metadata_never_overwrites_new_video_or_segment_state() {
+        let mut p=player();
+        p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1,"currentTime":12,"duration":60}));
+        p.tick();let key=p.lookup_diag_key.clone();let generation=p.lookup_generation;
+        let(tx,rx)=mpsc::channel();p.lookup=Some(rx);p.lookup_key=key.clone();
+        tx.send(LookupReply::Segments(generation,key.clone(),json!([]),"empty",Some(13))).unwrap();
+        p.tick();assert!(p.lookup.is_some());
+        p.event("nowPlaying",&json!({"videoId":"01234567890","state":1,"currentTime":12,"duration":60}));
+        tx.send(LookupReply::Metadata(generation,key,json!({"title":"old title","author_name":"old channel"}))).unwrap();
+        p.tick();assert!(p.lookup.is_none());
+        let s=p.state.lock().unwrap();
+        assert_eq!(s["video_id"],"01234567890");assert_ne!(s["title"],"old title");
+        assert_ne!(s["segment_fetch_status"],"empty");
+    }
+    #[test]
+    fn optional_metadata_receiver_still_blocks_handoff_until_drained() {
+        let mut p=player();
+        p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1,"currentTime":12,"duration":60}));
+        p.event("onVolumeChanged",&json!({"volume":42,"muted":false}));
+        p.tick();let key=p.lookup_diag_key.clone();let generation=p.lookup_generation;
+        let(tx,rx)=mpsc::channel();p.lookup=Some(rx);p.lookup_key=key.clone();
+        tx.send(LookupReply::Segments(generation,key.clone(),json!([]),"empty",Some(13))).unwrap();
+        p.tick();assert!(p.lookup.is_some());assert!(!p.handoff_online_candidate());
+        tx.send(LookupReply::Metadata(generation,key,json!({}))).unwrap();
+        p.tick();assert!(p.lookup.is_none());assert!(p.handoff_online_candidate());
+    }
     #[test] fn diagnostic_segment_status_generation_and_backoff(){
         let mut p=player();p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1,"currentTime":12,"duration":60}));
         p.tick();let key=p.lookup_diag_key.clone();assert!(!key.is_empty());
-        let (tx,rx)=mpsc::channel();p.lookup=Some(rx);p.lookup_key=key.clone();tx.send((p.lookup_generation,key.clone(),Value::Null,json!({}),"failed",Some(13))).unwrap();
+        let (tx,rx)=mpsc::channel();p.lookup=Some(rx);p.lookup_key=key.clone();tx.send(LookupReply::Segments(p.lookup_generation,key.clone(),Value::Null,"failed",Some(13))).unwrap();
         p.tick();assert_eq!(p.state.lock().unwrap()["segment_fetch_status"],"failed");assert_eq!(p.state.lock().unwrap()["segment_fetch_ms"],13);
         p.tick();assert_eq!(p.state.lock().unwrap()["segment_fetch_status"],"failed");
-        let (tx,rx)=mpsc::channel();p.lookup=Some(rx);p.lookup_key=key.clone();tx.send((p.lookup_generation.wrapping_sub(1),key,json!([]),json!({}),"empty",Some(0))).unwrap();
+        let (tx,rx)=mpsc::channel();p.lookup=Some(rx);p.lookup_key=key.clone();tx.send(LookupReply::Segments(p.lookup_generation.wrapping_sub(1),key,json!([]),"empty",Some(0))).unwrap();
         p.tick();assert_ne!(p.state.lock().unwrap()["segment_fetch_status"],"empty");
         p.reset();assert!(p.state.lock().unwrap()["segment_fetch_ms"].is_null());
     }
@@ -3916,6 +3998,24 @@ fn non_ad_confirmation_does_not_overwrite_ad_timing_or_count() {
     assert_eq!(s["ad_mute_ms"],123);
     assert_eq!(s["auto_mute_confirm_scope"],"non_ad");
     assert!(s["auto_mute_confirm_ms"].is_u64());
+}
+#[test]
+fn ambiguous_idle_without_ad_end_never_releases_owned_mute() {
+    let mut p=aggressive_tv();
+    p.event("nowPlaying",&json!({"state":1,"videoId":"abcdefghijk","currentTime":30}));
+    p.event("adPlaying",&json!({"adVideoId":"01234567890","adState":1,"isSkipEnabled":false}));
+    assert_eq!(p.tick().unwrap().0,"setVolume");
+    p.event("onVolumeChanged",&json!({"volume":42,"muted":true}));
+    p.ad.as_mut().unwrap().epoch_started=Instant::now()-Duration::from_secs(7);
+    for _ in 0..2 {
+        p.event("nowPlaying",&json!({"state":-1,"videoId":""}));
+        assert!(p.in_ad() && p.owned);
+        assert!(!p.tick().is_some_and(|(cmd,args)|cmd=="setVolume"&&args["muted"]==false));
+    }
+    // Positive main evidence, not an empty status, settles the old ad.
+    p.event("nowPlaying",&json!({"state":1,"videoId":"abcdefghijk","currentTime":31}));
+    assert!(!p.in_ad());
+    assert_eq!(p.tick().unwrap().1,json!({"volume":42,"muted":false}));
 }
 #[test]
 fn p0_strong_known_main_transition_after_skip_finishes_ad_without_end_event() {
