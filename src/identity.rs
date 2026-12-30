@@ -41,6 +41,9 @@ pub fn info(binary: &str, capabilities: &[&str]) -> Value {
             "raw_values":false,
             "normalized_values":true,
             "elapsed_ms":true,
+            "offline_capture":true,
+            "device_info_shape":true,
+            "connection_phases":true,
             "premium_dismiss":false,
         })}else{Value::Null},
         // Strict two-state contract, legacy RPC and API v1 alike:

@@ -413,7 +413,7 @@ fn run() -> Result<()> {
         let p = policy(&cfg, d, &path)?;
         let stats = dir.join(format!("tv-stats-{id}.json"));
         let state = Arc::new(Mutex::new(
-            json!({"id":id,"name":d["name"],"config_section":d["config_section"],"connection":"disconnected","connection_reason":null,"retry_count":0,"retry_in_ms":0,"policy_overrides":p,"policy_ready":true,"command_pending":false,"segments":[],"queue_requests":[],"controllers":[],"controller_changes":[],"volume":-1,"playback":-2}),
+            json!({"id":id,"name":d["name"],"config_section":d["config_section"],"connection":"disconnected","debug_capture_offline_supported":true,"connection_reason":null,"retry_count":0,"retry_in_ms":0,"policy_overrides":p,"policy_ready":true,"command_pending":false,"segments":[],"queue_requests":[],"controllers":[],"controller_changes":[],"volume":-1,"playback":-2}),
         ));
         let (tx, rx) = mpsc::sync_channel(1);
         devices.push(Device {

@@ -70,8 +70,8 @@ impl Session {
         }
         self.aid = n;
         match e[1][0].as_str().ok_or("event name")? {
-            "c" => self.sid = e[1][1].as_str().ok_or("sid")?.into(),
-            "S" => self.gsession = e[1][1].as_str().ok_or("session")?.into(),
+            "c" => {self.sid=e[1][1].as_str().ok_or("sid")?.into();p.debug_phase("handshake_received",None,None,None);}
+            "S" => {self.gsession=e[1][1].as_str().ok_or("session")?.into();p.debug_phase("session_received",None,None,None);}
             "loungeScreenDisconnected" => {
                 drop(self.debug_reader.take());
                 // TV off / receiver gone: disconnected at once, not
@@ -96,6 +96,7 @@ impl Session {
                         &[&self.token, &self.sid, &self.gsession, &self.controller_id]);
                 }
                 p.event(name, &e[1][1]);
+                p.debug_snapshot();
                 // A full, newly sequenced roster removing the
                 // previously confirmed screen is stronger evidence
                 // than silence. Reconnect and recheck availability
@@ -217,7 +218,7 @@ fn bind(p: &mut Player, screen: &str, controller: &str, token: &str) -> Result<S
         Some(&data),
     )?;
     let mut s = Session {
-        debug_reader: None,
+        debug_reader: rustwrt_cast_core::survey_diag::ReaderEpoch::begin(p.debug_handle()),
         sid: String::new(),
         gsession: String::new(),
         aid: -1,
@@ -510,11 +511,13 @@ fn session_inner(p:&mut Player,commands:&mpsc::Receiver<Value>,mut s:Session,
     loop {
         #[cfg(any(test, feature = "handoff-runtime"))]
         if let Some(group)=tasks.as_ref() { group.reap_finished(); }
+        let mut trace_update=false;
         match rx.recv_timeout(Duration::from_millis(80)) {
             Ok(Input::Event(id, e)) if id == epoch => {
                 let was_ad = p.in_ad();
                 let screen_was_here = p.screen_here();
                 s.apply(e, p)?;
+                trace_update=true;
                 retry = 0;
                 if screen_joined(p, screen_was_here) {
                     poll = Instant::now();
@@ -540,6 +543,8 @@ fn session_inner(p:&mut Player,commands:&mpsc::Receiver<Value>,mut s:Session,
             }
             Ok(Input::Done(kind, err)) => {
                 gate.finish(kind);
+                let group=match kind{Kind::Auto=>Some("auto"),Kind::AutoVolume=>Some("auto_volume"),Kind::Manual=>Some("manual"),Kind::Probe=>None};
+                if let Some(group)=group{p.debug_command("command_transport_result",group,None,None,Some(err.is_none()));}
                 if matches!(kind, Kind::Manual) {
                     p.delivered(err.is_none());
                 }
@@ -547,6 +552,7 @@ fn session_inner(p:&mut Player,commands:&mpsc::Receiver<Value>,mut s:Session,
                 if matches!(kind, Kind::AutoVolume) && err.is_some() {
                     p.auto_command_failed("setVolume");
                 }
+                p.debug_snapshot();
                 if let Some(reason) = err {
                     if reason == "HTTP 401" {
                         eprintln!(
@@ -660,7 +666,9 @@ fn session_inner(p:&mut Player,commands:&mpsc::Receiver<Value>,mut s:Session,
             p.refresh_ad();
             continue;
         }
-        if let Some((cmd, args)) = p.select_action(gate.probe) {
+        let action=p.select_action(gate.probe);
+        if trace_update||p.in_ad()||action.is_some(){p.debug_snapshot();}
+        if let Some((cmd, args)) = action {
             dispatch(
                 &mut s,
                 &cmd,
@@ -672,6 +680,7 @@ fn session_inner(p:&mut Player,commands:&mpsc::Receiver<Value>,mut s:Session,
                 },
             )?;
             gate.control = true;
+            p.debug_command("command_queued",if cmd=="setVolume"{"auto_volume"}else{"auto"},Some(&cmd),args["muted"].as_bool(),None);
             if cmd == "setVolume" {
                 // Wait briefly for a pushed acknowledgement before querying.
                 volume = false;
@@ -700,6 +709,7 @@ fn session_inner(p:&mut Player,commands:&mpsc::Receiver<Value>,mut s:Session,
             if let Some((name, args)) = p.manual(req) {
                 dispatch(&mut s, &name, &args, Kind::Manual)?;
                 gate.control = true;
+                p.debug_command("command_queued","manual",Some(&name),args["muted"].as_bool(),None);
                 if name == "setVolume" {
                     volume = true
                 }
@@ -830,14 +840,18 @@ fn run_loop(p: &mut Player, commands: mpsc::Receiver<Value>, screen: String, con
                 // resources. The outer retry releases the gate then reaps.
                 return Err("trial transport draining".into());
             }
+            p.debug_phase("attempt_started",None,None,None);
             if token.is_empty() || renewed.elapsed().as_secs() > 1800 {
+                p.debug_phase("auth_started",None,None,None);
                 (token, auth_name_fields) = auth_with_name_fields(&screen)?;
+                p.debug_phase("auth_accepted",None,None,None);
                 renewed = Instant::now();
             }
             // A recent successful bind already proved availability. Retry once
             // with the same token before paying for another availability lookup.
             let mut availability_name_fields = Value::Null;
             if !std::mem::take(&mut direct_bind) {
+                p.debug_phase("availability_started",None,None,None);
                 let response=availability_response(&token)?;
                 availability_name_fields = lookup_name_fields(&response,&screen,&token,false);
                 #[cfg(any(test, feature = "handoff-runtime"))]
@@ -845,12 +859,14 @@ fn run_loop(p: &mut Player, commands: mpsc::Receiver<Value>, screen: String, con
                     explicit_offline=Some(Instant::now());
                 }
                 if !available(&response,&screen,&token) {
+                    p.debug_phase("availability_not_confirmed",None,None,None);
                     if renewed.elapsed().as_secs() > 120 {
                         token.clear();
                         auth_name_fields=Value::Null;
                     }
                     return Err("offline".into());
                 }
+                p.debug_phase("availability_confirmed",None,None,None);
             }
             p.reset();
             p.observe_name_lookup_fields(&auth_name_fields,&availability_name_fields);
@@ -870,7 +886,9 @@ fn run_loop(p: &mut Player, commands: mpsc::Receiver<Value>, screen: String, con
                 if !t.wait_prebind_transport(Duration::from_secs(3)) { return Err("trial transport draining".into()); }
                 t.started_bind();
             }
+            p.debug_phase("bind_started",None,None,None);
             let s = bind(p, &screen, &controller, &token)?;
+            p.debug_phase("bind_accepted",None,None,None);
             p.last = Instant::now();
             #[cfg(any(test, feature = "handoff-runtime"))]
             if let Some(t)=trial.as_ref() {
@@ -1086,20 +1104,19 @@ fn debug_lounge_dedup_and_disconnect() -> Result<()> {
         screen: "fixture-screen".into(), controller_id: "fixture-controller".into(), token: "dummy".into(), name: "test".into(),
         debug_reader: rustwrt_cast_core::survey_diag::ReaderEpoch::begin(p.debug_handle()),
     };
-    // Capture cannot start before confirmed receiver evidence.
-    assert!(p.debug_handle().lock().unwrap().start().is_err());
-    s.apply(json!([1, ["nowPlaying", {"state": 1}]]), &mut p)?;
-    let h = p.debug_handle();
-    assert!(h.lock().unwrap().start().is_ok());
-    s.apply(json!([1, ["unknownEvent", {"state": 1}]]), &mut p)?; // stale AID dedup
-    assert_eq!(h.lock().unwrap().read()["records"], json!([]));
-    // Premium/survey shape is recorded sanitized; nothing is dismissed.
-    s.apply(json!([2, ["onPremiumOfferStateChange", {"state": 23, "canDismiss": true, "secret": "secret"}]]), &mut p)?;
-    let read = h.lock().unwrap().read();
-    assert_eq!(read["records"].as_array().unwrap().len(), 1);
+    let h=p.debug_handle();assert!(h.lock().unwrap().start().is_ok());
+    s.apply(json!([1,["nowPlaying",{"state":1}]]),&mut p)?;
+    let first=h.lock().unwrap().read()["records"].as_array().unwrap().len();
+    s.apply(json!([1,["unknownEvent",{"state":1}]]),&mut p)?;
+    assert_eq!(h.lock().unwrap().read()["records"].as_array().unwrap().len(),first);
+    s.apply(json!([2,["onPremiumOfferStateChange",{"state":23,"canDismiss":true,"secret":"secret"}]]),&mut p)?;
+    let read=h.lock().unwrap().read();
+    assert!(read["records"].as_array().unwrap().iter().any(|r|r["event"]=="onPremiumOfferStateChange"));
     assert!(!read.to_string().contains("secret"));
-    assert!(s.apply(json!([3, ["loungeScreenDisconnected"]]), &mut p).is_err());
-    assert_eq!(h.lock().unwrap().read()["records"], json!([]));
+    assert!(s.apply(json!([3,["loungeScreenDisconnected"]]),&mut p).is_err());
+    let read=h.lock().unwrap().read();
+    assert_eq!(read["active"],true);
+    assert!(read["records"].as_array().unwrap().iter().any(|r|r["event"]=="receiver_disconnected"));
     Ok(())
 }
 

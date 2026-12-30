@@ -232,7 +232,6 @@ impl Server {
             let mut c=h.lock().map_err(|_|ApiError::internal())?;
             return match method {
                 "debug.events.start"=>c.start().map_err(|e|match e{
-                    CaptureError::Offline=>ApiError::new("OFFLINE","No confirmed current receiver stream",true),
                     CaptureError::Busy=>ApiError::new("BUSY","Capture already open",true),
                     CaptureError::Internal=>ApiError::internal()}),
                 "debug.events.read"=>Ok(c.read()),
@@ -297,12 +296,12 @@ impl Server {
     }
     fn snapshot(&self,s:&Value)->Value {
         // Never return arbitrary future/internal state fields (e.g. a credential).
-        const PUBLIC:&[&str]=&["id","name","config_section","connection","connection_reason","retry_count","retry_in_ms","playback","position","duration",
+        const PUBLIC:&[&str]=&["id","name","config_section","connection","connection_reason","retry_count","retry_in_ms","debug_capture_offline_supported","playback","position","duration",
             "position_known","seek_start","seek_end","video_id","title","author","volume","muted","mute_known",
             "has_next","has_previous","queue","queue_complete","up_next","autoplay","quality","speed",
             "ad_active","ad_can_skip","ad_skip_pending","ad_position","ad_duration","ad_skip_at","ad_skip_in",
             "ad_skip_estimated","ad_skippable","ad_first_event","ad_dispatch_ms","ad_mute_ms","ad_mute_attempts","ad_restore_ms","ad_mute_reason","ad_mute_blocked_count","ad_mute_eligible_ms","ad_skip_dispatch_ms","ad_volume_age_ms","ad_playback_age_ms","auto_seek_pending","command_pending","command_status",
-            "command_action","controller_count","reported_name","reported_name_source","reported_name_status","reported_name_fields","reported_name_auth_fields","reported_name_availability_fields","reported_name_device_info_status","reported_name_device_info_fields","policy_ready","segment_fetch_status","segment_fetch_ms","seek_confirm_ms","ad_skip_confirm_ms","command_confirm_ms"];
+            "command_action","controller_count","reported_name","reported_name_source","reported_name_status","reported_name_fields","reported_name_auth_fields","reported_name_availability_fields","reported_name_device_info_status","reported_name_device_info_fields","policy_ready","segment_fetch_status","segment_fetch_ms","auto_mute_confirm_scope","auto_mute_confirm_ms","seek_confirm_ms","ad_skip_confirm_ms","command_confirm_ms"];
         // Same strict two-state rule as legacy RPC, even if an
         // internal writer ever stored something else.
         let mut normalized=s.clone();normalize_connection(&mut normalized);
@@ -602,34 +601,22 @@ mod tests {
         let a = Handle::default(); let b = Handle::default();
         srv.register_debug("dev".into(), a.clone()).unwrap();
         srv.register_debug("dev2".into(), b.clone()).unwrap();
-        // Offline until a confirmed receiver stream exists.
-        let r = srv.dispatch(&devices, request("s0", "debug.events.start", json!({"id": "dev"})));
-        assert_eq!(r["error"]["code"], "OFFLINE");
-        let reader = ReaderEpoch::begin(a.clone()).unwrap(); reader.confirm();
-        let started = srv.dispatch(&devices, request("s1", "debug.events.start", json!({"id": "dev"})));
-        assert_eq!(started["result"], json!({"started": true, "window_seconds": 60, "max_events": 256, "retained_events": 32}));
-        // Mutation replay: same id/params returns the same reply, not BUSY.
-        assert_eq!(srv.dispatch(&devices, request("s1", "debug.events.start", json!({"id": "dev"}))), started);
-        // A second capture while one is open is BUSY.
-        let r = srv.dispatch(&devices, request("s2", "debug.events.start", json!({"id": "dev"})));
-        assert_eq!(r["error"]["code"], "BUSY");
-        // No token is accepted or required: exact {id} params only.
-        let r = srv.dispatch(&devices, request("s3", "debug.events.read", json!({"id": "dev", "token": "secret"})));
-        assert_eq!(r["error"]["code"], "INVALID_ARGUMENT");
-        reader.observe("onPremiumOfferStateChange", &json!({"state": 9, "canDismiss": true, "question": "SECRET"}));
-        let read = srv.dispatch(&devices, request("s4", "debug.events.read", json!({"id": "dev"})));
-        assert_eq!(read["result"]["records"].as_array().unwrap().len(), 1);
-        assert!(!read.to_string().contains("SECRET"));
+        // Registered paired TV can capture before any confirmed stream.
+        let started = srv.dispatch(&devices, request("s1", "debug.events.start", json!({"id":"dev"})));
+        assert_eq!(started["result"],json!({"started":true,"window_seconds":60,"max_events":256,"retained_events":32}));
+        assert_eq!(srv.dispatch(&devices,request("s1","debug.events.start",json!({"id":"dev"}))),started);
+        assert_eq!(srv.dispatch(&devices,request("s2","debug.events.start",json!({"id":"dev"})))["error"]["code"],"BUSY");
+        assert_eq!(srv.dispatch(&devices,request("s3","debug.events.read",json!({"id":"dev","token":"secret"})))["error"]["code"],"INVALID_ARGUMENT");
+        let reader=ReaderEpoch::begin(a.clone()).unwrap();reader.confirm();
+        reader.observe("onPremiumOfferStateChange",&json!({"state":9,"canDismiss":true,"question":"SECRET"}));
+        let read=srv.dispatch(&devices,request("s4","debug.events.read",json!({"id":"dev"})));
+        assert_eq!(read["result"]["records"].as_array().unwrap().len(),3);assert!(!read.to_string().contains("SECRET"));
         reader.observe("onVolumeChanged",&json!({"muted":"false","volume":"37","token":"PRIVATE"}));
         let audio=srv.dispatch(&devices,request("s10","debug.events.read",json!({"id":"dev"})));
-        assert_eq!(audio["result"]["records"][1]["fields"],json!([{"name":"muted","type":"string","value":false},{"name":"volume","type":"string","value":37}]));
-        assert!(audio["result"]["records"][1]["elapsed_ms"].is_u64());
-        assert!(!audio.to_string().contains("PRIVATE"));
-        // Other TV capture is isolated and still offline.
-        let r = srv.dispatch(&devices, request("s5", "debug.events.start", json!({"id": "dev2"})));
-        assert_eq!(r["error"]["code"], "OFFLINE");
-        let read2 = srv.dispatch(&devices, request("s6", "debug.events.read", json!({"id": "dev2"})));
-        assert_eq!(read2["result"]["records"], json!([]));
+        assert_eq!(audio["result"]["records"][3]["fields"],json!([{"name":"muted","type":"string","value":false},{"name":"volume","type":"string","value":37}]));
+        assert!(audio["result"]["records"][3]["elapsed_ms"].is_u64());assert!(!audio.to_string().contains("PRIVATE"));
+        assert_eq!(srv.dispatch(&devices,request("s5","debug.events.start",json!({"id":"dev2"})))["result"]["started"],true);
+        assert_eq!(srv.dispatch(&devices,request("s6","debug.events.read",json!({"id":"dev2"})))["result"]["records"],json!([]));
         // Unknown device, stop clears.
         let r = srv.dispatch(&devices, request("s7", "debug.events.read", json!({"id": "nope"})));
         assert_eq!(r["error"]["code"], "NOT_FOUND");

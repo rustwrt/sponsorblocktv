@@ -541,6 +541,7 @@ pub struct Player {
     roster_seen: bool,
     receiver_name: ReceiverName,
     mute_sent: Option<Instant>,
+    mute_sent_ad_started: Option<Instant>,
     unmute_sent: Option<Instant>,
     ad_started: Option<Instant>,
     stats_visible: Option<bool>,
@@ -612,6 +613,7 @@ impl Player {
             roster_seen: false,
             receiver_name: None,
             mute_sent: None,
+            mute_sent_ad_started: None,
             unmute_sent: None,
             ad_started: None,
             stats_visible: None,
@@ -669,7 +671,7 @@ impl Player {
     /// from the public 'disconnected' value or mutate pending ownership.
     #[cfg(any(test, feature = "handoff-runtime"))]
     pub(super) fn handoff_trial_clean(&self) -> bool {
-        if self.stats_dirty {return false;}
+        if self.stats_dirty || self.debug.lock().map_or(true,|mut c|c.active()) {return false;}
         if self.trial_metadata_task.as_ref().is_some_and(|t|!t.joined()) {return false;}
         if self.trial_audio_unresolved {
             let proven=self.trial_unmuted_serial.is_some_and(|serial|
@@ -686,7 +688,6 @@ impl Player {
             && self.ad.is_none() && self.ad_started.is_none()
             && self.pending.is_none() && self.pending_video.is_empty()
             && self.seek.is_none() && self.lookup.is_none()
-            // Active debug capture occurs only on a confirmed stream.
             // The trial worker also forbids prior bind/session transports.
     }
     /// An online control session may be detached without a TV playback
@@ -728,6 +729,7 @@ impl Player {
     }
     // Called only by the authenticated Session, after its sequence check.
     pub(super) fn observe_receiver_name(&mut self, d: &Value, screen: &str, ids: &[&str]) {
+        if let Ok(mut capture)=self.debug.lock(){capture.metadata(d,screen);}
         let (name, status, fields, info_status, info_fields) = receiver_display_name(d, screen, ids);
         self.receiver_name = name;
         let mut s = self.state.lock().unwrap();
@@ -760,7 +762,16 @@ impl Player {
     pub fn debug_handle(&self) -> rustwrt_cast_core::survey_diag::Handle {
         self.debug.clone()
     }
-    /// Debug capture may only start on a confirmed current receiver
+    pub(super) fn debug_phase(&self,event:&str,reason:Option<&str>,count:Option<u32>,wait:Option<u64>){
+        if let Ok(mut c)=self.debug.lock(){c.phase(event,reason,count,wait);}
+    }
+    pub(super) fn debug_command(&self,event:&str,group:&str,action:Option<&str>,muted:Option<bool>,ok:Option<bool>){
+        if let Ok(mut c)=self.debug.lock(){c.command(event,group,action,muted,ok);}
+    }
+    pub(super) fn debug_snapshot(&self){
+        if let Ok(mut c)=self.debug.lock(){if c.active(){if let Ok(state)=self.state.lock(){c.telemetry(&state);}}}
+    }
+    /// Receiver proof is independent of the diagnostic capture. A confirmed current receiver
     /// stream: valid receiver evidence, connected, screen in roster.
     pub fn debug_confirmed(&self, name: &str, v: &Value) -> bool {
         receiver_evidence(name, v) && self.connected() && !self.waiting_for_screen()
@@ -817,7 +828,7 @@ impl Player {
         }
         self.owned = false;
         self.owned_volume = None;
-        self.mute_sent = None;
+        self.mute_sent = None;self.mute_sent_ad_started=None;
         self.unmute_sent = None;
         self.restore = None;
         self.restore_attempts_total = 0;
@@ -894,6 +905,7 @@ impl Player {
         for k in ["seek_confirm_ms","ad_skip_confirm_ms","command_confirm_ms"]{s[k]=Value::Null;}
     }
     pub fn disconnect(&mut self, reason: &str) {
+        self.debug_phase("receiver_disconnected",Some(reason),None,None);
         self.receiver_name = None;
         self.invalidate_command_timing();
         let mut s = self.state.lock().unwrap();
@@ -905,6 +917,7 @@ impl Player {
     /// consecutive attempts since the last proven connection and the
     /// scheduled delay before the next attempt.
     pub fn set_retry(&mut self, count: u32, wait_ms: u64, reason: &str) {
+        self.debug_phase("retry_scheduled",Some(reason),Some(count),Some(wait_ms));
         self.receiver_name = None;
         let mut s = self.state.lock().unwrap();
         Self::clear_receiver_name(&mut s);
@@ -923,7 +936,7 @@ impl Player {
         self.invalidate_command_timing();
         self.lookup_generation=self.lookup_generation.wrapping_add(1);
         self.lookup_diag_key.clear();
-        // Reader/session replacement clears any debug capture.
+        // Reader/session replacement invalidates receiver proof but keeps an explicitly started capture.
         if let Ok(mut c) = self.debug.lock() {
             c.invalidate();
         }
@@ -965,7 +978,7 @@ impl Player {
         }
         self.mute_at = None;
         if !self.owned {
-            self.mute_sent = None;
+            self.mute_sent = None;self.mute_sent_ad_started=None;
             self.unmute_sent = None;
         }
         let mut s = self.state.lock().unwrap();
@@ -981,6 +994,7 @@ impl Player {
         }
         s["retry_in_ms"] = json!(0);
         s["segment_fetch_status"]=Value::Null;s["segment_fetch_ms"]=Value::Null;
+        s["auto_mute_confirm_scope"]=Value::Null;s["auto_mute_confirm_ms"]=Value::Null;
         for (k,v) in json!({"duration":0,"position":0,"ad_duration":0,"ad_position":0,"ad_skip_at":null,"ad_skip_in":null,"ad_skip_estimated":false,"ad_skippable":null,"up_next":"","autoplay":null,"quality":null,"muted":false,"connection":"disconnected","ad_active":false,"ad_can_skip":false,"ad_skip_pending":false,"command_pending":false,"position_known":false,"video_id":"","title":"","author":"","has_next":false,"has_previous":false,"queue_complete":false,"queue":null,"playback":-2,"volume":-1,"mute_known":false,"segments":[],"speed":1,"auto_seek_pending":false,"controllers":[],"controller_count":null}).as_object().unwrap(){s[k]=v.clone();}
     }
     fn flush_statistics(&mut self) {
@@ -1033,6 +1047,7 @@ impl Player {
                 )
             }
         }
+        self.ad_started=None;
         if self.owned && self.mute_sent.is_none() {
             self.mute_at = None;
         }
@@ -1135,6 +1150,7 @@ impl Player {
                     .filter(|v| *v >= 0.)
                     .map(|v| (v * 1000.).round() as u64));
                 s["ad_mute_ms"] = Value::Null;
+                s["auto_mute_confirm_scope"]=Value::Null;s["auto_mute_confirm_ms"]=Value::Null;
                 s["ad_skip_confirm_ms"]=Value::Null;
                 s["ad_dispatch_ms"] = Value::Null;
                 s["ad_mute_attempts"] = json!(0);
@@ -1343,18 +1359,20 @@ impl Player {
                         self.unmute_sent = None;
                         self.mute_at = None;
                     }
-                    if m && self.owned && self.mute_sent.take().is_some() {
-                        if !self.in_ad() {
-                            self.mute_at = None;
-                        }
-                        if let Some(t) = self.ad_started {
-                            s["ad_mute_ms"] = json!(t.elapsed().as_millis() as u64);
-                        }
-                        s["ad_mute_reason"] = json!("confirmed");
-                        // Only ad-caused mutes count as ad_mutes;
-                        // aggressive idle/paused mutes do not.
-                        if self.in_ad() {
-                            self.record(&mut s, "ad_mutes", 0.)
+                    if m && self.owned {
+                        if let Some(sent)=self.mute_sent.take(){
+                            // Attribute only a matching ad episode. A delayed report
+                            // or a non-ad Aggressive mute must not overwrite its timing.
+                            let origin=self.mute_sent_ad_started.take();
+                            let matching_ad=self.in_ad() && origin.is_some() && origin==self.ad_started;
+                            s["auto_mute_confirm_scope"]=json!(if matching_ad{"advertisement"}else if origin.is_some(){"prior_ad"}else{"non_ad"});
+                            s["auto_mute_confirm_ms"]=json!(sent.elapsed().as_millis() as u64);
+                            if !self.in_ad(){self.mute_at=None;}
+                            if matching_ad {
+                                if let Some(t)=origin{s["ad_mute_ms"]=json!(t.elapsed().as_millis() as u64);}
+                                s["ad_mute_reason"]=json!("confirmed");
+                                self.record(&mut s,"ad_mutes",0.);
+                            }
                         }
                     }
                     // A volume change after a restore became pending
@@ -1525,7 +1543,7 @@ impl Player {
         if cmd != "setVolume" {
             return;
         }
-        self.mute_sent = None;
+        self.mute_sent = None;self.mute_sent_ad_started=None;
         self.last_mute_at = None;
         let state = self.state.clone();
         let mut s = state.lock().unwrap();
@@ -1872,6 +1890,7 @@ impl Player {
                 s["ad_mute_attempts"] = json!(s["ad_mute_attempts"].as_u64().unwrap_or(0) + 1);
                 Self::set_ad_mute_reason(&mut s, a, "dispatched");
                 self.mute_sent = Some(Instant::now());
+                self.mute_sent_ad_started=self.ad_started;
                 self.unmute_sent = None;
                 self.restore = None;
                 self.restore_attempts_total = 0;
@@ -1904,6 +1923,7 @@ impl Player {
             if self.trial_metadata_group.is_some(){self.trial_audio_unresolved=true;self.trial_unmuted_serial=None;}
             self.owned_volume = num(&s["volume"]).map(|v| v as i64);
             self.mute_sent = Some(Instant::now());
+            self.mute_sent_ad_started=None;
             self.unmute_sent = None;
             self.restore = None;
             self.restore_attempts_total = 0;
@@ -1992,7 +2012,7 @@ impl Player {
                         self.restore_attempts_total += 1;
                         self.mute_at = Some(Instant::now());
                         self.unmute_sent.get_or_insert_with(Instant::now);
-                        self.mute_sent = None;
+                        self.mute_sent = None;self.mute_sent_ad_started=None;
                         return Some((
                             "setVolume".into(),
                             json!({"volume":s["volume"],"muted":false}),
@@ -3312,6 +3332,49 @@ fn p0_ad_mute_reason_distinguishes_guard_queue_and_transport() {
     assert_eq!(p.state.lock().unwrap()["ad_mute_reason"], "confirmed");
 }
 #[test]
+fn ad_mute_confirmation_counts_once_only_for_matching_episode() {
+    let mut p=aggressive_tv();
+    p.state.lock().unwrap()["policy_overrides"]["statistics"]=json!("1");
+    p.event("nowPlaying",&json!({"state":1,"videoId":"abcdefghijk","currentTime":30}));
+    p.event("adPlaying",&json!({"adState":1,"isSkipEnabled":false}));
+    assert_eq!(p.tick().unwrap().0,"setVolume");
+    p.event("onVolumeChanged",&json!({"volume":42,"muted":true}));
+    p.event("onVolumeChanged",&json!({"volume":42,"muted":true}));
+    assert_eq!(p.session.public()["ad_mutes"],1);
+    assert_eq!(p.state.lock().unwrap()["auto_mute_confirm_scope"],"advertisement");
+    // Same dispatch followed by an ad-end before acknowledgement: there
+    // is no proof the speaker was muted during that ad; don't invent it.
+    let mut p=aggressive_tv();
+    p.state.lock().unwrap()["policy_overrides"]["statistics"]=json!("1");
+    p.event("nowPlaying",&json!({"state":1,"videoId":"abcdefghijk","currentTime":30}));
+    p.event("adPlaying",&json!({"adState":1,"isSkipEnabled":false}));
+    assert_eq!(p.tick().unwrap().0,"setVolume");
+    p.event("onAdStateChange",&json!({"adState":0}));
+    assert!(p.ad_started.is_none());
+    p.event("onVolumeChanged",&json!({"volume":42,"muted":true}));
+    assert_eq!(p.session.public()["ad_mutes"],0);
+    assert_eq!(p.state.lock().unwrap()["auto_mute_confirm_scope"],"prior_ad");
+}
+#[test]
+fn non_ad_confirmation_does_not_overwrite_ad_timing_or_count() {
+    let mut p=aggressive_tv();
+    p.event("nowPlaying",&json!({"state":1,"videoId":"abcdefghijk","currentTime":30}));
+    p.event("adPlaying",&json!({"adVideoId":"01234567890","adCurrentTime":5,"adDuration":15,"isSkipEnabled":true}));
+    assert_eq!(p.tick().unwrap().0,"skipAd");
+    p.event("nowPlaying",&json!({"state":1,"videoId":"abcdefghijk","currentTime":31}));
+    assert!(p.ad_started.is_none());
+    // Simulate the exact confirmed non-ad owned mute state (the live
+    // Aggressive decision populates these same fields).
+    p.owned=true;p.owned_volume=Some(42);p.mute_sent=Some(Instant::now());
+    p.mute_sent_ad_started=None;
+    p.state.lock().unwrap()["ad_mute_ms"]=json!(123);
+    p.event("onVolumeChanged",&json!({"volume":42,"muted":true}));
+    let s=p.state.lock().unwrap();
+    assert_eq!(s["ad_mute_ms"],123);
+    assert_eq!(s["auto_mute_confirm_scope"],"non_ad");
+    assert!(s["auto_mute_confirm_ms"].is_u64());
+}
+#[test]
 fn p0_strong_known_main_transition_after_skip_finishes_ad_without_end_event() {
     let mut p = aggressive_tv();
     p.event("nowPlaying", &json!({"state": 1, "videoId": "abcdefghijk", "currentTime": 30}));
@@ -3321,8 +3384,19 @@ fn p0_strong_known_main_transition_after_skip_finishes_ad_without_end_event() {
     // after our skip, without waiting for the reorder guard.
     p.event("nowPlaying", &json!({"state": 1, "videoId": "abcdefghijk", "currentTime": 31}));
     assert!(!p.in_ad());
+    assert!(p.ad_started.is_none(), "finished ad must not block handoff or contaminate later mute timing");
 }
 
+#[test]
+fn debug_capture_offline_blocks_handoff_until_explicit_stop() -> Result<()> {
+    let state=Arc::new(Mutex::new(json!({"connection":"disconnected","command_pending":false})));
+    let p=Player::new(state,PathBuf::from("/nonexistent/test"),json!({}),0.)?;
+    assert!(p.handoff_trial_clean());
+    let h=p.debug_handle();assert!(h.lock().unwrap().start().is_ok());
+    assert!(!p.handoff_trial_clean());
+    h.lock().unwrap().stop();assert!(p.handoff_trial_clean());
+    Ok(())
+}
 #[test]
 fn quiesce_trial_player_private_ownership_survives_reset_and_blocks_park() -> Result<()> {
     let state=Arc::new(Mutex::new(json!({"connection":"disconnected","command_pending":false})));

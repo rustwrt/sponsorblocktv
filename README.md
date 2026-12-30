@@ -76,8 +76,7 @@ optional normalized bounded playback/ad/audio primitives and relative
 elapsed milliseconds; unknown names are per-window keyed labels).
 No raw strings or nested values, no
 token (exact `{id}` params; same-UID Unix IPC only), no disk log, no
-upload. Capture requires a confirmed current receiver stream and is
-cleared on disconnect/reader replacement/expiry. Survey/Premium
+upload. Capture can start for a registered paired TV while disconnected; reader replacement preserves the bounded capture. Connection phases and deviceInfo key/type shapes are recorded without raw identifiers or metadata values; only explicit stop or expiry clears the retained data. Survey/Premium
 overlays are recorded shape-only; there is no automatic dismissal
 until receiver controls are verified.
 
