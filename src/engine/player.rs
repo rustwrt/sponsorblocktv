@@ -282,6 +282,8 @@ struct Ad {
     pos: f64,
     duration: f64,
     manual: bool,
+    mute_counted: bool,
+    mute_ad_observed: bool,
 }
 // Receiver display metadata is not identity or proof of a connection.
 // Inspect only the current authenticated roster's single screen row.
@@ -594,6 +596,10 @@ pub struct Player {
     // Volume sample our mute was dispatched at; an unexpected change
     // while owned is external control, not ours to restore over.
     owned_volume: Option<i64>,
+    // Statistics evidence is separate from recovery ownership.
+    mute_credit_pending: bool,
+    mute_credit_confirmed: bool,
+    mute_credit_at: Option<Instant>,
     // Manual/external audio intervention suppresses Auto Mute until the
     // next main-playing transition or an explicit mode change.
     audio_suppressed: bool,
@@ -668,6 +674,9 @@ impl Player {
             ad: None,
             owned: false,
             owned_volume: None,
+            mute_credit_pending: false,
+            mute_credit_confirmed: false,
+            mute_credit_at: None,
             audio_suppressed: false,
             was_main: false,
             mode_seen: "",
@@ -897,6 +906,30 @@ impl Player {
     pub fn in_ad(&self) -> bool {
         self.ad.is_some()
     }
+    fn invalidate_mute_credit(&mut self) {
+        self.mute_credit_pending = false;
+        self.mute_credit_confirmed = false;
+        self.mute_credit_at = None;
+    }
+    // Credit each actual ad covered by a confirmed owned mute; never
+    // derive ad latency from a non-ad or prior-ad dispatch.
+    fn credit_muted_ad(&mut self, s: &mut Value) {
+        if !self.owned || !self.mute_credit_confirmed
+            || self.mute_credit_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+            || self.audio_suppressed || self.unmute_sent.is_some() || self.restore.is_some()
+            || s["mute_known"] != true || s["muted"] != true
+            || num(&s["volume"]).map(|v| v as i64) != self.owned_volume
+            || auto_mute_mode(&s["policy_overrides"]) == "off"
+            || s["policy_overrides"]["controller_mode"] == "passive"
+            || (s["policy_overrides"]["controller_mode"] == "cooperative"
+                && num(&s["controller_count"]).unwrap_or(0.) > 1.)
+        { return; }
+        let Some(a) = self.ad.as_mut() else { return; };
+        if a.manual || a.mute_counted || !a.mute_ad_observed { return; }
+        a.mute_counted = true;
+        s["ad_mute_reason"] = json!("confirmed");
+        self.record(s, "ad_mutes", 0.);
+    }
     fn clear_owned(&mut self) {
         #[cfg(any(test, feature = "handoff-runtime"))]
         if self.trial_metadata_group.is_some() && (self.owned || self.mute_sent.is_some() || self.unmute_sent.is_some() || self.restore.is_some()) {
@@ -907,6 +940,7 @@ impl Player {
         }
         self.owned = false;
         self.owned_volume = None;
+        self.invalidate_mute_credit();
         self.mute_sent = None;self.mute_sent_ad_started=None;
         self.unmute_sent = None;
         self.restore = None;
@@ -1023,6 +1057,7 @@ impl Player {
         self.was_main = false;
         self.aggressive_attempts = 0;
         self.volume_at = None;
+        self.invalidate_mute_credit();
         self.playback_at = None;
         self.content_at = None;
         self.main_at = None;
@@ -1255,6 +1290,8 @@ impl Player {
                     pos: 0.,
                     duration: 0.,
                     manual: false,
+                    mute_counted: false,
+                    mute_ad_observed: false,
                 });
                 s["ad_can_skip"] = json!(false);
                 s["ad_skip_pending"] = json!(false);
@@ -1264,6 +1301,7 @@ impl Player {
             // when it carries only adState/skip fields, not state.
             self.playback_at = Some(Instant::now());
             let a = self.ad.as_mut().unwrap();
+            a.mute_ad_observed |= receiver_evidence(name, d);
             if !aid.is_empty() {
                 a.id = aid.into()
             }
@@ -1297,6 +1335,7 @@ impl Player {
             }
             Self::ad_snapshot(&mut s, a);
             s["ad_active"] = json!(true);
+            self.credit_muted_ad(&mut s);
             s["playback"] = json!(1081);
             s["position_known"] = json!(false);
             self.seek = None; self.seek_measure_at=None;
@@ -1393,6 +1432,18 @@ impl Player {
                     s["volume"] = json!(vol as i64)
                 }
                 let muted = flag(&d["muted"]);
+                // Partial samples never refresh statistical evidence.
+                if volume.is_none() || muted.is_none() { self.mute_credit_at = None; }
+                if self.owned && volume.is_some()
+                    && volume != self.owned_volume.map(|v| v as f64) {
+                    self.invalidate_mute_credit();
+                }
+                // Capture before acknowledgement bookkeeping consumes dispatch.
+                let matching_full = muted == Some(true) && self.owned
+                    && volume == self.owned_volume.map(|v| v as f64) && volume.is_some();
+                let credit_ack = matching_full && self.mute_credit_pending
+                    && self.mute_sent.is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+                    && self.unmute_sent.is_none() && self.restore.is_none();
                 if muted.is_none() {
                     // A changed volume alone is still manual/shared
                     // intervention against a pending restore (or
@@ -1440,7 +1491,7 @@ impl Player {
                         self.unmute_sent = None;
                         self.mute_at = None;
                     }
-                    if m && self.owned {
+                    if matching_full {
                         if let Some(sent)=self.mute_sent.take(){
                             // Attribute only a matching ad episode. A delayed report
                             // or a non-ad Aggressive mute must not overwrite its timing.
@@ -1452,7 +1503,6 @@ impl Player {
                             if matching_ad {
                                 if let Some(t)=origin{s["ad_mute_ms"]=json!(t.elapsed().as_millis() as u64);}
                                 s["ad_mute_reason"]=json!("confirmed");
-                                self.record(&mut s,"ad_mutes",0.);
                             }
                         }
                     }
@@ -1514,6 +1564,27 @@ impl Player {
                     }
                     s["muted"] = json!(m);
                     s["mute_known"] = json!(true);
+                    // Ownership may have been cleared by intervention above.
+                    if !m {
+                        if !self.owned || self.mute_credit_confirmed || our_unmute {
+                            self.invalidate_mute_credit();
+                        } else {
+                            self.mute_credit_at = None;
+                        }
+                    } else if matching_full && self.owned && !self.audio_suppressed
+                        && self.unmute_sent.is_none() && self.restore.is_none()
+                    {
+                        if credit_ack {
+                            self.mute_credit_pending = false;
+                            self.mute_credit_confirmed = true;
+                        }
+                        if self.mute_credit_confirmed {
+                            self.mute_credit_at = Some(Instant::now());
+                            self.credit_muted_ad(&mut s);
+                        }
+                    } else if volume.is_some() {
+                        self.invalidate_mute_credit();
+                    }
                     #[cfg(any(test, feature = "handoff-runtime"))]
                     if self.trial_audio_unresolved && m { self.trial_unmuted_serial=None; }
                     #[cfg(any(test, feature = "handoff-runtime"))]
@@ -1625,6 +1696,7 @@ impl Player {
             return;
         }
         self.mute_sent = None;self.mute_sent_ad_started=None;
+        self.invalidate_mute_credit();
         self.last_mute_at = None;
         let state = self.state.clone();
         let mut s = state.lock().unwrap();
@@ -1879,7 +1951,9 @@ impl Player {
             // This distinguishes a legitimate guard from skip/queue
             // starvation and transport failure in a live snapshot.
             let block_reason = if s["muted"] == true {
-                if self.owned { "confirmed" } else { "pre_muted" }
+                if !self.owned { "pre_muted" }
+                else if self.mute_credit_confirmed && self.mute_credit_at.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) { "confirmed" }
+                else { "unknown_volume" }
             } else if mode == "off" {
                 "mode_off"
             } else if !p_audio {
@@ -1970,6 +2044,8 @@ impl Player {
                 }
                 s["ad_mute_attempts"] = json!(s["ad_mute_attempts"].as_u64().unwrap_or(0) + 1);
                 Self::set_ad_mute_reason(&mut s, a, "dispatched");
+                self.invalidate_mute_credit();
+                self.mute_credit_pending = true;
                 self.mute_sent = Some(Instant::now());
                 self.mute_sent_ad_started=self.ad_started;
                 self.unmute_sent = None;
@@ -2003,6 +2079,8 @@ impl Player {
             #[cfg(any(test, feature = "handoff-runtime"))]
             if self.trial_metadata_group.is_some(){self.trial_audio_unresolved=true;self.trial_unmuted_serial=None;}
             self.owned_volume = num(&s["volume"]).map(|v| v as i64);
+            self.invalidate_mute_credit();
+            self.mute_credit_pending = true;
             self.mute_sent = Some(Instant::now());
             self.mute_sent_ad_started=None;
             self.unmute_sent = None;
@@ -2092,6 +2170,7 @@ impl Player {
                         r.volume_seq_at_send = self.volume_seq;
                         self.restore_attempts_total += 1;
                         self.mute_at = Some(Instant::now());
+                        self.invalidate_mute_credit();
                         self.unmute_sent.get_or_insert_with(Instant::now);
                         self.mute_sent = None;self.mute_sent_ad_started=None;
                         return Some((
@@ -3469,6 +3548,114 @@ fn ad_mute_confirmation_counts_once_only_for_matching_episode() {
     p.event("onVolumeChanged",&json!({"volume":42,"muted":true}));
     assert_eq!(p.session.public()["ad_mutes"],0);
     assert_eq!(p.state.lock().unwrap()["auto_mute_confirm_scope"],"prior_ad");
+}
+#[test]
+fn aggressive_pre_mute_counts_actual_ads_once_without_ad_latency() {
+    let mut p=aggressive_tv();
+    p.state.lock().unwrap()["policy_overrides"]["statistics"]=json!("1");
+    p.event("nowPlaying",&json!({"state":1,"videoId":"abcdefghijk","currentTime":30}));
+    p.event("nowPlaying",&json!({"state":-1,"videoId":""}));
+    assert_eq!(p.tick().unwrap().1,json!({"volume":42,"muted":true}));
+    p.event("onVolumeChanged",&json!({"volume":42,"muted":true}));
+    assert_eq!(p.session.public()["ad_mutes"],0);
+    p.event("adPlaying",&json!({"adVideoId":"01234567890","adState":1,"isSkipEnabled":false}));
+    assert_eq!(p.session.public()["ad_mutes"],1);
+    assert!(p.state.lock().unwrap()["ad_mute_ms"].is_null());
+    p.event("onVolumeChanged",&json!({"volume":42,"muted":true}));
+    p.event("adPlaying",&json!({"adVideoId":"01234567890","adState":1}));
+    assert_eq!(p.session.public()["ad_mutes"],1);
+    p.event("adPlaying",&json!({"adVideoId":"01234567891","adState":1}));
+    assert_eq!(p.session.public()["ad_mutes"],2);
+    assert!(p.state.lock().unwrap()["ad_mute_ms"].is_null());
+}
+#[test]
+fn ad_credit_requires_full_fresh_same_epoch_evidence() {
+    for scenario in 0..5 {
+        let mut p=aggressive_tv();
+        p.state.lock().unwrap()["policy_overrides"]["statistics"]=json!("1");
+        p.event("nowPlaying",&json!({"state":-1,"videoId":""}));
+        if scenario == 0 {
+            // The TV was already muted by the viewer.
+            p.event("onVolumeChanged",&json!({"volume":42,"muted":true}));
+        } else {
+            assert_eq!(p.tick().unwrap().0,"setVolume");
+            if scenario == 1 {
+                p.event("onVolumeChanged",&json!({"muted":true}));
+            } else {
+                p.event("onVolumeChanged",&json!({"volume":42,"muted":true}));
+                match scenario {
+                    2 => p.mute_credit_at=Some(Instant::now()-Duration::from_secs(6)),
+                    3 => {p.reset();p.event("onVolumeChanged",&json!({"volume":42,"muted":true}));}
+                    4 => {p.event("onVolumeChanged",&json!({"volume":43}));}
+                    _ => unreachable!(),
+                }
+            }
+        }
+        p.event("adPlaying",&json!({"adVideoId":"01234567890","adState":1}));
+        assert_eq!(p.session.public()["ad_mutes"],0,"scenario {scenario}");
+    }
+}
+#[test]
+fn late_non_ad_ack_credits_current_ad_only_on_full_match() {
+    let mut p=aggressive_tv();
+    p.state.lock().unwrap()["policy_overrides"]["statistics"]=json!("1");
+    p.event("nowPlaying",&json!({"state":-1,"videoId":""}));
+    assert_eq!(p.tick().unwrap().0,"setVolume");
+    p.event("adPlaying",&json!({"adVideoId":"01234567890","adState":1}));
+    p.event("onVolumeChanged",&json!({"muted":true}));
+    assert_eq!(p.session.public()["ad_mutes"],0);
+    p.event("onVolumeChanged",&json!({"volume":42,"muted":true}));
+    assert_eq!(p.session.public()["ad_mutes"],1);
+    let s=p.state.lock().unwrap();
+    assert_eq!(s["auto_mute_confirm_scope"],"non_ad");
+    assert!(s["ad_mute_ms"].is_null());
+}
+#[test]
+fn prior_ad_ack_can_credit_only_the_current_covered_ad() {
+    let mut p=aggressive_tv();
+    p.state.lock().unwrap()["policy_overrides"]["statistics"]=json!("1");
+    p.event("nowPlaying",&json!({"state":1,"videoId":"abcdefghijk","currentTime":30}));
+    p.event("adPlaying",&json!({"adVideoId":"01234567890","adState":1,"isSkipEnabled":false}));
+    assert_eq!(p.tick().unwrap().0,"setVolume");
+    p.event("adPlaying",&json!({"adVideoId":"01234567891","adState":1}));
+    assert_eq!(p.session.public()["ad_mutes"],0);
+    p.event("onVolumeChanged",&json!({"volume":42,"muted":true}));
+    assert_eq!(p.session.public()["ad_mutes"],1);
+    {
+        let s=p.state.lock().unwrap();
+        assert_eq!(s["auto_mute_confirm_scope"],"prior_ad");
+        assert!(s["ad_mute_ms"].is_null());
+    }
+    p.event("onVolumeChanged",&json!({"volume":42,"muted":false}));
+    p.event("adPlaying",&json!({"adVideoId":"01234567892","adState":1}));
+    assert_eq!(p.session.public()["ad_mutes"],1);
+}
+#[test]
+fn disabled_statistics_never_retroactively_counts_covered_ad() {
+    let mut p=aggressive_tv();
+    p.state.lock().unwrap()["policy_overrides"]["statistics"]=json!("0");
+    p.event("nowPlaying",&json!({"state":-1,"videoId":""}));
+    assert_eq!(p.tick().unwrap().0,"setVolume");
+    p.event("onVolumeChanged",&json!({"volume":42,"muted":true}));
+    p.event("adPlaying",&json!({"adVideoId":"01234567890","adState":1}));
+    assert_eq!(p.session.public()["ad_mutes"],0);
+    p.state.lock().unwrap()["policy_overrides"]["statistics"]=json!("1");
+    p.event("onVolumeChanged",&json!({"volume":42,"muted":true}));
+    p.event("adPlaying",&json!({"adVideoId":"01234567890","adState":1}));
+    assert_eq!(p.session.public()["ad_mutes"],0);
+    p.event("adPlaying",&json!({"adVideoId":"01234567891","adState":1}));
+    assert_eq!(p.session.public()["ad_mutes"],1);
+}
+#[test]
+fn immediate_skip_without_owned_mute_never_credits_mute() {
+    let mut p=aggressive_tv();
+    p.state.lock().unwrap()["policy_overrides"]["statistics"]=json!("1");
+    p.event("nowPlaying",&json!({"state":1,"videoId":"abcdefghijk","currentTime":30}));
+    p.event("adPlaying",&json!({"adVideoId":"01234567890","adState":1,"isSkipEnabled":true}));
+    assert_eq!(p.tick().unwrap().0,"skipAd");
+    p.event("nowPlaying",&json!({"state":1,"videoId":"abcdefghijk","currentTime":31}));
+    assert_eq!(p.session.public()["ad_mutes"],0);
+    assert_eq!(p.session.public()["ad_skips"],1);
 }
 #[test]
 fn non_ad_confirmation_does_not_overwrite_ad_timing_or_count() {
