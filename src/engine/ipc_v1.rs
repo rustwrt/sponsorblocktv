@@ -28,7 +28,7 @@ pub fn failure(id: Value, code: &'static str, message: &'static str, retryable: 
     json!({"v":1,"id":id,"ok":false,"error":{"code":code,"message":message,"retryable":retryable}})
 }
 fn reply(id:&str,r:ApiResult)->Value {
-    match r { Ok(result)=>json!({"v":1,"id":id,"ok":true,"result":result}),
+    match r { Ok(result)=>{let mut envelope=json!({"v":1,"id":id,"ok":true});envelope["result"]=result;envelope},
         Err(e)=>failure(json!(id),e.code,e.message,e.retryable) }
 }
 fn safe_id(s:&str,n:usize)->bool {
@@ -219,9 +219,10 @@ impl Server {
                 let result=json!({"handoff_ready_hint":hint,"resources":resources,"service":"running","epoch":self.epoch,"pid":std::process::id(),"core":identity::engine_info(),"limits":{"request_bytes":MAX_REQUEST,"response_bytes":MAX_RESPONSE,"replay_seconds":RETENTION.as_secs(),"history_entries":MAX_HISTORY,"debug_window_seconds":60,"debug_max_events":256,"debug_retained_events":32}});
                 return Ok(result);
             } else {
-            let mut snapshots=Vec::new();
+            let mut snapshots=Vec::with_capacity(devices.len());
             for d in devices {let s=d.state.lock().map_err(|_|ApiError::internal())?;self.observe(&s);snapshots.push(self.snapshot(&s));}
-            return Ok(json!({"devices":snapshots,"resources":self.resource_snapshot()}));
+            let mut result=json!({"resources":self.resource_snapshot()});result["devices"]=Value::Array(snapshots);
+            return Ok(result);
             }
         }
         let device=p.get("id").and_then(Value::as_str).filter(|s|safe_id(s,128)).ok_or_else(ApiError::invalid)?;
@@ -295,18 +296,7 @@ impl Server {
         }
     }
     fn snapshot(&self,s:&Value)->Value {
-        // Never return arbitrary future/internal state fields (e.g. a credential).
-        const PUBLIC:&[&str]=&["id","name","config_section","connection","connection_reason","retry_count","retry_in_ms","debug_capture_offline_supported","playback","position","duration",
-            "position_known","seek_start","seek_end","video_id","title","author","volume","muted","mute_known",
-            "has_next","has_previous","queue","queue_complete","up_next","autoplay","quality","speed",
-            "ad_active","ad_can_skip","ad_skip_pending","ad_position","ad_duration","ad_skip_at","ad_skip_in",
-            "ad_skip_estimated","ad_skippable","ad_first_event","ad_dispatch_ms","ad_mute_ms","ad_mute_attempts","ad_restore_ms","ad_mute_reason","ad_mute_blocked_count","ad_mute_eligible_ms","ad_skip_dispatch_ms","ad_volume_age_ms","ad_playback_age_ms","auto_seek_pending","command_pending","command_status",
-            "command_action","controller_count","reported_name","reported_name_source","last_reported_name","last_reported_name_source","reported_name_status","reported_name_fields","reported_name_auth_fields","reported_name_availability_fields","reported_name_device_info_status","reported_name_device_info_fields","policy_ready","segment_fetch_status","segment_fetch_ms","auto_mute_confirm_scope","auto_mute_confirm_ms","seek_confirm_ms","ad_skip_confirm_ms","command_confirm_ms"];
-        // Same strict two-state rule as legacy RPC, even if an
-        // internal writer ever stored something else.
-        let mut normalized=s.clone();normalize_connection(&mut normalized);
-        let mut out=Map::new();
-        for k in PUBLIC {if let Some(v)=normalized.get(*k){out.insert((*k).into(),v.clone());}}
+        let mut out=public_snapshot_fields(s);
         out.insert("policy_overrides".into(),policies(s));
         for key in ["segment_stats","lifetime_stats"]{
             if let Some(v)=s.get(key){
@@ -319,11 +309,37 @@ impl Server {
         }
         if let Some(v)=s.get("period_stats"){out.insert("period_stats".into(),super::statistics::public_periods(v));}
         if let Some(a)=s["segments"].as_array(){
-            out.insert("segments".into(),json!(a.iter().take(1024).map(|seg|json!({"start":seg["start"],"end":seg["end"]})).collect::<Vec<_>>()));
+            out.insert("segments".into(),Value::Array(a.iter().take(1024).map(|seg|json!({"start":seg["start"],"end":seg["end"]})).collect()));
         }
         out.insert("command_id".into(),s["id"].as_str().and_then(|id|self.active.get(id)).map(|id|json!(id)).unwrap_or(Value::Null));
         Value::Object(out)
     }
+}
+// Keep a sorted allowlist for the v1 snapshot. Normalization uses the same
+// public fields as before, but private/state-only data need not be cloned.
+const PUBLIC_SNAPSHOT_FIELDS:&[&str]=&[
+    "ad_active","ad_can_skip","ad_dispatch_ms","ad_duration","ad_first_event","ad_mute_attempts",
+    "ad_mute_blocked_count","ad_mute_eligible_ms","ad_mute_ms","ad_mute_reason","ad_playback_age_ms","ad_position",
+    "ad_restore_ms","ad_skip_at","ad_skip_confirm_ms","ad_skip_dispatch_ms","ad_skip_estimated","ad_skip_in",
+    "ad_skip_pending","ad_skippable","ad_volume_age_ms","author","auto_mute_confirm_ms","auto_mute_confirm_scope",
+    "auto_seek_pending","autoplay","command_action","command_confirm_ms","command_pending","command_status",
+    "config_section","connection","connection_reason","controller_count","debug_capture_offline_supported","duration",
+    "has_next","has_previous","id","last_reported_name","last_reported_name_source","mute_known","muted","name",
+    "playback","policy_ready","position","position_known","quality","queue","queue_complete","reported_name",
+    "reported_name_auth_fields","reported_name_availability_fields","reported_name_device_info_fields",
+    "reported_name_device_info_status","reported_name_fields","reported_name_source","reported_name_status",
+    "retry_count","retry_in_ms","seek_confirm_ms","seek_end","seek_start","segment_fetch_ms","segment_fetch_status",
+    "speed","title","up_next","video_id","volume",
+];
+fn public_snapshot_fields(s:&Value)->Map<String,Value>{
+    let mut out=Map::new();
+    for &k in PUBLIC_SNAPSHOT_FIELDS {if let Some(v)=s.get(k){out.insert(k.into(),v.clone());}}
+    let mut normalized=Value::Object(out);
+    normalize_connection(&mut normalized);
+    let Value::Object(mut out)=normalized else{unreachable!()};
+    // Future legacy normalization must never add fields outside v1.
+    out.retain(|k,_|PUBLIC_SNAPSHOT_FIELDS.binary_search(&k.as_str()).is_ok());
+    out
 }
 fn validate_action(action:&str,p:&Map<String,Value>)->Result<(),ApiError>{
     let v=p.get("value");let t=p.get("text");
@@ -393,6 +409,59 @@ mod tests {
         assert_eq!(h["result"]["core"]["connection_states"],json!(["connected","disconnected"]));
         assert_eq!(h["result"]["core"]["connection_reasons"],json!([null,"offline","auth_error","network_error"]));
         assert_eq!(h["result"]["core"]["connection_retry_fields"],json!(["connection_reason","retry_count","retry_in_ms"]));
+    }
+    fn old_public_snapshot_fields(s:&Value)->Map<String,Value>{
+        let mut normalized=s.clone();normalize_connection(&mut normalized);
+        let mut out=Map::new();
+        for &k in PUBLIC_SNAPSHOT_FIELDS {if let Some(v)=normalized.get(k){out.insert(k.into(),v.clone());}}
+        out
+    }
+    fn snapshot_fixture(connection:&str,large:bool)->Value{
+        let mut state=json!({"id":"dev","connection":connection,"connection_reason":"private reason","retry_count":"invalid","retry_in_ms":42,"reported_name":"TV","reported_name_source":"lounge_receiver","reported_name_status":"available","reported_name_fields":{"name":"distinct","private":"invalid"},"last_reported_name":"https://private.invalid/","last_reported_name_source":"lounge_receiver","ad_mute_ms":123,"command_confirm_ms":55,"policy_overrides":{"skip_ads":"1","unknown":"private"},"lifetime_stats":{"ad_mutes":3,"secret":99},"private_internal":"secret"});
+        if large {
+            state["private_internal"]=json!("a".repeat(64*1024));
+            state["queue"]=json!((0..100).map(|n|json!({"id":format!("fixture-{n}"),"title":"Fixture title"})).collect::<Vec<_>>());
+            state["segments"]=Value::Array((0..1025).map(|n|json!({"start":n,"end":n+1,"secret":"not public"})).collect());
+        }
+        state
+    }
+    #[test]
+    fn filtered_snapshot_is_equivalent_to_legacy_projection(){
+        assert!(PUBLIC_SNAPSHOT_FIELDS.windows(2).all(|pair|pair[0]<pair[1]));
+        let srv=Server::with_epoch("epoch".into());
+        for connection in ["connected","disconnected","unknown"] {
+            for large in [false,true] {
+                let state=snapshot_fixture(connection,large);let before=state.clone();
+                let fields=public_snapshot_fields(&state);assert_eq!(fields,old_public_snapshot_fields(&state));
+                let actual=srv.snapshot(&state);
+                for (key,value) in fields {assert_eq!(actual.get(&key),Some(&value));}
+                assert_eq!(actual["policy_overrides"],json!({"skip_ads":"1"}));
+                assert_eq!(actual["lifetime_stats"],json!({"ad_mutes":3}));
+                assert!(actual["command_id"].is_null());assert!(actual.get("private_internal").is_none());
+                if large {assert_eq!(actual["segments"].as_array().unwrap().len(),1024);assert_eq!(actual["segments"][0],json!({"start":0,"end":1}));}
+                assert_eq!(state,before);
+            }
+        }
+        let state=json!({});assert_eq!(public_snapshot_fields(&state),old_public_snapshot_fields(&state));
+        let result=json!({"devices":[{"id":"dev"}],"resources":{"cpu_percent":0}});
+        assert_eq!(reply("s",Ok(result.clone())),json!({"v":1,"id":"s","ok":true,"result":result}));
+    }
+    #[test]
+    #[ignore = "manual release-mode snapshot microbenchmark; no timing threshold"]
+    fn snapshot_projection_microbenchmark(){
+        use std::hint::black_box;
+        for large in [false,true] {for count in [1,8,64] {
+            let states=(0..count).map(|_|snapshot_fixture("connected",large)).collect::<Vec<_>>();
+            let old=|s:&Value|old_public_snapshot_fields(s);
+            let new=|s:&Value|public_snapshot_fields(s);
+            for s in &states {assert_eq!(old(s),new(s));}
+            let mut old_ns=Vec::new();let mut new_ns=Vec::new();
+            let reps=(1000/count).max(1);
+            let run=|f:&dyn Fn(&Value)->Map<String,Value>| {let t=Instant::now();for _ in 0..reps {for s in &states {black_box(f(black_box(s)));}} t.elapsed().as_nanos()};
+            for i in 0..7 {if i%2==0 {old_ns.push(run(&old));new_ns.push(run(&new));}else{new_ns.push(run(&new));old_ns.push(run(&old));}}
+            old_ns.sort_unstable();new_ns.sort_unstable();
+            eprintln!("snapshot_fixture large={large} devices={count} iterations={} old_median_ns={} new_median_ns={}",reps*count,old_ns[3],new_ns[3]);
+        }}
     }
     #[test]
     fn v1_reported_name_fields_are_optional_and_hidden_when_disconnected() {

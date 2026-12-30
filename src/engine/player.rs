@@ -1071,6 +1071,13 @@ impl Player {
         if self.restore_needs_fresh_volume() {
             return true;
         }
+        // Reconnect invalidates the last complete audio sample. A pair
+        // of separate muted-only / volume-only reports is not one sample.
+        if self.owned && self.restore_until.is_some()
+            && self.volume_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+        {
+            return true;
+        }
         let s = self.state.lock().unwrap();
         if (self.owned || self.in_ad() || s["connection"] == "connected")
             && (s["mute_known"] != true || num(&s["volume"]).unwrap_or(-1.) < 0.)
@@ -1595,7 +1602,7 @@ impl Player {
                     // is the restore target, not an intervention.)
                     if m
                         && self.restore.as_ref().is_some_and(|r| {
-                            num(&s["volume"]).map(|v| v as i64) != Some(r.volume)
+                            volume.is_some_and(|v| v as i64 != r.volume)
                         })
                     {
                         self.clear_owned();
@@ -1609,7 +1616,9 @@ impl Player {
                         && self.owned
                         && auto_mute_mode(&s["policy_overrides"]) == "aggressive"
                         && self.owned_volume.is_some()
-                        && num(&s["volume"]).map(|v| v as i64) != self.owned_volume
+                        // Compare only an actual valid volume report, not
+                        // the -1 sentinel or a stale cached value on reset.
+                        && volume.is_some_and(|v| Some(v as i64) != self.owned_volume)
                     {
                         self.clear_owned();
                         self.audio_suppressed = true;
@@ -2203,6 +2212,10 @@ impl Player {
             && s["mute_known"] == true
             && s["muted"] == true
             && num(&s["volume"]).is_some_and(|v| (0. ..=100.).contains(&v))
+            // Within the existing bounded reconnect recovery window,
+            // require a new complete, recent sample before unmuting.
+            && (self.restore_until.is_none()
+                || self.volume_at.is_some_and(|t| t.elapsed() < Duration::from_secs(5)))
             && match mode {
                 "aggressive" => {
                     main && fresh_evidence(self.main_at)
@@ -3623,6 +3636,55 @@ fn aggressive_restore_needs_sole_controller_and_main_playing() {
     assert!(p.tick().is_none());
     p.event("loungeStatus", &json!({"devices": [{"type": "LOUNGE_SCREEN"}, {"type": "REMOTE_CONTROL"}]}));
     assert_eq!(p.tick().unwrap().1["muted"], false);
+}
+#[test]
+fn aggressive_reconnect_partial_mute_report_does_not_lose_owned_audio() {
+    let mut p = aggressive_tv();
+    p.event("nowPlaying", &json!({"state": -1, "videoId": ""}));
+    assert_eq!(p.tick().unwrap().1["muted"], true);
+    p.event("onVolumeChanged", &json!({"volume": 42, "muted": true}));
+    p.reset();
+    p.event("onVolumeChanged", &json!({"muted": true}));
+    assert!(p.owned, "unknown volume after reconnect is not a changed volume");
+    p.event("onVolumeChanged", &json!({"volume": 101, "muted": true}));
+    assert!(p.owned, "invalid volume also cannot revoke ownership");
+    p.event("loungeStatus", &json!({"devices":[{"type":"LOUNGE_SCREEN"},{"type":"REMOTE_CONTROL"}]}));
+    p.event("nowPlaying", &json!({"state":1,"videoId":"abcdefghijk","currentTime":3}));
+    p.event("onVolumeChanged", &json!({"volume":42}));
+    assert!(p.awaiting_volume() && p.owned);
+    assert!(p.tick().is_none(), "two partial samples cannot authorize unmute");
+    p.event("onVolumeChanged", &json!({"volume":42,"muted":true}));
+    assert_eq!(p.tick().unwrap().1, json!({"volume":42,"muted":false}));
+    p.event("onVolumeChanged", &json!({"volume":42,"muted":false}));
+    assert!(!p.owned && p.restore.is_none());
+    assert!(p.tick().is_none());
+}
+#[test]
+fn reconnect_real_volume_change_still_relinquishes_aggressive_ownership() {
+    let mut p = aggressive_tv();
+    p.event("nowPlaying", &json!({"state":-1,"videoId":""}));
+    assert_eq!(p.tick().unwrap().1["muted"], true);
+    p.event("onVolumeChanged", &json!({"volume":42,"muted":true}));
+    p.reset();
+    p.event("onVolumeChanged", &json!({"muted":true}));
+    assert!(p.owned);
+    p.event("onVolumeChanged", &json!({"volume":30,"muted":true}));
+    assert!(!p.owned && p.audio_suppressed);
+    p.event("loungeStatus", &json!({"devices":[{"type":"LOUNGE_SCREEN"},{"type":"REMOTE_CONTROL"}]}));
+    p.event("nowPlaying", &json!({"state":1,"videoId":"abcdefghijk","currentTime":1}));
+    assert!(p.tick().is_none(), "do not unmute after a real external volume change");
+}
+#[test]
+fn normal_reconnect_requires_a_complete_audio_sample() {
+    let mut p = owned_ad_muted();
+    p.reset();
+    p.event("onVolumeChanged", &json!({"muted":true}));
+    p.event("onVolumeChanged", &json!({"volume":40}));
+    p.event("nowPlaying", &json!({"state":1,"videoId":"abcdefghijk","currentTime":1}));
+    assert!(p.owned && p.awaiting_volume());
+    assert!(p.tick().is_none());
+    p.event("onVolumeChanged", &json!({"volume":40,"muted":true}));
+    assert_eq!(p.tick().unwrap().1, json!({"volume":40,"muted":false}));
 }
 #[test]
 fn pre_muted_restart_and_new_receiver_never_restore() {

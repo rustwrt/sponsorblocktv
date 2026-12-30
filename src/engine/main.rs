@@ -202,9 +202,10 @@ fn rpc(devices: &[Device], mut req: Value, server: &mut ipc_v1::Server) -> Resul
         server.trial_mutation().map_err(|_| "upgrade preparation in progress")?
     } else { None };
     if req["method"] == "status" {
-        return Ok(
-            json!({"devices":devices.iter().map(|d|{let mut snapshot=d.state.lock().unwrap().clone();if let Some(o)=snapshot.as_object_mut(){o.remove("_command_ticket");}normalize_connection(&mut snapshot);snapshot}).collect::<Vec<_>>(),"resources":server.resource_snapshot() }),
-        );
+        let snapshots=devices.iter().map(|d|{let mut snapshot=d.state.lock().unwrap().clone();if let Some(o)=snapshot.as_object_mut(){o.remove("_command_ticket");}normalize_connection(&mut snapshot);snapshot}).collect::<Vec<_>>();
+        let mut result=json!({"resources":server.resource_snapshot()});
+        result["devices"]=Value::Array(snapshots);
+        return Ok(result);
     }
     for d in devices {
         let mut s = d.state.lock().unwrap();
@@ -529,6 +530,19 @@ mod api_tests {
         assert_eq!(d["retry_count"], 2);
         assert_eq!(d["retry_in_ms"], 400);
         assert!(request(&devices, json!({"method":"control","action":"next","id":"test"}))?["error"].is_string());
+        Ok(())
+    }
+    #[test]
+    fn legacy_snapshot_move_keeps_ui_payload_and_strips_ticket() -> Result<()> {
+        let (tx,_rx)=mpsc::sync_channel(1);
+        let initial=json!({"id":"test","connection":"reconnecting","connection_reason":"network_error","queue":[{"id":"fixture","title":"Fixture"}],"segments":[{"start":1,"end":2}],"policy_overrides":{"skip_ads":"1"},"_command_ticket":"private"});
+        let state=Arc::new(Mutex::new(initial.clone()));
+        let expected={let mut v=initial.clone();v.as_object_mut().unwrap().remove("_command_ticket");normalize_connection(&mut v);v};
+        let devices=[Device{state:state.clone(),tx,policy:PathBuf::new()}];
+        let status=request(&devices,json!({"method":"status"}))?;
+        assert_eq!(status["devices"],json!([expected]));
+        assert_eq!(status["resources"].as_object().unwrap().len(),2);
+        assert_eq!(*state.lock().unwrap(),initial);
         Ok(())
     }
     #[test]
