@@ -36,6 +36,11 @@ struct Field{name:&'static str,kind:&'static str,value:Option<Value>}
 struct Entry{ordinal:u16,event:String,elapsed_ms:u64,fields:Vec<Field>,source:&'static str,confirmed:Option<bool>,inventory:Option<Value>}
 const PHASES:&[&str]=&["attempt_started","auth_started","auth_accepted","availability_started","availability_confirmed","availability_not_confirmed","bind_started","bind_accepted","reader_opened","reader_confirmed","reader_closed","handshake_received","session_received","receiver_disconnected","retry_scheduled"];
 const REASONS:&[&str]=&["offline","auth_error","network_error"];
+// Local action names are fixed, not receiver strings or request values.
+const MANUAL_ACTIONS:&[&str]=&["play","pause","next","previous","back10","forward10","skip_ad","volume","mute","seek","skip_segment","dpad","play_video","queue_add","queue_next","queue_remove","queue_move"];
+pub fn manual_action(action:&str)->Option<&'static str>{MANUAL_ACTIONS.iter().copied().find(|&a|a==action)}
+const MANUAL_PHASES:&[&str]=&["requested","accepted","rejected","dispatch_ready","not_dispatched","transport_delivered","transport_failed","receiver_confirmed","confirmation_unverified","confirmation_timeout","session_reset"];
+const MANUAL_REASONS:&[&str]=&["INVALID_ARGUMENT","OFFLINE","PERMISSION_DENIED","BUSY","RESOURCE_LIMIT","CONFLICT","INTERNAL","NOT_FOUND","stale_request","state_changed","dispatch_validation","transport_error","confirmation_timeout","reader_changed","session_reset","transport_only"];
 const SHAPE_KEYS:&[&str]=&["brand","model","manufacturer","os","osVersion","version","platform","deviceType","capabilities","features","clientName","clientVersion","appVersion"];
 fn kind(v:&Value)->&'static str{match v{Value::Null=>"null",Value::Bool(_)=>"bool",Value::Number(_)=>"number",Value::String(_)=>"string",Value::Array(_)=>"array",Value::Object(_)=>"object"}}
 struct Budget(usize);
@@ -126,6 +131,14 @@ impl Diagnostic {
         }
         if let Some(v)=ok{fields.push(Field{name:"transport_ok",kind:"bool",value:Some(json!(v))});}
         self.push(event.into(),fields,"internal",None,None,now);
+    }
+    fn manual_control(&mut self,action:&str,phase:&str,reason:Option<&str>,duration:Option<u64>,now:Instant){
+        if !self.valid(now)||self.count>=MAX_EVENTS||!MANUAL_PHASES.contains(&phase){return}
+        let Some(action)=manual_action(action) else{return};
+        let mut fields=vec![Field{name:"action",kind:"string",value:Some(json!(action))},Field{name:"manual_phase",kind:"string",value:Some(json!(phase))}];
+        if let Some(r)=reason.filter(|r|MANUAL_REASONS.contains(r)){fields.push(Field{name:"reason",kind:"string",value:Some(json!(r))});}
+        if let Some(ms)=duration.filter(|ms|*ms<=60_000){fields.push(Field{name:"command_elapsed_ms",kind:"number",value:Some(json!(ms))});}
+        self.push("manual_control".into(),fields,"internal",None,None,now);
     }
     fn telemetry(&mut self,state:&Value,now:Instant){
         if !self.valid(now)||self.count>=MAX_EVENTS{return}
@@ -249,6 +262,7 @@ mod runtime {
         pub fn metadata(&mut self,payload:&Value,screen:&str){self.ring.metadata(payload,screen,Instant::now());}
         pub fn telemetry(&mut self,state:&Value){self.ring.telemetry(state,Instant::now());}
         pub fn command(&mut self,event:&str,group:&str,action:Option<&str>,muted:Option<bool>,ok:Option<bool>){self.ring.command(event,group,action,muted,ok,Instant::now());}
+        pub fn manual_control(&mut self,action:&str,phase:&str,reason:Option<&str>,duration:Option<u64>){self.ring.manual_control(action,phase,reason,duration,Instant::now());}
         pub fn read(&mut self)->Value{self.ring.snapshot(Instant::now())}
         pub fn stop(&mut self)->Value{self.ring.stop();json!({"stopped":true})}
     }
@@ -317,6 +331,20 @@ mod runtime {
             // Worst-case 32 full-state rows remain well within IPC cap.
             for i in 0..32{d.telemetry(&json!({"ad_active":i%2==0,"ad_mute_ms":i,"segment_stats":{"ad_mutes":i}}),t)}
             assert!(serde_json::to_vec(&d.snapshot(t)).unwrap().len()<262_144);
+        }
+        #[test] fn manual_control_is_opt_in_bounded_and_allowlisted(){
+            let t=Instant::now();let mut d=Diagnostic::default();
+            d.manual_control("mute","requested",None,None,t);assert_eq!(d.snapshot(t)["records"],json!([]));
+            d.start(t).unwrap();
+            d.manual_control("PRIVATE-MEDIA","requested",None,None,t);
+            d.manual_control("mute","PRIVATE-PHASE",None,None,t);
+            d.manual_control("mute","accepted",Some("PRIVATE-TICKET"),Some(60_001),t);
+            d.manual_control("mute","receiver_confirmed",None,Some(435),t+Duration::from_millis(435));
+            d.manual_control("seek","confirmation_timeout",Some("confirmation_timeout"),Some(7001),t+Duration::from_secs(8));
+            let snap=d.snapshot(t+Duration::from_secs(8));let rows=snap["records"].as_array().unwrap();assert_eq!(rows.len(),3);
+            assert_eq!(rows[0]["fields"].as_array().unwrap().len(),2);assert_eq!(rows[1]["fields"][2]["value"],435);
+            assert_eq!(rows[2]["fields"][1]["value"],"confirmation_timeout");assert!(!snap.to_string().contains("PRIVATE"));
+            d.stop();d.manual_control("mute","requested",None,None,t+Duration::from_secs(9));assert_eq!(d.snapshot(t+Duration::from_secs(9))["records"],json!([]));
         }
         #[test] fn runtime_expiry_without_reads(){
             let h=Handle::default();let reader=ReaderEpoch::begin(h.clone()).unwrap();reader.confirm();h.lock().unwrap().start().unwrap();

@@ -933,6 +933,11 @@ impl Player {
     pub(super) fn debug_command(&self,event:&str,group:&str,action:Option<&str>,muted:Option<bool>,ok:Option<bool>){
         if let Ok(mut c)=self.debug.lock(){c.command(event,group,action,muted,ok);}
     }
+    fn debug_manual(&self,action:Option<&str>,phase:&str,reason:Option<&str>,duration:Option<u64>){
+        if let Some(action)=action.and_then(rustwrt_cast_core::survey_diag::manual_action){
+            if let Ok(mut c)=self.debug.lock(){c.manual_control(action,phase,reason,duration);}
+        }
+    }
     pub(super) fn debug_snapshot(&self){
         if let Ok(mut c)=self.debug.lock(){if c.active(){if let Ok(state)=self.state.lock(){c.telemetry(&state);}}}
     }
@@ -1163,6 +1168,7 @@ impl Player {
             self.restore_until = Some(Instant::now() + Duration::from_secs(120));
         }
         self.expire_restore();
+        let pending_elapsed=self.pending.as_ref().map(|(_,_,_,at)|at.elapsed().as_millis().min(u64::MAX as u128) as u64);
         self.pending = None;
         self.ad = None;
         self.seek = None; self.seek_measure_at=None;
@@ -1184,9 +1190,10 @@ impl Player {
         }
         let mut s = self.state.lock().unwrap();
         Self::clear_receiver_name(&mut s);
-        if s["command_pending"] == true {
-            s["command_status"] = json!("failed")
-        }
+        let reset_action=if s["command_pending"] == true {
+            s["command_status"] = json!("failed");
+            s["command_action"].as_str().and_then(rustwrt_cast_core::survey_diag::manual_action)
+        }else{None};
         if !matches!(s["connection_reason"].as_str(), Some("offline" | "auth_error" | "network_error")) {
             s["connection_reason"] = Value::Null;
         }
@@ -1197,6 +1204,8 @@ impl Player {
         s["segment_fetch_status"]=Value::Null;s["segment_fetch_ms"]=Value::Null;
         s["auto_mute_confirm_scope"]=Value::Null;s["auto_mute_confirm_ms"]=Value::Null;
         for (k,v) in json!({"duration":0,"position":0,"ad_duration":0,"ad_position":0,"ad_skip_at":null,"ad_skip_in":null,"ad_skip_estimated":false,"ad_skippable":null,"up_next":"","autoplay":null,"quality":null,"muted":false,"connection":"disconnected","ad_active":false,"ad_can_skip":false,"ad_skip_pending":false,"command_pending":false,"position_known":false,"video_id":"","title":"","author":"","has_next":false,"has_previous":false,"queue_complete":false,"queue":null,"playback":-2,"volume":-1,"mute_known":false,"segments":[],"speed":1,"auto_seek_pending":false,"controllers":[],"controller_count":null}).as_object().unwrap(){s[k]=v.clone();}
+        drop(s);
+        self.debug_manual(reset_action,"session_reset",Some("session_reset"),pending_elapsed);
     }
     fn flush_statistics(&mut self) {
         if !self.stats_dirty {return;}
@@ -1793,8 +1802,11 @@ impl Player {
         let mut s = state.lock().unwrap();
         // A stale queued request from an earlier connection must not execute
         // as (or clear the pending flag of) a newly accepted device command.
+        let action=r["action"].as_str().and_then(rustwrt_cast_core::survey_diag::manual_action);
         if (r.get("_command_ticket").is_some() || s.get("_command_ticket").is_some())
-            && r["_command_ticket"] != s["_command_ticket"] { return None; }
+            && r["_command_ticket"] != s["_command_ticket"] {
+                drop(s);self.debug_manual(action,"not_dispatched",Some("stale_request"),None);return None;
+            }
         if s["command_pending"] == true
             && s["connection"] == "connected"
             && s["policy_overrides"]["controller_mode"] != "passive"
@@ -1827,11 +1839,13 @@ impl Player {
                     r["_queue_before"]=json!(cached_queue(&s));
                 }
                 self.pending = Some((r, cmd.1.clone(), s["video_id"].clone(), Instant::now()));
+                drop(s);self.debug_manual(action,"dispatch_ready",None,None);
                 return Some(cmd);
             }
         }
         s["command_pending"] = json!(false);
         s["command_status"] = json!("failed");
+        drop(s);self.debug_manual(action,"not_dispatched",Some("state_changed"),None);
         None
     }
     pub fn delivered(&mut self, ok: bool) {
@@ -1851,10 +1865,11 @@ impl Player {
             if let Some(a)=self.ad.as_mut(){a.skip_measure_at=None;}
         }
         self.command_measure_valid=false;
-        self.pending = None;
+        let (action,elapsed)=self.pending.take().map(|(r,_,_,at)|(r["action"].as_str().and_then(rustwrt_cast_core::survey_diag::manual_action),at.elapsed().as_millis().min(u64::MAX as u128) as u64)).unwrap_or((None,0));
         let mut s = self.state.lock().unwrap();
         s["command_pending"] = json!(false);
         s["command_status"] = json!(if ok { "delivered" } else { "failed" });
+        drop(s);self.debug_manual(action,if ok{"transport_delivered"}else{"transport_failed"},Some(if ok{"transport_only"}else{"transport_error"}),Some(elapsed));
     }
     fn confirm(&mut self, name: &str, d: &Value) {
         let Some((r, args, before, at)) = &self.pending else {
@@ -1914,6 +1929,8 @@ impl Player {
             _ => false,
         };
         if confirmed || at.elapsed().as_secs() >= 7 {
+            let action=r["action"].as_str().and_then(rustwrt_cast_core::survey_diag::manual_action);
+            let elapsed=at.elapsed();let verified=confirmed&&self.command_measure_valid&&elapsed<Duration::from_secs(7);
             if confirmed&&self.command_measure_valid&&at.elapsed()<Duration::from_secs(7){
                 let ms=at.elapsed().as_millis() as u64;s["command_confirm_ms"]=json!(ms);
                 if matches!(text(&r["action"]),"seek"|"back10"|"forward10"|"skip_segment"){s["seek_confirm_ms"]=json!(ms);}
@@ -1922,6 +1939,9 @@ impl Player {
             s["command_status"] = json!(if confirmed { "sent" } else { "unconfirmed" });
             s["command_pending"] = json!(false);
             self.pending = None;
+            drop(s);
+            let (phase,reason)=if verified{("receiver_confirmed",None)}else if confirmed{("confirmation_unverified",Some(if elapsed>=Duration::from_secs(7){"confirmation_timeout"}else{"reader_changed"}))}else{("confirmation_timeout",Some("confirmation_timeout"))};
+            self.debug_manual(action,phase,reason,Some(elapsed.as_millis().min(u64::MAX as u128) as u64));
         }
     }
     #[cfg(test)]
@@ -2848,6 +2868,23 @@ mod tests {
         assert!(segment_items(&json!([{"videoID":"fixture"}]),"fixture").is_err());
         assert!(segment_items(&json!([]),"fixture").unwrap().is_none());
         assert!(segment_items(&json!([{"videoID":"fixture","segments":[]}]),"fixture").unwrap().unwrap().is_empty());
+    }
+    #[test] fn manual_debug_outcomes_are_not_transport_assumptions(){
+        for expected in ["receiver_confirmed","confirmation_timeout","confirmation_unverified","transport_failed","session_reset"]{
+            let mut p=player();p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1,"currentTime":12,"duration":60}));
+            let h=p.debug_handle();h.lock().unwrap().start().unwrap();
+            {let mut s=p.state.lock().unwrap();s["command_pending"]=json!(true);s["command_action"]=json!("pause");}
+            assert!(p.manual(json!({"action":"pause"})).is_some());
+            match expected{
+                "receiver_confirmed"=>{p.delivered(true);assert_eq!(h.lock().unwrap().read()["records"].as_array().unwrap().len(),1);p.event("onStateChange",&json!({"state":2}));},
+                "confirmation_timeout"=>{p.pending.as_mut().unwrap().3=Instant::now()-Duration::from_secs(8);p.confirm("",&Value::Null);},
+                "confirmation_unverified"=>{p.invalidate_command_timing();p.event("onStateChange",&json!({"state":2}));},
+                "transport_failed"=>p.delivered(false),
+                _=>p.reset(),
+            }
+            let out=h.lock().unwrap().read();let phases=out["records"].as_array().unwrap().iter().filter(|r|r["event"]=="manual_control").map(|r|r["fields"][1]["value"].as_str().unwrap()).collect::<Vec<_>>();
+            assert_eq!(phases,vec!["dispatch_ready",expected]);assert!(!out.to_string().contains("abcdefghijk"));
+        }
     }
     #[test] fn diagnostic_matching_only_and_epoch_reset(){
         let mut p=player();p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1,"currentTime":12,"duration":60}));

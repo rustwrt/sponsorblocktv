@@ -171,6 +171,13 @@ impl Server {
         Some(format!("{}:{}",self.epoch,self.sequence))
     }
     fn enabled(&self,method:&str)->bool {identity::ENGINE_METHODS.contains(&method)}
+    fn debug_manual_admission(&self,p:&Map<String,Value>,phase:&str,reason:Option<&str>){
+        let Some(action)=p.get("action").and_then(Value::as_str).and_then(rustwrt_cast_core::survey_diag::manual_action) else{return};
+        let Some(h)=p.get("id").and_then(Value::as_str).and_then(|id|self.debug.get(id)) else{return};
+        // This runs outside call(), after its state guard has dropped; never
+        // reverse the diagnostic->state lock ordering in debug_snapshot().
+        if let Ok(mut c)=h.lock(){c.manual_control(action,phase,reason,None);}
+    }
     pub fn dispatch(&mut self,devices:&[Device],req:Value)->Value {
         self.prune();
         let fallback=req["id"].as_str().filter(|s|safe_id(s,64)).map(str::to_owned);
@@ -193,17 +200,28 @@ impl Server {
                 else {reply(&id,Err(ApiError::new("CONFLICT","Request id already used",false)))};
         }
         let mutation=matches!(method,"policy.set"|"playback.control"|"debug.events.start"|"debug.events.stop");
-        if mutation && self.replay.len()>=MAX_HISTORY {return reply(&id,Err(ApiError::limit()))}
+        if method=="playback.control"{self.debug_manual_admission(params,"requested",None);}
+        if mutation && self.replay.len()>=MAX_HISTORY {
+            if method=="playback.control"{self.debug_manual_admission(params,"rejected",Some("RESOURCE_LIMIT"));}
+            return reply(&id,Err(ApiError::limit()))
+        }
         // Test-only guard: replay hits above are read-only, but every NEW
         // mutation must hold admission through call and replay bookkeeping.
         #[cfg(any(test, feature = "handoff-runtime"))]
         let _trial_mutation = if mutation {
             match self.trial_mutation() {
                 Ok(lease) => lease,
-                Err(()) => return reply(&id,Err(ApiError::new("BUSY","Upgrade preparation in progress",false))),
+                Err(()) => {
+                    if method=="playback.control"{self.debug_manual_admission(params,"rejected",Some("BUSY"));}
+                    return reply(&id,Err(ApiError::new("BUSY","Upgrade preparation in progress",false)))
+                },
             }
         } else { None };
-        let response=reply(&id,self.call(devices,method,params));
+        let result=self.call(devices,method,params);
+        if method=="playback.control"{
+            match &result{Ok(_)=>self.debug_manual_admission(params,"accepted",None),Err(e)=>self.debug_manual_admission(params,"rejected",Some(e.code))}
+        }
+        let response=reply(&id,result);
         if mutation {self.replay.push_back(Replay{id,method:method.into(),params:req["params"].clone(),response:response.clone(),at:Instant::now()});}
         response
     }
@@ -389,6 +407,19 @@ mod tests {
         (d,rx)
     }
     fn request(id:&str,method:&str,params:Value)->Value{json!({"v":1,"id":id,"method":method,"params":params})}
+    #[test]
+    fn manual_admission_is_capture_only_and_replay_safe(){
+        let(d,_rx)=fixture();let devices=[d];let mut srv=Server::with_epoch("epoch".into());
+        let h=rustwrt_cast_core::survey_diag::Handle::default();srv.register_debug("dev".into(),h.clone()).unwrap();
+        devices[0].state.lock().unwrap()["connection"]=json!("disconnected");
+        assert_eq!(srv.dispatch(&devices,request("off","playback.control",json!({"id":"dev","action":"play"})))["error"]["code"],"OFFLINE");
+        assert_eq!(h.lock().unwrap().read()["records"],json!([]));h.lock().unwrap().start().unwrap();
+        let req=request("SECRET-REQUEST","playback.control",json!({"id":"dev","action":"play_video","text":"abcdefghijk"}));
+        let response=srv.dispatch(&devices,req.clone());assert_eq!(response["error"]["code"],"OFFLINE");assert_eq!(response,srv.dispatch(&devices,req));
+        let snap=h.lock().unwrap().read();let rows=snap["records"].as_array().unwrap();assert_eq!(rows.len(),2);
+        assert_eq!(rows[0]["fields"][1]["value"],"requested");assert_eq!(rows[1]["fields"][1]["value"],"rejected");assert_eq!(rows[1]["fields"][2]["value"],"OFFLINE");
+        assert!(!snap.to_string().contains("SECRET-REQUEST")&&!snap.to_string().contains("abcdefghijk"));
+    }
     #[test]
     fn strict_envelope_errors_and_private_snapshot(){
         assert!(parse(br#"{"v":1,"id":"a","id":"b","method":"status","params":{}}"#).is_err());
