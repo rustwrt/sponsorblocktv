@@ -3692,14 +3692,19 @@ fn disabled_statistics_never_retroactively_counts_covered_ad() {
 }
 #[test]
 fn immediate_skip_without_owned_mute_never_credits_mute() {
-    let mut p=aggressive_tv();
-    p.state.lock().unwrap()["policy_overrides"]["statistics"]=json!("1");
-    p.event("nowPlaying",&json!({"state":1,"videoId":"abcdefghijk","currentTime":30}));
-    p.event("adPlaying",&json!({"adVideoId":"01234567890","adState":1,"isSkipEnabled":true}));
-    assert_eq!(p.tick().unwrap().0,"skipAd");
-    p.event("nowPlaying",&json!({"state":1,"videoId":"abcdefghijk","currentTime":31}));
-    assert_eq!(p.session.public()["ad_mutes"],0);
-    assert_eq!(p.session.public()["ad_skips"],1);
+    for explicit_ack in [false,true] {
+        let mut p=aggressive_tv();
+        p.state.lock().unwrap()["policy_overrides"]["statistics"]=json!("1");
+        p.event("nowPlaying",&json!({"state":1,"videoId":"abcdefghijk","currentTime":30}));
+        p.event("adPlaying",&json!({"adVideoId":"01234567890","adState":1,"isSkipEnabled":true}));
+        assert_eq!(p.tick().unwrap().0,"skipAd");
+        if explicit_ack {
+            p.event("onAdStateChange",&json!({"adState":1082}));
+        }
+        p.event("nowPlaying",&json!({"state":1,"videoId":"abcdefghijk","currentTime":31}));
+        assert_eq!(p.session.public()["ad_mutes"],0);
+        assert_eq!(p.session.public()["ad_skips"],if explicit_ack {1} else {0});
+    }
 }
 #[test]
 fn non_ad_confirmation_does_not_overwrite_ad_timing_or_count() {
