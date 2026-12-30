@@ -5,9 +5,18 @@ use super::{ipc_socket,ipc_v1,quiesce_trial,signed_candidate,Result};
 use serde_json::{json,Value};
 use std::{fs::{self,File,OpenOptions},io::Read,os::{fd::AsRawFd,unix::{fs::{MetadataExt,OpenOptionsExt},net::UnixListener,process::CommandExt}},path::Path,process::Command,sync::Arc,time::Duration};
 
+#[cfg(not(feature="handoff-vm-test"))]
 const RUNTIME:&str="/var/run/sponsorblocktv-core";
+#[cfg(feature="handoff-vm-test")]
+const RUNTIME:&str="/tmp/sbtv-r13-handoff-lab/run";
+#[cfg(not(feature="handoff-vm-test"))]
 const PREF:&str="/etc/sponsorblocktv-core-auto-update";
+#[cfg(feature="handoff-vm-test")]
+const PREF:&str="/tmp/sbtv-r13-handoff-lab/preference";
+#[cfg(not(feature="handoff-vm-test"))]
 const REMOVING:&str="/var/run/sponsorblocktv-uninstall";
+#[cfg(feature="handoff-vm-test")]
+const REMOVING:&str="/tmp/sbtv-r13-handoff-lab/uninstall";
 const MAX_CONFIG:u64=1048576;
 
 fn private_read(path:&Path,max:u64)->Result<Vec<u8>>{
@@ -40,7 +49,30 @@ pub(super) fn check_inherited_config(dir:&Path,adopted:bool,loaded:&[u8])->Resul
         _=>Err("invalid handoff config marker".into()),
     }
 }
+#[cfg(feature="handoff-vm-test")]
+pub(super) fn validate_vm_lab()->Result<()>{
+    if unsafe{libc::geteuid()}!=0{return Err("VM fixture requires root".into());}
+    for path in ["/tmp/sbtv-r13-handoff-lab","/tmp/sbtv-r13-handoff-lab/core",RUNTIME,
+                 "/tmp/sbtv-r13-handoff-lab/data","/tmp/sbtv-r13-handoff-lab/ipc"] {
+        let m=fs::symlink_metadata(path)?;
+        if !m.is_dir()||m.file_type().is_symlink()||m.uid()!=0||m.mode()&0o7777!=0o700{
+            return Err("unsafe VM fixture directory".into());
+        }
+    }
+    Ok(())
+}
+#[cfg(feature="handoff-vm-test")]
+pub(super) fn vm_lab_config(dir:&Path)->Result<Vec<u8>>{
+    validate_vm_lab()?;
+    if dir!=Path::new("/tmp/sbtv-r13-handoff-lab/data"){return Err("VM fixture data path".into());}
+    let bytes=private_read(&dir.join("config.json"),MAX_CONFIG)?;
+    let cfg:Value=serde_json::from_slice(&bytes)?;
+    if cfg!=json!({"devices":[]}){return Err("VM fixture permits only empty devices".into());}
+    Ok(bytes)
+}
 fn authorized_stage(id:&str)->Result<()>{
+    #[cfg(feature="handoff-vm-test")]
+    validate_vm_lab()?;
     if unsafe{libc::geteuid()}!=0{return Err("handoff requires service owner".into());}
     match fs::symlink_metadata(REMOVING){
         Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},

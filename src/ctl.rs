@@ -107,6 +107,19 @@ fn exchange(mut s: UnixStream, method: &str, params: Value) -> Result<Value> {
     result.map_err(|mut e:Failure|{if e.id.is_none(){e.id=Some(id);}e})
 }
 fn call(path:&Path, method:&str, params:Value)->Result<Value>{
+    #[cfg(feature="handoff-vm-test")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if path!=Path::new("/tmp/sbtv-r13-handoff-lab/ipc/engine.sock"){
+            return Err(invalid("VM fixture socket only"));
+        }
+        for p in ["/tmp/sbtv-r13-handoff-lab","/tmp/sbtv-r13-handoff-lab/ipc"]{
+            let m=std::fs::symlink_metadata(p).map_err(|e|io_fail(e,true))?;
+            if !m.is_dir()||m.file_type().is_symlink()||m.uid()!=0||m.mode()&0o7777!=0o700{
+                return Err(fail("PERMISSION_DENIED","Unsafe VM fixture directory"));
+            }
+        }
+    }
     let s=rustwrt_cast_core::ipc_peer::connect(path,TIMEOUT).map_err(|e|io_fail(e,true))?;
     if !rustwrt_cast_core::ipc_peer::same_uid(&s){return Err(fail("PERMISSION_DENIED","Untrusted engine peer"));}
     exchange(s,method,params)
@@ -120,8 +133,15 @@ fn execute(path:&Path,cmd:Command,machine:bool)->Result<Value>{match cmd{
     Command::Watch(n)=>{if machine&&n==0{return Err(invalid("JSON watch requires COUNT 1..10"));}let mut samples=Vec::new();let mut count=0u64;loop{let r=call(path,"status",json!({}))?;if machine{samples.push(r["result"].clone());}else{println!("{}",serde_json::to_string_pretty(&r["result"]).unwrap());}count=count.saturating_add(1);if n!=0&&count==u64::from(n){break;}thread::sleep(Duration::from_secs(2));}Ok(local_success(json!({"samples":samples})))},
 }}
 fn run(args:&[String],machine:bool)->Result<Option<Value>>{
+    #[cfg(not(feature="handoff-vm-test"))]
     let mut path=env::var_os("SBTV_SOCKET").map(PathBuf::from).unwrap_or_else(||PathBuf::from("/var/run/sponsorblocktv-rust/engine.sock"));
+    #[cfg(feature="handoff-vm-test")]
+    let mut path=PathBuf::from("/tmp/sbtv-r13-handoff-lab/ipc/engine.sock");
     let mut i=0;while i<args.len(){match args[i].as_str(){"--json"=>i+=1,"--socket"=>{i+=1;path=PathBuf::from(args.get(i).ok_or_else(||invalid("missing socket path"))?);i+=1;},_=>break,}}
+    #[cfg(feature="handoff-vm-test")]
+    if path!=Path::new("/tmp/sbtv-r13-handoff-lab/ipc/engine.sock"){
+        return Err(invalid("VM fixture socket only"));
+    }
     let parts:Vec<_>=args[i..].iter().map(String::as_str).collect();let cmd=parse(&parts)?;let watching=matches!(&cmd,Command::Watch(_));let v=execute(&path,cmd,machine)?;if watching&&!machine{Ok(None)}else{Ok(Some(v))}
 }
 fn main()->std::process::ExitCode{

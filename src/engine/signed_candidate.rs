@@ -7,8 +7,14 @@ use openssl::{base64, pkey::{Id, PKey}, sha, sign::Verifier};
 use serde_json::Value;
 use std::{fs::{self,File,OpenOptions},io::{Read,Seek,SeekFrom},os::unix::fs::{MetadataExt,OpenOptionsExt},path::Path,time::{SystemTime,UNIX_EPOCH}};
 
+#[cfg(not(feature="handoff-vm-test"))]
 const ROOT: &str = "/usr/lib/sponsorblocktv-core";
+#[cfg(feature="handoff-vm-test")]
+const ROOT: &str = "/tmp/sbtv-r13-handoff-lab/core";
+#[cfg(not(feature="handoff-vm-test"))]
 const PIN: &str = include_str!("../../ci/core-release.pub");
+#[cfg(feature="handoff-vm-test")]
+const PIN: &str = include_str!("../../ci/vm-test.pub");
 const MATRIX: &str = include_str!("../../ci/matrix.json");
 const MAX_MANIFEST: usize = 524288;
 const MAX_BIN: u64 = 64 * 1024 * 1024;
@@ -58,7 +64,7 @@ pub(super) struct Identity {
     pub(super) sequence:u64
 }
 fn manifest_identity(bytes:&[u8],sig:&str,pin:&str,arch:&str,expected_id:&str,expected_seq:u64,now:u64,
-                     running_version:&str,running_revision:u32)->Result<Identity> {
+                     running_version:&str,running_revision:u32,lab:bool)->Result<Identity> {
     verify_signature(bytes,sig,pin)?;
     if !hex(expected_id,64)||digest(bytes)!=expected_id||expected_seq==0{return Err("candidate manifest identity".into());}
     let doc=ipc_v1::parse(bytes)?;
@@ -72,9 +78,15 @@ fn manifest_identity(bytes:&[u8],sig:&str,pin:&str,arch:&str,expected_id:&str,ex
     let seq=doc["sequence"].as_u64().ok_or("candidate sequence")?;
     let source=doc["source_sha"].as_str().filter(|s|hex(s,40)).ok_or("candidate source")?;
     let targets=doc["targets"].as_object().ok_or("candidate architecture map")?;
-    if doc["schema"]!=2 || doc["channel"]!="stable" || doc["release_tag"]!="stable" ||
+    // No runtime input chooses this mode. Only an explicitly compiled,
+    // non-release x86 fixture can use the vm-test manifest namespace.
+    let channel=if lab{"vm-test"}else{"stable"};
+    let count=if lab{1}else{35};
+    if doc["schema"]!=2 || doc["channel"]!=channel || doc["release_tag"]!=channel ||
        doc["repository"]!="rustwrt/sponsorblocktv-core" || doc["protocol_api"]!=1 ||
-       doc["arch_count"]!=35 || doc["binary_count"]!=105 || targets.len()!=35 ||
+       doc["arch_count"]!=count || doc["binary_count"]!=count*3 || targets.len()!=count as usize ||
+       (lab && (doc["test_only"]!=true || arch!="x86_64" || running_revision!=101 || rev!=102)) ||
+       (!lab && doc["test_only"]==true) ||
        doc["unsupported_arches"].as_array().is_none_or(|a|!a.is_empty()) ||
        now<1577836800 || issued>now.saturating_add(300) || expires<=now ||
        expires<=issued || expires-issued>MAX_AGE || seq!=expected_seq ||
@@ -85,6 +97,7 @@ fn manifest_identity(bytes:&[u8],sig:&str,pin:&str,arch:&str,expected_id:&str,ex
     let matrix:Value=serde_json::from_str(MATRIX)?;
     for row in matrix["targets"].as_array().ok_or("missing embedded architecture set")? {
         let a=row["arch"].as_str().ok_or("invalid embedded architecture")?;
+        if lab && a!=arch{continue;}
         let target=targets.get(a).ok_or("candidate architecture set incomplete")?;
         let bins=target["binaries"].as_object().ok_or("candidate binary table")?;
         let name=format!("sponsorblocktv-core_{ver}-r{rev}_{a}.tar.gz");
@@ -152,7 +165,7 @@ pub(super) fn verify_staged(candidate_id:&str)->Result<(Identity,File)> {
     let raw=bounded(nofollow_file(&dir.join("manifest.json"),0o600)?,MAX_MANIFEST)?;
     let signature=String::from_utf8(bounded(nofollow_file(&dir.join("manifest.sig"),0o600)?,1024)?)?;
     let now=SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-    let id=manifest_identity(&raw,&signature,PIN,arch,candidate_id,seq,now,running_version,running_revision)?;
+    let id=manifest_identity(&raw,&signature,PIN,arch,candidate_id,seq,now,running_version,running_revision,cfg!(feature="handoff-vm-test"))?;
     if fields[2]!=id.version||fields[3]!=id.revision.to_string(){return Err("candidate highwater metadata mismatch".into());}
     let f=verify_engine(nofollow_file(&dir.join("sponsorblocktv-engine"),0o755)?,&id)?;
     Ok((id,f))
@@ -188,7 +201,7 @@ mod tests {
     fn checked(v:Value,seq:u64,now:u64)->Result<Identity>{
         let bytes=serde_json::to_vec(&v)?;
         let (sig,key)=sign(&bytes,&PKey::generate_ed25519()?);
-        manifest_identity(&bytes,&sig,&key,ARCH,&digest(&bytes),seq,now,"0.2.0",4)
+        manifest_identity(&bytes,&sig,&key,ARCH,&digest(&bytes),seq,now,"0.2.0",4,false)
     }
     #[test]
     fn signed_candidate_exact_signature_and_metadata() {
@@ -197,9 +210,24 @@ mod tests {
         let bytes=serde_json::to_vec(&manifest()).unwrap(); let key=PKey::generate_ed25519().unwrap();
         let (sig,pin)=sign(&bytes,&key);
         let mut tampered=bytes.clone();tampered.push(b' ');
-        assert!(manifest_identity(&tampered,&sig,&pin,ARCH,&digest(&tampered),7,NOW,"0.2.0",4).is_err());
+        assert!(manifest_identity(&tampered,&sig,&pin,ARCH,&digest(&tampered),7,NOW,"0.2.0",4,false).is_err());
         let (_,wrong)=sign(&bytes,&PKey::generate_ed25519().unwrap());
         assert!(verify_signature(&bytes,&sig,&wrong).is_err());
+    }
+    #[test]
+    fn vm_test_manifest_is_separate_and_requires_strict_revision(){
+        let mut v=manifest();
+        v["channel"]=json!("vm-test");v["release_tag"]=json!("vm-test");v["test_only"]=json!(true);
+        v["arch_count"]=json!(1);v["binary_count"]=json!(3);v["build_revision"]=json!(102);
+        let mut target=v["targets"]["x86_64"].clone();
+        target["archive"]["name"]=json!("sponsorblocktv-core_0.2.0-r102_x86_64.tar.gz");
+        v["targets"]=json!({"x86_64":target});
+        let bytes=serde_json::to_vec(&v).unwrap();
+        let (sig,pin)=sign(&bytes,&PKey::generate_ed25519().unwrap());
+        assert!(manifest_identity(&bytes,&sig,&pin,"x86_64",&digest(&bytes),7,NOW,"0.2.0",101,true).is_ok());
+        assert!(manifest_identity(&bytes,&sig,&pin,"x86_64",&digest(&bytes),7,NOW,"0.2.0",102,true).is_err());
+        assert!(manifest_identity(&bytes,&sig,&pin,"x86_64",&digest(&bytes),7,NOW,"0.2.0",101,false).is_err());
+        assert!(manifest_identity(&bytes,&sig,&pin,ARCH,&digest(&bytes),7,NOW,"0.2.0",101,true).is_err());
     }
     #[test]
     fn signed_candidate_rejects_sequence_downgrade_expiry_role_and_arch() {

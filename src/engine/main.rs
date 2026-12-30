@@ -29,11 +29,14 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+#[cfg(not(feature="handoff-vm-test"))]
 fn socket_path() -> PathBuf {
     env::var_os("SBTV_SOCKET")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/var/run/sponsorblocktv-rust/engine.sock"))
 }
+#[cfg(feature="handoff-vm-test")]
+fn socket_path() -> PathBuf { PathBuf::from("/tmp/sbtv-r13-handoff-lab/ipc/engine.sock") }
 fn md5(s: &str) -> String {
     openssl::hash::hash(openssl::hash::MessageDigest::md5(), s.as_bytes())
         .unwrap()
@@ -294,6 +297,10 @@ fn serve_inner(mut socket: UnixStream, devices: &[Device], server: &mut ipc_v1::
 fn run() -> Result<()> {
     let args: Vec<_> = env::args().collect();
     let socket = socket_path();
+    #[cfg(feature="handoff-vm-test")]
+    if !matches!(args.get(1).map(String::as_str),Some("core-info"|"self-test"|"rpc"|"/tmp/sbtv-r13-handoff-lab/data")){
+        return Err("VM fixture command unavailable".into());
+    }
     if args.get(1).is_some_and(|a| a == "core-info") {
         if args.len()!=2 {println!("{{\"error\":\"usage\"}}");std::process::exit(2);}
         println!("{}",rustwrt_cast_core::identity::engine_info());return Ok(());
@@ -358,6 +365,8 @@ fn run() -> Result<()> {
         }
     }
     if args.get(1).is_some_and(|a| a == "rpc") {
+        #[cfg(feature="handoff-vm-test")]
+        handoff_runtime::validate_vm_lab()?;
         let mut s = rustwrt_cast_core::ipc_peer::connect(&socket,Duration::from_secs(3))?;
         if !ipc_socket::same_peer(&s){return Err("untrusted engine peer".into())}
         s.set_read_timeout(Some(Duration::from_secs(3)))?;
@@ -371,7 +380,10 @@ fn run() -> Result<()> {
         return Ok(());
     }
     let dir = PathBuf::from(args.get(1).ok_or("data directory")?);
+    #[cfg(not(feature="handoff-vm-test"))]
     let cfg_bytes=fs::read(dir.join("config.json"))?;
+    #[cfg(feature="handoff-vm-test")]
+    let cfg_bytes=handoff_runtime::vm_lab_config(&dir)?;
     #[cfg(feature = "handoff-runtime")]
     let (listener,_daemon_lock)={
         let inherited=ipc_socket::take_handoff_owner(&socket)?;

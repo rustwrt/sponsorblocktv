@@ -13,6 +13,8 @@ required-features = ["discovery"]
 [features]
 default = ["handoff-runtime"]
 handoff-runtime = []
+# Dedicated branch-only local VM fixture; never a release feature.
+handoff-vm-test = ["handoff-runtime"]
 discovery = ["dep:mdns-sd"]
 
 [dependencies]

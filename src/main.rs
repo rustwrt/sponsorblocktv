@@ -9,6 +9,11 @@ use std::{io::{self, Write}, sync::mpsc, thread, time::Duration};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(feature="handoff-vm-test")]
+    if args.len()!=1||!matches!(args.first().map(String::as_str),Some("core-info"|"self-test")){
+        println!("{}",json!({"error":"VM fixture bridge command unavailable"}));
+        std::process::exit(2);
+    }
     let budget = if args.first().map(String::as_str) == Some("probe-lan") { 15 } else { 30 };
     let (finished, done) = mpsc::channel::<()>();
     // This also bounds libc hostname lookup and cleanup if a platform call stalls.

@@ -835,6 +835,13 @@ def build(arch, output, do_smoke):
     build_id = hashlib.sha256(
         f"{source_sha}:{arch}:{lock_hash()}".encode()).hexdigest()
     revision = build_revision_env()
+    vm_lab = os.environ.get("SBTV_HANDOFF_VM_LAB") == "1"
+    lab_pin = ROOT / "ci/vm-test.pub"
+    if vm_lab:
+        if arch != "x86_64" or revision not in (101,102) or not lab_pin.is_file():
+            fail("VM TEST ONLY requires x86_64 r101/r102 and a dedicated public key")
+        build_id = hashlib.sha256(
+            f"{build_id}:vm-test:{revision}:{sha256_file(lab_pin)}".encode()).hexdigest()
     try:
         epoch = subprocess.run(["git", "log", "-1", "--format=%ct"], cwd=ROOT,
                                capture_output=True, text=True).stdout.strip()
@@ -872,7 +879,7 @@ def build(arch, output, do_smoke):
     run([cargo, "fetch", "--locked"], env=env, cwd=ROOT)
     target_dir = Path(os.environ.get("SBTV_TARGET_DIR", ROOT / "target"))
     cmd = [cargo, "build", "--release", "--locked",
-           "--features", "discovery", "--bins",
+           "--features", "discovery,handoff-vm-test" if vm_lab else "discovery", "--bins",
            "-Z", "build-std=std,panic_abort", "-Z", "json-target-spec",
            "--target", target_arg, "--target-dir", str(target_dir)]
     if legacy:
@@ -911,6 +918,9 @@ def build(arch, output, do_smoke):
         "static": True, "builder": entry.get("builder", "static"),
         "binaries": {},
     }
+    if vm_lab:
+        identity["test_only"] = True
+        identity["lab_pin_sha256"] = sha256_file(lab_pin)
     for name in BINARIES:
         src = built / name
         if not src.is_file():
@@ -996,6 +1006,8 @@ def aggregate(root, output, source_sha, release_tag="", sequence=0,
         arch = entry["arch"]
         folder = found[arch]
         identity = load_json(folder / "build-identity.json")
+        if identity.get("test_only") is True:
+            fail(f"{arch}: VM TEST ONLY artifact cannot enter production aggregate")
         if identity.get("arch") != arch or identity.get("source_sha") != source_sha:
             fail(f"{arch}: build-identity arch/source mismatch")
         if identity.get("core_version") != version \

@@ -17,7 +17,7 @@ pub const ENGINE_METHODS: &[&str] = &[
 pub const AUTO_MUTE_MODES: &[&str] = &["off", "normal", "aggressive"];
 pub fn info(binary: &str, capabilities: &[&str]) -> Value {
     let engine_side = binary != "sponsorblocktv-cast-bridge";
-    json!({
+    let value=json!({
         "schema":1,
         "binary":binary,
         "core_version":CORE_VERSION,
@@ -54,7 +54,11 @@ pub fn info(binary: &str, capabilities: &[&str]) -> Value {
         "connection_states":if engine_side{json!(["connected","disconnected"])}else{json!([])},
         "connection_reasons":if engine_side{json!([Value::Null,"offline","auth_error","network_error"])}else{json!([])},
         "connection_retry_fields":if engine_side{json!(["connection_reason","retry_count","retry_in_ms"])}else{json!([])},
-    })
+    });
+    #[cfg(feature="handoff-vm-test")]
+    { let mut value=value; value["test_only"]=json!(true); value }
+    #[cfg(not(feature="handoff-vm-test"))]
+    value
 }
 pub fn engine_info() -> Value {
     info("sponsorblocktv-engine", ENGINE_METHODS)
