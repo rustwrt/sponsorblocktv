@@ -17,9 +17,6 @@ concurrency:
 env:
   PYTHONDONTWRITEBYTECODE: '1'
   LAB_SOURCE_SHA: dde4456dc70eda32274583ecff4424a4d3676094
-  SBTV_CACHE_DIR: ${{ runner.temp }}/sbtv-cache
-  SBTV_SYSROOT_DIR: ${{ runner.temp }}/sbtv-sysroot
-  SBTV_TARGET_DIR: ${{ runner.temp }}/sbtv-target
 jobs:
   lab:
     if: github.ref == 'refs/heads/ci/sbtv-r13-handoff-pair-20261231-lab' && github.event_name == 'workflow_dispatch' && inputs.scope == 'quick' && inputs.publish == false
@@ -34,6 +31,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$LAB_SOURCE_SHA"
+          printf "SBTV_CACHE_DIR=%s/sbtv-cache\nSBTV_SYSROOT_DIR=%s/sbtv-sysroot\nSBTV_TARGET_DIR=%s/sbtv-target\n" "$RUNNER_TEMP" "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
           python3 ci/build.py --validate
           python3 -B -m unittest discover -s ci -p 'test_*.py'
       - id: toolchain-v3
