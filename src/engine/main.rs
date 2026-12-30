@@ -161,6 +161,11 @@ struct Device {
 /// retrying, offline, auth, unknown) is "disconnected", with the
 /// reason/retry detail kept in their own sanitized fields.
 pub fn normalize_connection(s: &mut Value) {
+    if s.get("last_reported_name").is_some() || s.get("last_reported_name_source").is_some() {
+        if player::valid_last_receiver_name(&s["last_reported_name"],&s["last_reported_name_source"],"").is_none(){
+            s["last_reported_name"]=Value::Null;s["last_reported_name_source"]=Value::Null;
+        }
+    }
     if s["connection"] != "connected" {
         s["connection"] = json!("disconnected");
         for k in ["reported_name", "reported_name_source","reported_name_fields","reported_name_auth_fields","reported_name_availability_fields","reported_name_device_info_fields"] { s[k] = Value::Null; }
@@ -427,6 +432,7 @@ fn run() -> Result<()> {
             cfg.clone(),
             d["offset"].as_f64().unwrap_or(0.0) / 1000.0,
         )?;
+        player.init_receiver_name_cache(dir.join(format!("tv-name-{id}.json")),&screen,&id);
         server.register_debug(id, player.debug_handle())?;
         #[cfg(feature = "handoff-runtime")]
         let worker = quiesce_trial::Worker::new(gate.clone(), _index as u32);

@@ -301,7 +301,7 @@ impl Server {
             "has_next","has_previous","queue","queue_complete","up_next","autoplay","quality","speed",
             "ad_active","ad_can_skip","ad_skip_pending","ad_position","ad_duration","ad_skip_at","ad_skip_in",
             "ad_skip_estimated","ad_skippable","ad_first_event","ad_dispatch_ms","ad_mute_ms","ad_mute_attempts","ad_restore_ms","ad_mute_reason","ad_mute_blocked_count","ad_mute_eligible_ms","ad_skip_dispatch_ms","ad_volume_age_ms","ad_playback_age_ms","auto_seek_pending","command_pending","command_status",
-            "command_action","controller_count","reported_name","reported_name_source","reported_name_status","reported_name_fields","reported_name_auth_fields","reported_name_availability_fields","reported_name_device_info_status","reported_name_device_info_fields","policy_ready","segment_fetch_status","segment_fetch_ms","auto_mute_confirm_scope","auto_mute_confirm_ms","seek_confirm_ms","ad_skip_confirm_ms","command_confirm_ms"];
+            "command_action","controller_count","reported_name","reported_name_source","last_reported_name","last_reported_name_source","reported_name_status","reported_name_fields","reported_name_auth_fields","reported_name_availability_fields","reported_name_device_info_status","reported_name_device_info_fields","policy_ready","segment_fetch_status","segment_fetch_ms","auto_mute_confirm_scope","auto_mute_confirm_ms","seek_confirm_ms","ad_skip_confirm_ms","command_confirm_ms"];
         // Same strict two-state rule as legacy RPC, even if an
         // internal writer ever stored something else.
         let mut normalized=s.clone();normalize_connection(&mut normalized);
@@ -403,6 +403,7 @@ mod tests {
             s["reported_name"]=json!("Living room");
             s["reported_name_source"]=json!("lounge_receiver");
             s["reported_name_status"]=json!("available");
+            s["last_reported_name"]=json!("Living room");s["last_reported_name_source"]=json!("lounge_receiver");
             s["receiver_raw_roster"]=json!({"name":"private fixture"});
             s["reported_name_fields"]=json!({"name":"generic","screenName":"distinct","deviceName":"absent","raw":"private fixture"});
             s["reported_name_auth_fields"]=json!({"name":"private fixture","screenName":"absent","deviceName":"absent"});
@@ -422,6 +423,10 @@ mod tests {
         assert!(d["reported_name_source"].is_null());
         assert_eq!(d["reported_name_status"],"unobserved");
         assert!(d["reported_name_fields"].is_null());
+        assert_eq!(d["last_reported_name"],"Living room");assert_eq!(d["last_reported_name_source"],"lounge_receiver");
+        devices[0].state.lock().unwrap()["last_reported_name"]=json!("https://private.invalid/");
+        let r=srv.dispatch(&devices,request("s3","status",json!({})));
+        assert!(r["result"]["devices"][0]["last_reported_name"].is_null());
     }
     #[test]
     fn v1_device_info_provenance_and_diagnostic_allowlist() {

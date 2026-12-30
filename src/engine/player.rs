@@ -493,6 +493,40 @@ pub(super) fn public_device_info_fields(fields:&Value)->Value {
 
 type ReceiverName=Option<(String,&'static str)>;
 
+// Last-known display metadata is separate from live receiver proof.
+// It never participates in connection, mute, pairing, or handoff decisions.
+const NAME_CACHE_MAX: u64 = 1024;
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NameCacheRecord { schema:u32, device:String, name:String, source:String }
+pub(super) fn valid_last_receiver_name(name:&Value,source:&Value,screen:&str)->ReceiverName {
+    let source=match source.as_str()? {
+        "lounge_receiver"=>"lounge_receiver",
+        "lounge_device_info"=>"lounge_device_info",
+        _=>return None,
+    };
+    let row=json!({"name":name});
+    let (validated,status)=classify_name_component(&row,"name",screen,&[],false,100);
+    let n=validated?;
+    if status!="distinct" || name.as_str()!=Some(n.as_str()) ||
+        ["youtube tv","unknown","undefined","null","none","n/a"].iter().any(|p|n.eq_ignore_ascii_case(p)) {return None;}
+    Some((n,source))
+}
+fn read_receiver_name_cache(path:&Path,screen:&str,device:&str)->Result<ReceiverName> {
+    use std::os::unix::fs::MetadataExt;
+    let f=match fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(path) {
+        Ok(f)=>f, Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(None), Err(e)=>return Err(e.into()),
+    };
+    let m=f.metadata()?;
+    if !m.is_file() || m.uid()!=unsafe{libc::geteuid()} || m.mode()&0o077!=0 || m.len()>NAME_CACHE_MAX {return Err("unsafe name cache".into());}
+    let mut bytes=Vec::new(); f.take(NAME_CACHE_MAX+1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64>NAME_CACHE_MAX {return Err("oversized name cache".into());}
+    let value:NameCacheRecord=serde_json::from_slice(&bytes)?;
+    if value.schema!=1 || value.device!=device {return Err("name cache identity".into());}
+    valid_last_receiver_name(&json!(value.name),&json!(value.source),screen).map(Some).ok_or_else(||"invalid name cache".into())
+}
+
+
 fn receiver_display_name(d: &Value, screen: &str, private_ids: &[&str])
     -> (ReceiverName, &'static str, Value, &'static str, Value)
 {
@@ -540,6 +574,10 @@ pub struct Player {
     screen_present: bool,
     roster_seen: bool,
     receiver_name: ReceiverName,
+    last_receiver_name: ReceiverName,
+    saved_receiver_name: ReceiverName,
+    name_cache: Option<(PathBuf,String)>,
+    name_write_after: Instant,
     mute_sent: Option<Instant>,
     mute_sent_ad_started: Option<Instant>,
     unmute_sent: Option<Instant>,
@@ -612,6 +650,10 @@ impl Player {
             screen_present: false,
             roster_seen: false,
             receiver_name: None,
+            last_receiver_name: None,
+            saved_receiver_name: None,
+            name_cache: None,
+            name_write_after: now,
             mute_sent: None,
             mute_sent_ad_started: None,
             unmute_sent: None,
@@ -727,18 +769,55 @@ impl Player {
     pub fn connected(&self) -> bool {
         self.state.lock().unwrap()["connection"] == "connected"
     }
+    pub(super) fn init_receiver_name_cache(&mut self,path:PathBuf,screen:&str,device:&str) {
+        match read_receiver_name_cache(&path,screen,device) {
+            Ok(name)=>{
+                self.last_receiver_name=name.clone(); self.saved_receiver_name=name;
+                self.name_cache=Some((path,device.to_owned()));
+                let mut state=self.state.lock().unwrap(); Self::publish_last_receiver_name(&self.last_receiver_name,&mut state);
+            }
+            Err(_)=>eprintln!("Unable to read TV name cache; preserving file"),
+        }
+    }
+    fn publish_last_receiver_name(name:&ReceiverName,s:&mut Value) {
+        s["last_reported_name"]=json!(name.as_ref().map(|(n,_)|n));
+        s["last_reported_name_source"]=json!(name.as_ref().map(|(_,source)|*source));
+    }
+    fn remember_receiver_name(&mut self,s:&mut Value) {
+        // A generic, missing, malformed or ambiguous sample never replaces a verified name.
+        if let Some((name,source))=&self.receiver_name {
+            if let Some(known)=valid_last_receiver_name(&json!(name),&json!(source),"") {
+                self.last_receiver_name=Some(known);
+                Self::publish_last_receiver_name(&self.last_receiver_name,s);
+            }
+        }
+    }
+    fn flush_receiver_name(&mut self) {
+        if self.last_receiver_name==self.saved_receiver_name || Instant::now()<self.name_write_after ||
+            self.in_ad() || self.owned || self.mute_sent.is_some() || self.unmute_sent.is_some() || self.restore.is_some() {return;}
+        let Some((path,device))=self.name_cache.as_ref() else{return;};
+        let Some((name,source))=self.last_receiver_name.as_ref() else{return;};
+        {let s=self.state.lock().unwrap(); if s["command_pending"]==true||s["ad_active"]==true||s["ad_skip_pending"]==true{return;}}
+        // At most one write attempt per 30s, never for polling or repeated identical names.
+        self.name_write_after=Instant::now()+Duration::from_secs(30);
+        if save(path,&json!({"schema":1,"device":device,"name":name,"source":source})).is_ok(){
+            self.saved_receiver_name=self.last_receiver_name.clone();
+        }else{eprintln!("Unable to save TV name cache");}
+    }
     // Called only by the authenticated Session, after its sequence check.
     pub(super) fn observe_receiver_name(&mut self, d: &Value, screen: &str, ids: &[&str]) {
         if let Ok(mut capture)=self.debug.lock(){capture.metadata(d,screen);}
         let (name, status, fields, info_status, info_fields) = receiver_display_name(d, screen, ids);
         self.receiver_name = name;
-        let mut s = self.state.lock().unwrap();
+        let state=self.state.clone();
+        let mut s = state.lock().unwrap();
         s["reported_name_status"] = json!(status);
         s["reported_name_fields"] = fields;
         s["reported_name_device_info_status"] = json!(info_status);
         s["reported_name_device_info_fields"] = info_fields;
         if s["connection"] == "connected" {
             Self::publish_receiver_name(&self.receiver_name, &mut s);
+            self.remember_receiver_name(&mut s);
         } else {
             s["reported_name"] = Value::Null;
             s["reported_name_source"] = Value::Null;
@@ -1022,6 +1101,7 @@ impl Player {
         self.stats_visible=None;self.flush_statistics();
     }
     pub(super) fn refresh_statistics(&mut self){
+        self.flush_receiver_name();
         let state=self.state.clone();let mut s=state.lock().unwrap();
         let visible=s["policy_overrides"]["statistics"]=="1";
         let cal=statistics::Calendar::current();
@@ -1079,6 +1159,7 @@ impl Player {
             self.last = Instant::now();
             if s["connection"] != "connected" {
                 Self::publish_receiver_name(&self.receiver_name, &mut s);
+                self.remember_receiver_name(&mut s);
             }
             s["connection"] = json!("connected");
             s["connection_reason"] = Value::Null;
@@ -2215,6 +2296,40 @@ mod tests {
         p.reset();
         p.retry = Instant::now() + Duration::from_secs(300);
         p
+    }
+    #[test]
+    fn last_known_name_survives_disconnect_restart_and_invalid_samples(){
+        use std::os::unix::fs::{DirBuilderExt,PermissionsExt,symlink};
+        let dir=std::env::temp_dir().join(format!("sbtv-name-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let path=dir.join("name.json");let screen="screen_fixture_123";let device="test-device";
+        let mut p=player();p.init_receiver_name_cache(path.clone(),screen,device);
+        let roster=|n:&str|json!({"devices":[{"type":"LOUNGE_SCREEN","screenId":screen,"name":n}]});
+        p.observe_receiver_name(&roster("Living Room"),screen,&[]);
+        assert!(p.state.lock().unwrap()["last_reported_name"].is_null()); // no live proof yet
+        p.event("onStateChange",&json!({"state":2}));
+        assert_eq!(p.state.lock().unwrap()["last_reported_name"],"Living Room");
+        p.flush_receiver_name();assert_eq!(fs::metadata(&path).unwrap().permissions().mode()&0o777,0o600);
+        let before=fs::read(&path).unwrap();
+        p.disconnect("offline");p.set_retry(1,1000,"offline");p.reset();
+        {let s=p.state.lock().unwrap();assert!(s["reported_name"].is_null());assert_eq!(s["last_reported_name"],"Living Room");}
+        p.observe_receiver_name(&roster("YouTube on TV"),screen,&[]);p.event("onStateChange",&json!({"state":2}));
+        assert_eq!(p.state.lock().unwrap()["last_reported_name"],"Living Room");p.flush_receiver_name();assert_eq!(fs::read(&path).unwrap(),before);
+        p.observe_receiver_name(&json!({"devices":[{"type":"LOUNGE_SCREEN","screenId":"wrong_screen","name":"Other TV"}]}),screen,&[]);
+        assert_eq!(p.state.lock().unwrap()["last_reported_name"],"Living Room");
+        let mut next=player();next.init_receiver_name_cache(path.clone(),screen,device);
+        assert_eq!(next.state.lock().unwrap()["last_reported_name"],"Living Room");assert!(!next.connected());
+        p.observe_receiver_name(&roster("New TV Name"),screen,&[]);
+        assert_eq!(p.state.lock().unwrap()["last_reported_name"],"New TV Name");
+        p.flush_receiver_name();assert_eq!(fs::read(&path).unwrap(),before); // rate limit
+        p.name_write_after=Instant::now();p.flush_receiver_name();
+        assert_eq!(read_receiver_name_cache(&path,screen,device).unwrap().unwrap().0,"New TV Name");
+        next=player();next.init_receiver_name_cache(path.clone(),screen,device);
+        assert_eq!(next.state.lock().unwrap()["last_reported_name"],"New TV Name");
+        assert!(read_receiver_name_cache(&path,screen,"other-device").is_err());
+        let link=dir.join("link");symlink(&path,&link).unwrap();assert!(read_receiver_name_cache(&link,screen,device).is_err());
+        fs::remove_file(&link).unwrap();fs::set_permissions(&path,fs::Permissions::from_mode(0o644)).unwrap();assert!(read_receiver_name_cache(&path,screen,device).is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn handoff_online_playing_paused_requires_fresh_clean_audio_and_no_pending(){
