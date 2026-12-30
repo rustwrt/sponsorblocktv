@@ -597,7 +597,7 @@ pub struct Player {
     // while owned is external control, not ours to restore over.
     owned_volume: Option<i64>,
     // Statistics evidence is separate from recovery ownership.
-    mute_credit_pending: bool,
+    mute_credit_pending_at: Option<Instant>,
     mute_credit_confirmed: bool,
     mute_credit_at: Option<Instant>,
     // Manual/external audio intervention suppresses Auto Mute until the
@@ -674,7 +674,7 @@ impl Player {
             ad: None,
             owned: false,
             owned_volume: None,
-            mute_credit_pending: false,
+            mute_credit_pending_at: None,
             mute_credit_confirmed: false,
             mute_credit_at: None,
             audio_suppressed: false,
@@ -907,7 +907,7 @@ impl Player {
         self.ad.is_some()
     }
     fn invalidate_mute_credit(&mut self) {
-        self.mute_credit_pending = false;
+        self.mute_credit_pending_at = None;
         self.mute_credit_confirmed = false;
         self.mute_credit_at = None;
     }
@@ -1019,6 +1019,7 @@ impl Player {
     }
     pub fn disconnect(&mut self, reason: &str) {
         self.debug_phase("receiver_disconnected",Some(reason),None,None);
+        self.invalidate_mute_credit();
         self.receiver_name = None;
         self.invalidate_command_timing();
         let mut s = self.state.lock().unwrap();
@@ -1031,6 +1032,7 @@ impl Player {
     /// scheduled delay before the next attempt.
     pub fn set_retry(&mut self, count: u32, wait_ms: u64, reason: &str) {
         self.debug_phase("retry_scheduled",Some(reason),Some(count),Some(wait_ms));
+        self.invalidate_mute_credit();
         self.receiver_name = None;
         let mut s = self.state.lock().unwrap();
         Self::clear_receiver_name(&mut s);
@@ -1438,11 +1440,12 @@ impl Player {
                     && volume != self.owned_volume.map(|v| v as f64) {
                     self.invalidate_mute_credit();
                 }
-                // Capture before acknowledgement bookkeeping consumes dispatch.
+                // Statistics pending time is independent of the functional
+                // mute acknowledgement, which also accepts muted-only events.
                 let matching_full = muted == Some(true) && self.owned
                     && volume == self.owned_volume.map(|v| v as f64) && volume.is_some();
-                let credit_ack = matching_full && self.mute_credit_pending
-                    && self.mute_sent.is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+                let credit_ack = matching_full
+                    && self.mute_credit_pending_at.is_some_and(|t| t.elapsed() < Duration::from_secs(5))
                     && self.unmute_sent.is_none() && self.restore.is_none();
                 if muted.is_none() {
                     // A changed volume alone is still manual/shared
@@ -1491,7 +1494,7 @@ impl Player {
                         self.unmute_sent = None;
                         self.mute_at = None;
                     }
-                    if matching_full {
+                    if m && self.owned {
                         if let Some(sent)=self.mute_sent.take(){
                             // Attribute only a matching ad episode. A delayed report
                             // or a non-ad Aggressive mute must not overwrite its timing.
@@ -1575,7 +1578,7 @@ impl Player {
                         && self.unmute_sent.is_none() && self.restore.is_none()
                     {
                         if credit_ack {
-                            self.mute_credit_pending = false;
+                            self.mute_credit_pending_at = None;
                             self.mute_credit_confirmed = true;
                         }
                         if self.mute_credit_confirmed {
@@ -1951,9 +1954,7 @@ impl Player {
             // This distinguishes a legitimate guard from skip/queue
             // starvation and transport failure in a live snapshot.
             let block_reason = if s["muted"] == true {
-                if !self.owned { "pre_muted" }
-                else if self.mute_credit_confirmed && self.mute_credit_at.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) { "confirmed" }
-                else { "unknown_volume" }
+                if self.owned { "confirmed" } else { "pre_muted" }
             } else if mode == "off" {
                 "mode_off"
             } else if !p_audio {
@@ -2045,7 +2046,7 @@ impl Player {
                 s["ad_mute_attempts"] = json!(s["ad_mute_attempts"].as_u64().unwrap_or(0) + 1);
                 Self::set_ad_mute_reason(&mut s, a, "dispatched");
                 self.invalidate_mute_credit();
-                self.mute_credit_pending = true;
+                self.mute_credit_pending_at = Some(Instant::now());
                 self.mute_sent = Some(Instant::now());
                 self.mute_sent_ad_started=self.ad_started;
                 self.unmute_sent = None;
@@ -2080,7 +2081,7 @@ impl Player {
             if self.trial_metadata_group.is_some(){self.trial_audio_unresolved=true;self.trial_unmuted_serial=None;}
             self.owned_volume = num(&s["volume"]).map(|v| v as i64);
             self.invalidate_mute_credit();
-            self.mute_credit_pending = true;
+            self.mute_credit_pending_at = Some(Instant::now());
             self.mute_sent = Some(Instant::now());
             self.mute_sent_ad_started=None;
             self.unmute_sent = None;
@@ -3603,12 +3604,55 @@ fn late_non_ad_ack_credits_current_ad_only_on_full_match() {
     assert_eq!(p.tick().unwrap().0,"setVolume");
     p.event("adPlaying",&json!({"adVideoId":"01234567890","adState":1}));
     p.event("onVolumeChanged",&json!({"muted":true}));
+    assert!(p.mute_sent.is_none());
     assert_eq!(p.session.public()["ad_mutes"],0);
     p.event("onVolumeChanged",&json!({"volume":42,"muted":true}));
     assert_eq!(p.session.public()["ad_mutes"],1);
     let s=p.state.lock().unwrap();
     assert_eq!(s["auto_mute_confirm_scope"],"non_ad");
     assert!(s["ad_mute_ms"].is_null());
+}
+#[test]
+fn functional_partial_ack_clears_dispatch_but_stat_credit_waits_for_full_sample() {
+    for expired in [false,true] {
+        let mut p=aggressive_tv();
+        p.state.lock().unwrap()["policy_overrides"]["statistics"]=json!("1");
+        p.event("nowPlaying",&json!({"state":1,"videoId":"abcdefghijk","currentTime":30}));
+        p.event("adPlaying",&json!({"adVideoId":"01234567890","adState":1,"isSkipEnabled":false}));
+        assert_eq!(p.tick().unwrap().0,"setVolume");
+        p.event("onVolumeChanged",&json!({"muted":true}));
+        assert!(p.mute_sent.is_none(),"retain functional acknowledgement semantics");
+        assert!(p.owned);
+        assert_eq!(p.session.public()["ad_mutes"],0);
+        let timing=p.state.lock().unwrap()["ad_mute_ms"].clone();
+        assert!(timing.is_u64());
+        if expired {
+            p.mute_credit_pending_at=Some(Instant::now()-Duration::from_secs(6));
+        }
+        p.event("onVolumeChanged",&json!({"volume":42,"muted":true}));
+        p.event("onVolumeChanged",&json!({"volume":42,"muted":true}));
+        assert_eq!(p.session.public()["ad_mutes"],if expired {0} else {1});
+        assert_eq!(p.state.lock().unwrap()["ad_mute_ms"],timing);
+    }
+}
+#[test]
+fn disconnect_or_retry_invalidates_pending_and_confirmed_stat_credit() {
+    for pending in [false,true] {
+        for retry in [false,true] {
+            let mut p=aggressive_tv();
+            p.state.lock().unwrap()["policy_overrides"]["statistics"]=json!("1");
+            p.event("nowPlaying",&json!({"state":-1,"videoId":""}));
+            assert_eq!(p.tick().unwrap().0,"setVolume");
+            if !pending {
+                p.event("onVolumeChanged",&json!({"volume":42,"muted":true}));
+            }
+            if retry {p.set_retry(1,1000,"network_error");}
+            else {p.disconnect("network_error");}
+            p.event("adPlaying",&json!({"adVideoId":"01234567890","adState":1}));
+            p.event("onVolumeChanged",&json!({"volume":42,"muted":true}));
+            assert_eq!(p.session.public()["ad_mutes"],0);
+        }
+    }
 }
 #[test]
 fn prior_ad_ack_can_credit_only_the_current_covered_ad() {
