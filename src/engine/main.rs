@@ -16,6 +16,7 @@ mod net;
 mod player;
 mod statistics;
 mod snooze;
+mod segment_undo;
 use net::Result;
 use serde_json::{json, Value};
 use std::{
@@ -203,7 +204,7 @@ fn rpc(devices: &[Device], mut req: Value, server: &mut ipc_v1::Server) -> Resul
         server.trial_mutation().map_err(|_| "upgrade preparation in progress")?
     } else { None };
     if req["method"] == "status" {
-        let snapshots=devices.iter().map(|d|{let mut snapshot=d.state.lock().unwrap().clone();if let Some(o)=snapshot.as_object_mut(){o.remove("_command_ticket");}snooze::sanitize_snapshot(&mut snapshot);normalize_connection(&mut snapshot);snapshot}).collect::<Vec<_>>();
+        let snapshots=devices.iter().map(|d|{let mut snapshot=d.state.lock().unwrap().clone();if let Some(o)=snapshot.as_object_mut(){o.remove("_command_ticket");o.remove("_undo_segment_target");}snooze::sanitize_snapshot(&mut snapshot);normalize_connection(&mut snapshot);snapshot}).collect::<Vec<_>>();
         let mut result=json!({"resources":server.resource_snapshot()});
         result["devices"]=Value::Array(snapshots);
         return Ok(result);

@@ -241,7 +241,9 @@ fn bind(p: &mut Player, screen: &str, controller: &str, token: &str) -> Result<S
 #[derive(Clone, Copy)]
 enum Kind {
     Manual,
+    ManualUndo,
     Auto,
+    AutoSeek,
     AutoVolume,
     Probe,
 }
@@ -543,9 +545,11 @@ fn session_inner(p:&mut Player,commands:&mpsc::Receiver<Value>,mut s:Session,
             }
             Ok(Input::Done(kind, err)) => {
                 gate.finish(kind);
-                let group=match kind{Kind::Auto=>Some("auto"),Kind::AutoVolume=>Some("auto_volume"),Kind::Manual=>Some("manual"),Kind::Probe=>None};
+                let group=match kind{Kind::Auto|Kind::AutoSeek=>Some("auto"),Kind::AutoVolume=>Some("auto_volume"),Kind::Manual|Kind::ManualUndo=>Some("manual"),Kind::Probe=>None};
                 if let Some(group)=group{p.debug_command("command_transport_result",group,None,None,Some(err.is_none()));}
-                if matches!(kind, Kind::Manual) {
+                if matches!(kind, Kind::ManualUndo){p.undo_return_transport(err.is_none());}
+                if matches!(kind, Kind::AutoSeek){p.auto_seek_transport(err.is_none());}
+                if matches!(kind, Kind::Manual|Kind::ManualUndo) {
                     p.delivered(err.is_none());
                 }
                 if matches!(kind, Kind::Auto) && err.is_some() {p.auto_command_failed("auto");}
@@ -675,6 +679,8 @@ fn session_inner(p:&mut Player,commands:&mpsc::Receiver<Value>,mut s:Session,
                 &args,
                 if cmd == "setVolume" {
                     Kind::AutoVolume
+                } else if cmd=="seekTo"{
+                    Kind::AutoSeek
                 } else {
                     Kind::Auto
                 },
@@ -706,8 +712,9 @@ fn session_inner(p:&mut Player,commands:&mpsc::Receiver<Value>,mut s:Session,
             continue;
         }
         if let Ok(req) = commands.try_recv() {
+            let undo=req["action"]=="undo_segment";
             if let Some((name, args)) = p.manual(req) {
-                dispatch(&mut s, &name, &args, Kind::Manual)?;
+                dispatch(&mut s, &name, &args, if undo{Kind::ManualUndo}else{Kind::Manual})?;
                 gate.control = true;
                 p.debug_command("command_queued","manual",Some(&name),args["muted"].as_bool(),None);
                 if name == "setVolume" {

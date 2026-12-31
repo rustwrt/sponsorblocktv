@@ -41,7 +41,7 @@ struct Entry{ordinal:u16,event:String,elapsed_ms:u64,fields:Vec<Field>,source:&'
 const PHASES:&[&str]=&["attempt_started","auth_started","auth_accepted","availability_started","availability_confirmed","availability_not_confirmed","bind_started","bind_accepted","reader_opened","reader_confirmed","reader_closed","handshake_received","session_received","receiver_disconnected","retry_scheduled"];
 const REASONS:&[&str]=&["offline","auth_error","network_error"];
 // Local action names are fixed, not receiver strings or request values.
-const MANUAL_ACTIONS:&[&str]=&["play","pause","next","previous","back10","forward10","skip_ad","volume","mute","seek","skip_segment","dpad","play_video","queue_add","queue_next","queue_remove","queue_move"];
+const MANUAL_ACTIONS:&[&str]=&["play","pause","next","previous","back10","forward10","skip_ad","volume","mute","seek","skip_segment","undo_segment","dpad","play_video","queue_add","queue_next","queue_remove","queue_move"];
 pub fn manual_action(action:&str)->Option<&'static str>{MANUAL_ACTIONS.iter().copied().find(|&a|a==action)}
 const MANUAL_PHASES:&[&str]=&["requested","accepted","rejected","dispatch_ready","not_dispatched","transport_delivered","transport_failed","receiver_confirmed","confirmation_unverified","confirmation_timeout","session_reset"];
 const MANUAL_REASONS:&[&str]=&["INVALID_ARGUMENT","OFFLINE","PERMISSION_DENIED","BUSY","RESOURCE_LIMIT","CONFLICT","INTERNAL","NOT_FOUND","stale_request","state_changed","dispatch_validation","transport_error","confirmation_timeout","reader_changed","session_reset","transport_only"];

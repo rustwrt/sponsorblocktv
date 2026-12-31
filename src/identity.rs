@@ -32,6 +32,7 @@ pub fn info(binary: &str, capabilities: &[&str]) -> Value {
         "capabilities":capabilities,
         "auto_mute_modes":if engine_side{json!(AUTO_MUTE_MODES)}else{json!([])},
         "early_audio_restore":engine_side,
+        "undo_segment":engine_side,
         "debug_events":if engine_side{json!({
             "methods":["debug.events.start","debug.events.read","debug.events.stop"],
             "transport":"unix-same-uid",

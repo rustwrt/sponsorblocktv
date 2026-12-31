@@ -173,6 +173,13 @@ pub fn command(s: &Value, r: &Value) -> Result<(String, Value)> {
                 json!({"videoId":s["video_id"],"currentTime":s["position"],"currentIndex":cur,"videoIds":q.iter().map(text).collect::<Vec<_>>().join(",")}),
             )
         }
+        "undo_segment" if s["undo_segment_available"]==true && s["position_known"]==true && s["ad_active"]==false => {
+            let dest=num(&s["_undo_segment_target"]).ok_or("undo target")?;
+            let lower=num(&s["seek_start"]).unwrap_or(0.);
+            let upper=num(&s["seek_end"]).ok_or("duration")?;
+            if !dest.is_finite()||dest<lower||dest>upper||upper<=lower{return Err("undo bounds".into())}
+            ("seekTo",json!({"newTime":dest}))
+        }
         "back10" | "forward10" | "seek" | "skip_segment" if s["position_known"] == true => {
             let pos = num(&s["position"]).ok_or("position")?;
             let end = num(&s["seek_end"]).ok_or("duration")?;
@@ -712,6 +719,7 @@ pub struct Player {
     manual_deadline: Option<Instant>,
     seek: Option<(f64, f64, Instant)>,
     seek_measure_at: Option<Instant>,
+    undo: super::segment_undo::UndoWindow,
     lookup: Option<mpsc::Receiver<LookupReply>>,
     lookup_segments_delivered: bool,
     lookup_generation:u64,
@@ -787,6 +795,7 @@ impl Player {
             manual_deadline: None,
             seek: None,
             seek_measure_at: None,
+            undo: Default::default(),
             lookup: None,
             lookup_segments_delivered: false,
             lookup_generation:0,
@@ -1120,10 +1129,12 @@ impl Player {
     /// and Auto Mute ownership are cleared by `reset`, not here, so a
     /// bounded mute-restore window survives a reconnect.
     pub fn invalidate_command_timing(&mut self){
+        self.undo.invalidate();
         self.seek_measure_at=None;self.command_measure_valid=false;
         if let Some(a)=self.ad.as_mut(){a.skip_measure_at=None;}
         let mut s=self.state.lock().unwrap();
         for k in ["seek_confirm_ms","ad_skip_confirm_ms","command_confirm_ms"]{s[k]=Value::Null;}
+        s["undo_segment_available"]=json!(false);if let Some(o)=s.as_object_mut(){o.remove("_undo_segment_target");}
     }
     pub fn disconnect(&mut self, reason: &str) {
         self.idle_unmute_rearm_volume = None;
@@ -1357,6 +1368,7 @@ impl Player {
             {
                 return;
             }
+            self.undo.invalidate();s["undo_segment_available"]=json!(false);if let Some(o)=s.as_object_mut(){o.remove("_undo_segment_target");}
             let aid = d["adVideoId"]
                 .as_str()
                 .or(d["adId"].as_str())
@@ -1488,6 +1500,7 @@ impl Player {
                     self.nav = json!({});
                 }
                 if d["videoId"].is_string() && s["video_id"] != id {
+                    self.undo.invalidate();s["undo_segment_available"]=json!(false);if let Some(o)=s.as_object_mut(){o.remove("_undo_segment_target");}
                     s["video_id"] = json!(id);
                     s["title"] = json!("");
                     s["author"] = json!("");
@@ -1511,6 +1524,10 @@ impl Player {
                     if !self.pending.as_ref().is_some_and(|(r,_,_,_)|matches!(text(&r["action"]),"next"|"previous"|"play_video")){self.command_measure_valid=false;}
                 }
                 if let Some(pos) = num(&d["currentTime"]) {
+                    // Explicit same-video non-ad receiver report, independent
+                    // of transport result arrival order.
+                    let explicit=video(id)&&s["video_id"]==id&&matches!(code,1|2)&&self.ad.is_none()&&s["ad_active"]==false;
+                    if explicit{self.undo.observe_auto(super::segment_undo::Epoch(self.lookup_generation),id,pos,super::segment_undo::now_ms(),true);}
                     if let Some((from, to, at)) = self.seek {
                         if pos >= to - 0.5
                             && pos <= to + 3.
@@ -1858,8 +1875,15 @@ impl Player {
         }
         s["ad_mute_reason"] = json!(reason);
     }
+    pub fn auto_seek_transport(&mut self,ok:bool){
+        let state=self.state.clone();let s=state.lock().unwrap();
+        self.undo.auto_transport(super::segment_undo::Epoch(self.lookup_generation),text(&s["video_id"]),ok,super::segment_undo::now_ms());
+        if !ok{self.seek_measure_at=None;}
+    }
+    pub fn undo_return_transport(&mut self,ok:bool){self.undo.undo_transport(ok);}
     pub fn auto_command_failed(&mut self, cmd: &str) {
         if cmd=="auto" {
+            self.undo.invalidate();
             self.seek_measure_at=None;
             if let Some(a)=self.ad.as_mut(){a.skip_measure_at=None;}
             return;
@@ -1891,7 +1915,19 @@ impl Player {
             && s["connection"] == "connected"
             && s["policy_overrides"]["controller_mode"] != "passive"
         {
-            if let Ok(cmd) = command(&s, &r) {
+            let mut prepared=command(&s,&r);
+            if prepared.is_ok() {
+                if r["action"]=="undo_segment"{
+                    let valid=self.undo.take(super::segment_undo::Epoch(self.lookup_generation),text(&s["video_id"]),num(&s["position"]).unwrap_or(-1.),super::segment_undo::now_ms(),self.sample.elapsed()<Duration::from_secs(5)&&self.ad.is_none()&&s["ad_active"]==false,num(&s["seek_start"]).unwrap_or(0.),num(&s["seek_end"]).unwrap_or(0.));
+                    prepared=valid.map(|dest|("seekTo".into(),json!({"newTime":dest}))).ok_or_else(||"undo unavailable".into());
+                }else{
+                    // Explicit manual control invalidates any old offer or
+                    // bypass; never reinterpret another manual seek as undo.
+                    self.undo.invalidate();
+                }
+                s["undo_segment_available"]=json!(false);if let Some(o)=s.as_object_mut(){o.remove("_undo_segment_target");}
+            }
+            if let Ok(cmd) = prepared {
                 if matches!(r["action"].as_str(), Some("mute" | "volume")) {
                     self.clear_owned();
                     self.audio_suppressed = true;
@@ -1973,6 +2009,10 @@ impl Player {
                 name == "onAdStateChange" && num(&d["adState"]) == Some(1082.)
                     || num(&d["state"]) == Some(1082.)
             }
+            "undo_segment" => {
+                playback && d["videoId"]==*before && s["video_id"]==*before &&
+                    num(&d["currentTime"]).is_some_and(|v|(v-num(&args["newTime"]).unwrap_or(-100.)).abs()<=2.)
+            }
             "seek" | "back10" | "forward10" | "skip_segment" => {
                 playback
                     && s["video_id"] == *before
@@ -2016,6 +2056,11 @@ impl Player {
             if verified{
                 let ms=elapsed.as_millis() as u64;s["command_confirm_ms"]=json!(ms);
                 if matches!(text(&r["action"]),"seek"|"back10"|"forward10"|"skip_segment"){s["seek_confirm_ms"]=json!(ms);}
+            }
+            if r["action"]=="undo_segment"{
+                if verified{
+                    let _=self.undo.confirm_return(super::segment_undo::Epoch(self.lookup_generation),text(before),num(&d["currentTime"]).unwrap_or(-1.),super::segment_undo::now_ms());
+                }else{self.undo.undo_transport_failed();}
             }
             self.command_measure_valid=false;
             s["command_status"] = json!(if confirmed { "sent" } else { "unconfirmed" });
@@ -2110,6 +2155,9 @@ impl Player {
         if s["position_known"] == true {
             s["position"] = json!(pos)
         }
+        let undo_target=self.undo.target(super::segment_undo::Epoch(self.lookup_generation),text(&s["video_id"]),pos,super::segment_undo::now_ms(),self.sample.elapsed()<Duration::from_secs(5)&&self.ad.is_none()&&s["ad_active"]==false&&s["position_known"]==true);
+        s["undo_segment_available"]=json!(undo_target.is_some());
+        if let Some(target)=undo_target{s["_undo_segment_target"]=json!(target);}else if let Some(o)=s.as_object_mut(){o.remove("_undo_segment_target");}
         if self
             .seek
             .is_some_and(|(_, _, t)| t.elapsed().as_secs() >= 5)
@@ -2431,6 +2479,7 @@ impl Player {
         if self.lookup_diag_key!=key {
             self.lookup_diag_key=key.clone();
             self.lookup_generation=self.lookup_generation.wrapping_add(1);
+            self.undo.invalidate();s["undo_segment_available"]=json!(false);if let Some(o)=s.as_object_mut(){o.remove("_undo_segment_target");}
             s["segment_fetch_status"]=if !fetch||cats=="none"{json!("disabled")}else{Value::Null};
             s["segment_fetch_ms"]=Value::Null;
         }
@@ -2559,11 +2608,16 @@ impl Player {
             && s["playback"] == 1
         {
             for item in s["segments"].as_array().into_iter().flatten() {
+                if item["mode"]=="mark"{continue;}
+                let start=num(&item["start"])?;
                 let end = num(&item["end"])?;
-                if pos + self.offset >= num(&item["start"])?
+                if self.undo.bypasses(super::segment_undo::Epoch(self.lookup_generation),&id,pos,start,end,super::segment_undo::now_ms()){continue;}
+                if pos + self.offset >= start
                     && pos < end - 0.3
                     && end <= num(&s["duration"]).unwrap_or(0.) + 0.5
                 {
+                    self.undo.begin_auto(super::segment_undo::Epoch(self.lookup_generation),&id,start,pos,end,super::segment_undo::now_ms());
+                    s["undo_segment_available"]=json!(false);if let Some(o)=s.as_object_mut(){o.remove("_undo_segment_target");}
                     self.seek = Some((pos, end, Instant::now()));
                     self.seek_measure_at=self.seek.map(|(_,_,t)|t);s["seek_confirm_ms"]=Value::Null;
                     s["auto_seek_pending"] = json!(true);
@@ -4428,4 +4482,14 @@ fn quiesce_trial_player_private_ownership_survives_reset_and_blocks_park() -> Re
     p.pending_video="example".into();
     assert!(!p.handoff_trial_clean());
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn undo_command_uses_only_stored_target_and_safe_bounds(){
+    let mut s=json!({"position_known":true,"ad_active":false,"undo_segment_available":true,"_undo_segment_target":12.5,"seek_start":0,"seek_end":100});
+    let (name,args)=command(&s,&json!({"action":"undo_segment","value":99})).unwrap();
+    assert_eq!(name,"seekTo");assert_eq!(args["newTime"],12.5);
+    s["ad_active"]=json!(true);assert!(command(&s,&json!({"action":"undo_segment"})).is_err());
+    s["ad_active"]=json!(false);s["undo_segment_available"]=json!(false);assert!(command(&s,&json!({"action":"undo_segment"})).is_err());
 }

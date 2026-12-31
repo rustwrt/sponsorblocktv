@@ -357,7 +357,7 @@ const PUBLIC_SNAPSHOT_FIELDS:&[&str]=&[
     "reported_name_auth_fields","reported_name_availability_fields","reported_name_device_info_fields",
     "reported_name_device_info_status","reported_name_fields","reported_name_source","reported_name_status",
     "retry_count","retry_in_ms","seek_confirm_ms","seek_end","seek_start","segment_fetch_ms","segment_fetch_status",
-    "speed","title","up_next","video_id","volume",
+    "speed","title","undo_segment_available","up_next","video_id","volume",
 ];
 fn public_snapshot_fields(s:&Value)->Map<String,Value>{
     let mut out=Map::new();
@@ -382,7 +382,7 @@ fn validate_action(action:&str,p:&Map<String,Value>)->Result<(),ApiError>{
     let n=v.and_then(Value::as_i64);
     let video=t.and_then(Value::as_str).is_some_and(|s|s.len()==11&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b"-_".contains(&b)));
     let ok=match action{
-        "play"|"pause"|"next"|"previous"|"back10"|"forward10"|"skip_ad"=>v.is_none()&&t.is_none(),
+        "play"|"pause"|"next"|"previous"|"back10"|"forward10"|"skip_ad"|"undo_segment"=>v.is_none()&&t.is_none(),
         "volume"=>t.is_none()&&n.is_some_and(|n|(0..=100).contains(&n)),
         "mute"=>t.is_none()&&matches!(n,Some(0|1)),
         "seek"=>t.is_none()&&n.is_some_and(|n|(0..=604800).contains(&n)),
@@ -729,6 +729,17 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap()["action"],"next");
         assert!(rx.try_recv().is_err());
         let _=std::fs::remove_file(path);
+    }
+    #[test]
+    fn undo_accepts_no_caller_seek_target_or_private_snapshot() {
+        let (d,_)=fixture();
+        {let mut s=d.state.lock().unwrap();s["_undo_segment_target"]=json!(12.5);s["undo_segment_available"]=json!(true);}
+        let devices=[d];let mut srv=Server::with_epoch("epoch".into());
+        let bad=srv.dispatch(&devices,request("undo-invalid","playback.control",json!({"id":"dev","action":"undo_segment","value":99})));
+        assert_eq!(bad["error"]["code"],"INVALID_ARGUMENT");
+        let status=srv.dispatch(&devices,request("undo-status","status",json!({})));
+        assert!(status.to_string().contains("undo_segment_available"));
+        assert!(!status.to_string().contains("_undo_segment_target"));
     }
     #[test]
     fn typed_policy_validation_and_bounded_replay(){
