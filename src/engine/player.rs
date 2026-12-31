@@ -678,6 +678,12 @@ pub struct Player {
     // Manual/external audio intervention suppresses Auto Mute until the
     // next main-playing transition or an explicit mode change.
     audio_suppressed: bool,
+    // An unrequested receiver unmute of our confirmed non-ad idle mute,
+    // at the same volume, is respected throughout the menu. Aggressive
+    // may re-arm only for a subsequently proven ad with matching fresh
+    // audio and sole-controller evidence. Explicit controls and changes
+    // of volume/roster invalidate this narrow exception.
+    idle_unmute_rearm_volume: Option<i64>,
     was_main: bool,
     mode_seen: &'static str,
     aggressive_attempts: u8,
@@ -754,6 +760,7 @@ impl Player {
             mute_credit_confirmed: false,
             mute_credit_at: None,
             audio_suppressed: false,
+            idle_unmute_rearm_volume: None,
             was_main: false,
             mode_seen: "",
             aggressive_attempts: 0,
@@ -1107,6 +1114,7 @@ impl Player {
         for k in ["seek_confirm_ms","ad_skip_confirm_ms","command_confirm_ms"]{s[k]=Value::Null;}
     }
     pub fn disconnect(&mut self, reason: &str) {
+        self.idle_unmute_rearm_volume = None;
         self.debug_phase("receiver_disconnected",Some(reason),None,None);
         self.invalidate_mute_credit();
         self.receiver_name = None;
@@ -1120,6 +1128,7 @@ impl Player {
     /// consecutive attempts since the last proven connection and the
     /// scheduled delay before the next attempt.
     pub fn set_retry(&mut self, count: u32, wait_ms: u64, reason: &str) {
+        self.idle_unmute_rearm_volume = None;
         self.debug_phase("retry_scheduled",Some(reason),Some(count),Some(wait_ms));
         self.invalidate_mute_credit();
         self.receiver_name = None;
@@ -1145,6 +1154,7 @@ impl Player {
             c.invalidate();
         }
         self.audio_suppressed = false;
+        self.idle_unmute_rearm_volume = None;
         self.was_main = false;
         self.aggressive_attempts = 0;
         self.volume_at = None;
@@ -1528,6 +1538,13 @@ impl Player {
                     s["volume"] = json!(vol as i64)
                 }
                 let muted = flag(&d["muted"]);
+                if let Some(previous) = self.idle_unmute_rearm_volume {
+                    if muted == Some(true)
+                        || volume.is_some_and(|v| v != previous as f64)
+                    {
+                        self.idle_unmute_rearm_volume = None;
+                    }
+                }
                 // Partial samples never refresh statistical evidence.
                 if volume.is_none() || muted.is_none() { self.mute_credit_at = None; }
                 if self.owned && volume.is_some()
@@ -1559,6 +1576,7 @@ impl Player {
                         if restore_intervention || aggressive_intervention {
                             self.clear_owned();
                             self.audio_suppressed = true;
+                            self.idle_unmute_rearm_volume = None;
                         }
                     }
                 }
@@ -1616,6 +1634,7 @@ impl Player {
                     {
                         self.clear_owned();
                         self.audio_suppressed = true;
+                        self.idle_unmute_rearm_volume = None;
                     }
                     // Aggressive ownership is sample-exact: a volume
                     // change we did not dispatch while we own the mute
@@ -1631,6 +1650,7 @@ impl Player {
                     {
                         self.clear_owned();
                         self.audio_suppressed = true;
+                        self.idle_unmute_rearm_volume = None;
                     }
                     if !m {
                         // Our own delayed unmute ack landing inside a
@@ -1654,9 +1674,25 @@ impl Player {
                             || self.mute_at.is_none_or(|t| t.elapsed().as_secs() >= 2)
                         {
                             if self.owned && s["muted"] == true && !restore_acked {
-                                // External unmute of our mute: respect
-                                // it until main playback resumes.
+                                // Anonymous receiver unmute is not proven
+                                // user intent. Respect it now. Only the
+                                // same-volume, acknowledged idle mute in
+                                // Aggressive may re-arm at a later ad.
                                 self.audio_suppressed = true;
+                                self.idle_unmute_rearm_volume =
+                                    if !our_unmute
+                                        && self.ad.is_none()
+                                        && s["playback"].as_i64() == Some(-1)
+                                        && auto_mute_mode(&s["policy_overrides"]) == "aggressive"
+                                        && self.mute_sent.is_none()
+                                        && s["auto_mute_confirm_scope"] == "non_ad"
+                                        && self.roster_seen && self.screen_present
+                                        && num(&s["controller_count"]) == Some(1.)
+                                        && volume.is_some()
+                                        && volume == self.owned_volume.map(|v| v as f64)
+                                    {
+                                        volume.map(|v| v as i64)
+                                    } else { None };
                             }
                             self.clear_owned();
                         }
@@ -1719,6 +1755,9 @@ impl Player {
                     .filter(|x| x["type"] == "REMOTE_CONTROL")
                     .map(|x| json!({"name":x["name"]}))
                     .collect::<Vec<_>>();
+                if !present || controllers.len() != 1 {
+                    self.idle_unmute_rearm_volume = None;
+                }
                 s["controller_count"] = json!(controllers.len());
                 s["controllers"] = json!(controllers);
             }
@@ -1816,6 +1855,7 @@ impl Player {
                 if matches!(r["action"].as_str(), Some("mute" | "volume")) {
                     self.clear_owned();
                     self.audio_suppressed = true;
+                    self.idle_unmute_rearm_volume = None;
                     if let Some(a) = &mut self.ad {
                         a.manual = true
                     }
@@ -1992,6 +2032,7 @@ impl Player {
             // in-flight owned mute is never transferred silently.
             if !self.mode_seen.is_empty() {
                 self.audio_suppressed = false;
+                self.idle_unmute_rearm_volume = None;
                 self.aggressive_attempts = 0;
                 // Policy change cancels a pending restore episode and
                 // re-arms bounded attempts under the new policy.
@@ -2003,6 +2044,7 @@ impl Player {
         let main = self.main_playing(&s);
         if main && !self.was_main {
             self.audio_suppressed = false;
+            self.idle_unmute_rearm_volume = None;
             self.aggressive_attempts = 0;
             if self.restore.is_none() {
                 self.restore_attempts_total = 0;
@@ -2069,6 +2111,18 @@ impl Player {
             let ready = a.attempts == 0 || a.at.elapsed().as_millis() >= 1500;
             if ready {
                 s["ad_skip_pending"] = json!(false)
+            }
+            // Respect menu unmute until verified ad evidence. Re-arm
+            // only the narrow idle-origin case; all hard/manual
+            // suppression and existing freshness/roster gates remain.
+            if self.audio_suppressed && !a.manual && a.mute_ad_observed
+                && aggressive_ok && can_mute && s["muted"] == false
+                && self.idle_unmute_rearm_volume.is_some()
+                && self.idle_unmute_rearm_volume
+                    == num(&s["volume"]).map(|v| v as i64)
+            {
+                self.audio_suppressed = false;
+                self.idle_unmute_rearm_volume = None;
             }
             // Privacy-safe reason for the latest ad-mute decision.
             // This distinguishes a legitimate guard from skip/queue
@@ -2224,6 +2278,7 @@ impl Player {
         if self.restore.is_some() && (!p_audio || shared) {
             self.restore = None;
             self.audio_suppressed = true;
+            self.idle_unmute_rearm_volume = None;
         }
         let fresh_evidence = |t: Option<Instant>| {
             t.is_some_and(|t| t.elapsed() < Duration::from_secs(15))
@@ -3445,6 +3500,89 @@ fn aggressive_manual_unmute_suppresses_until_main() {
     p.event("onVolumeChanged", &json!({"volume": 42, "muted": false}));
     p.last_mute_at = None;
     assert_eq!(p.tick().unwrap().1["muted"], true);
+}
+#[cfg(test)]
+fn aggressive_idle_receiver_unmuted() -> Player {
+    let mut p = aggressive_tv();
+    p.event("nowPlaying", &json!({"state": -1, "videoId": ""}));
+    assert_eq!(p.tick().unwrap().1["muted"], true);
+    p.event("onVolumeChanged", &json!({"volume": 42, "muted": true}));
+    p.event("onVolumeChanged", &json!({"volume": 42, "muted": false}));
+    assert!(!p.owned && p.audio_suppressed);
+    assert_eq!(p.idle_unmute_rearm_volume, Some(42));
+    p.last_mute_at = None;
+    p
+}
+#[test]
+fn aggressive_idle_external_unmute_rearms_for_proven_preroll() {
+    let mut p = aggressive_idle_receiver_unmuted();
+    p.event("nowPlaying", &json!({"state": -1, "videoId": ""}));
+    assert!(p.tick().is_none(), "do not fight unmute in the menu");
+    p.event("onVolumeChanged", &json!({"volume": 42, "muted": false}));
+    p.event("adPlaying", &json!({"adState": 1, "isSkipEnabled": false}));
+    let (cmd, args) = p.tick().expect("new ad must re-arm idle-origin mute");
+    assert_eq!(cmd, "setVolume");
+    assert_eq!(args, json!({"volume": 42, "muted": true}));
+    assert!(!p.audio_suppressed && p.idle_unmute_rearm_volume.is_none());
+    p.event("onVolumeChanged", &json!({"volume":42,"muted":true}));
+    assert_eq!(p.state.lock().unwrap()["ad_mute_reason"], "confirmed");
+}
+#[test]
+fn aggressive_idle_rearm_waits_for_fresh_audio_evidence() {
+    let mut p = aggressive_idle_receiver_unmuted();
+    p.volume_at = Some(Instant::now() - Duration::from_secs(6));
+    p.event("adPlaying", &json!({"adState":1,"isSkipEnabled":false}));
+    assert!(p.tick().is_none(), "stale volume cannot re-arm");
+    assert!(p.audio_suppressed && p.idle_unmute_rearm_volume.is_some());
+    p.event("onVolumeChanged", &json!({"volume":42,"muted":false}));
+    assert_eq!(p.tick().unwrap().1["muted"], true);
+}
+#[test]
+fn aggressive_idle_rearm_does_not_override_volume_or_shared_control() {
+    let mut p = aggressive_idle_receiver_unmuted();
+    p.event("onVolumeChanged", &json!({"volume": 30, "muted": false}));
+    assert!(p.idle_unmute_rearm_volume.is_none());
+    p.event("adPlaying", &json!({"adState": 1, "isSkipEnabled": false}));
+    assert!(p.tick().is_none());
+    assert!(p.audio_suppressed);
+    let mut p = aggressive_idle_receiver_unmuted();
+    p.event("loungeStatus", &json!({"devices":[{"type":"LOUNGE_SCREEN"},{"type":"REMOTE_CONTROL"},{"type":"REMOTE_CONTROL"}]}));
+    assert!(p.idle_unmute_rearm_volume.is_none());
+    p.event("loungeStatus", &json!({"devices":[{"type":"LOUNGE_SCREEN"},{"type":"REMOTE_CONTROL"}]}));
+    p.event("adPlaying", &json!({"adState": 1, "isSkipEnabled": false}));
+    assert!(p.tick().is_none());
+}
+#[test]
+fn aggressive_idle_rearm_respects_explicit_manual_control() {
+    let mut p = aggressive_idle_receiver_unmuted();
+    p.state.lock().unwrap()["command_pending"] = json!(true);
+    assert!(p.manual(json!({"action":"mute","value":0})).is_some());
+    assert!(p.audio_suppressed && p.idle_unmute_rearm_volume.is_none());
+}
+#[test]
+fn aggressive_unmute_during_ad_remains_suppressed() {
+    let mut p = aggressive_tv();
+    p.event("adPlaying", &json!({"adState":1,"adVideoId":"abcdefghijk","isSkipEnabled":false}));
+    assert_eq!(p.tick().unwrap().1["muted"], true);
+    p.event("onVolumeChanged", &json!({"volume":42,"muted":true}));
+    p.event("onVolumeChanged", &json!({"volume":42,"muted":false}));
+    assert!(p.audio_suppressed && p.idle_unmute_rearm_volume.is_none());
+    p.last_mute_at = None;
+    p.event("adPlaying", &json!({"adState":1,"adVideoId":"lmnopqrstuv","isSkipEnabled":false}));
+    assert!(p.tick().is_none(), "do not override an unmute during the ad pod");
+}
+#[test]
+fn aggressive_idle_partial_unmute_is_not_rearmed() {
+    let mut p = aggressive_tv();
+    p.event("nowPlaying", &json!({"state":-1,"videoId":""}));
+    assert_eq!(p.tick().unwrap().1["muted"], true);
+    p.event("onVolumeChanged", &json!({"volume":42,"muted":true}));
+    p.event("onVolumeChanged", &json!({"muted":false}));
+    assert!(p.audio_suppressed && p.idle_unmute_rearm_volume.is_none());
+    p.last_mute_at = None;
+    p.event("onVolumeChanged", &json!({"volume":42,"muted":false}));
+    p.event("adPlaying", &json!({"adState":1,"isSkipEnabled":false}));
+    assert!(p.tick().is_none());
 }
 #[test]
 fn aggressive_volume_change_relinquishes_ownership() {
