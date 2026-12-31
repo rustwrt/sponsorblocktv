@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Additive, one-request local API. Legacy RPC retains its existing shape.
-use super::{valid, save, synchronize_audio_policy, synchronize_segment_policy, invalidate_segment_policy, normalize_connection, player, Device};
+use super::{valid, synchronize_audio_policy, synchronize_segment_policy, normalize_connection, player, Device};
 use rustwrt_cast_core::identity;
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{json, Map, Value};
@@ -199,7 +199,7 @@ impl Server {
             return if old.method==method && old.params==req["params"] {old.response.clone()}
                 else {reply(&id,Err(ApiError::new("CONFLICT","Request id already used",false)))};
         }
-        let mutation=matches!(method,"policy.set"|"playback.control"|"debug.events.start"|"debug.events.stop"|"snooze.set");
+        let mutation=matches!(method,"policy.set"|"playback.control"|"debug.events.start"|"debug.events.stop"|"snooze.set"|"settings.mutate");
         if method=="playback.control"{self.debug_manual_admission(params,"requested",None);}
         if mutation && self.replay.len()>=MAX_HISTORY {
             if method=="playback.control"{self.debug_manual_admission(params,"rejected",Some("RESOURCE_LIMIT"));}
@@ -282,10 +282,21 @@ impl Server {
                 next[key]=json!(&val);
                 synchronize_audio_policy(&mut next,key,&val);
                 synchronize_segment_policy(&mut next,key,&val);
-                save(&d.policy,&next).map_err(|_|ApiError::internal())?;
-                s["policy_overrides"]=next;
-                invalidate_segment_policy(&mut s,key);
+                super::settings::commit(&mut s,&d.policy,next,true).map_err(|_|ApiError::internal())?;
                 Ok(json!({"saved":true,"policies":policies(&s)}))
+            }
+            "settings.get"=>{keys(p,&["id"])?;Ok(super::settings::state(&s,&self.epoch))}
+            "settings.mutate"=>{
+                use super::settings::Error;
+                let changed=super::settings::mutate(&mut s,&d.policy,&self.epoch,p).map_err(|e|match e{
+                    Error::Invalid=>ApiError::invalid(),
+                    Error::Conflict=>ApiError::new("CONFLICT","Settings changed; refresh before retrying",false),
+                    Error::Busy=>ApiError::new("BUSY","TV playback or audio change in progress",false),
+                    Error::NotFound=>ApiError::not_found(),
+                    Error::Limit=>ApiError::limit(),
+                    Error::Storage=>ApiError::internal(),
+                })?;
+                Ok(json!({"changed":changed,"settings":super::settings::state(&s,&self.epoch),"policies":policies(&s)}))
             }
             "snooze.set"=>{
                 keys(p,&["id","mode"])?;
@@ -335,6 +346,7 @@ impl Server {
         out.insert("policy_overrides".into(),policies(s));
         out.insert("snooze".into(),super::snooze::status(s));
         out.insert("current_channel_ready".into(),json!(super::current_channel::ready(s)));
+        out.insert("schedule".into(),super::settings::schedule_status(s));
         if let Some(rows)=s["controllers"].as_array(){
             out.insert("controllers".into(),json!(rows.iter().take(32).map(|row|{
                 let name=row["name"].as_str().filter(|n|!n.is_empty()&&n.len()<=128&&!n.chars().any(char::is_control));

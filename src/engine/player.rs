@@ -2106,7 +2106,7 @@ impl Player {
         self.refresh_statistics();
         let state = self.state.clone();
         let mut s = state.lock().unwrap();
-        let snoozed=crate::snooze::active(&mut s);
+        let snoozed=crate::snooze::active(&mut s)||crate::settings::schedule_paused(&s);
         let policy_epoch=s["_segment_policy_epoch"].as_u64().unwrap_or(0);
         if self.undo_policy_epoch!=policy_epoch{self.undo.invalidate();self.undo_policy_epoch=policy_epoch;s["undo_segment_available"]=json!(false);if let Some(o)=s.as_object_mut(){o.remove("_undo_segment_target");}}
         if s["connection"] != "connected" {

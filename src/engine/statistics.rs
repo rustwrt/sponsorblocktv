@@ -16,6 +16,15 @@ pub(super) fn utc_now()->Option<i64>{
     let t=i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs()).ok()?;
     valid_epoch(t).then_some(t)
 }
+/// Local civil day-of-week (Monday=0) and minute, using the same reloadable
+/// router timezone as statistics; never silently guess UTC on bad clock/TZ.
+pub(super) fn local_week_minute()->Option<(u8,u16)>{
+    let t=utc_now()?;
+    let zone=timezone::system_zone()?;
+    let local=t+i64::from(zone.offset_at(t));
+    Some(((local.div_euclid(86400)+3).rem_euclid(7) as u8,
+          (local.rem_euclid(86400)/60) as u16))
+}
 #[cfg(test)]
 pub(super) fn utc_day()->Option<i64>{utc_now().map(|t|t.div_euclid(86400))}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]

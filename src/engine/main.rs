@@ -21,6 +21,7 @@ mod current_channel;
 mod observability;
 #[path="../segment_modes.rs"]
 mod segment_modes;
+mod settings;
 use net::Result;
 use serde_json::{json, Value};
 use std::{
@@ -100,14 +101,13 @@ fn valid(k: &str, v: &str) -> bool {
     }
 }
 fn policy(cfg: &Value, d: &Value, path: &Path) -> Result<Value> {
+    let saved=if path.exists(){read(path)?}else{json!({})};
+    resolve_policy(cfg,d,&saved)
+}
+fn resolve_policy(cfg:&Value,d:&Value,saved:&Value)->Result<Value>{
     let mut policy = json!({"controller_mode":"cooperative","minimum_skip_length":"1","skip_categories":"sponsor","statistics":"0","skip_ads":"1","mute_ads":"1","auto_mute_mode":"normal","early_audio_restore":"0","auto_play":"1","skip_sponsorblock":"1"});
-    let saved = if path.exists() {
-        read(path)?
-    } else {
-        json!({})
-    };
     for (k, v) in policy.as_object_mut().unwrap() {
-        for src in [cfg, d, &saved] {
+        for src in [cfg, d, saved] {
             let value = match &src[k] {
                 Value::Bool(b) => u8::from(*b).to_string(),
                 Value::Array(a) if a.is_empty() => "none".into(),
@@ -130,7 +130,7 @@ fn policy(cfg: &Value, d: &Value, path: &Path) -> Result<Value> {
     // mute_ads is kept in sync (1 only for normal) so an older binary
     // downgrades to no-mute for aggressive instead of guessing.
     let mut mode = "normal";
-    for src in [cfg, d, &saved] {
+    for src in [cfg, d, saved] {
         if let Some(v) = src.get("auto_mute_mode") {
             mode = v.as_str().filter(|v| valid("auto_mute_mode", v)).ok_or("invalid auto mute mode")?;
         } else if let Some(v) = src.get("mute_ads") {
@@ -156,6 +156,7 @@ fn policy(cfg: &Value, d: &Value, path: &Path) -> Result<Value> {
     plan.write(&mut policy);
     policy["auto_mute_mode"] = json!(mode);
     policy["mute_ads"] = json!(if mode == "normal" { "1" } else { "0" });
+    settings::load_extras(&mut policy,saved);
     Ok(policy)
 }
 /// Keep the legacy boolean and the enum consistent on every write,
@@ -239,7 +240,7 @@ fn rpc(devices: &[Device], mut req: Value, server: &mut ipc_v1::Server) -> Resul
         server.trial_mutation().map_err(|_| "upgrade preparation in progress")?
     } else { None };
     if req["method"] == "status" {
-        let snapshots=devices.iter().map(|d|{let mut snapshot=d.state.lock().unwrap().clone();if let Some(o)=snapshot.as_object_mut(){o.remove("_command_ticket");o.remove("_undo_segment_target");o.remove("_segment_policy_epoch");o.remove("_observability_history");}snooze::sanitize_snapshot(&mut snapshot);current_channel::sanitize_snapshot(&mut snapshot);normalize_connection(&mut snapshot);snapshot}).collect::<Vec<_>>();
+        let snapshots=devices.iter().map(|d|{let mut snapshot=d.state.lock().unwrap().clone();if let Some(o)=snapshot.as_object_mut(){o.remove("_command_ticket");o.remove("_undo_segment_target");o.remove("_segment_policy_epoch");o.remove("_observability_history");}snooze::sanitize_snapshot(&mut snapshot);current_channel::sanitize_snapshot(&mut snapshot);settings::sanitize_legacy(&mut snapshot);normalize_connection(&mut snapshot);snapshot}).collect::<Vec<_>>();
         let mut result=json!({"resources":server.resource_snapshot()});
         result["devices"]=Value::Array(snapshots);
         return Ok(result);
@@ -259,9 +260,8 @@ fn rpc(devices: &[Device], mut req: Value, server: &mut ipc_v1::Server) -> Resul
             p[key] = json!(val);
             synchronize_audio_policy(&mut p, key, val);
             synchronize_segment_policy(&mut p,key,val);
-            save(&d.policy, &p)?;
-            s["policy_overrides"] = p.clone();
-            invalidate_segment_policy(&mut s,key);
+            settings::commit(&mut s,&d.policy,p.clone(),true).map_err(|_|"settings save failed")?;
+            let mut p=p;settings::public_policy(&mut p);
             return Ok(json!({"ok":true,"saved":true,"policies":p}));
         }
         if req["method"] != "control"
@@ -456,9 +456,10 @@ fn run() -> Result<()> {
         let controller = md5(&format!("rustwrt-sponsorblocktv:{seed}:{screen}"));
         let path = dir.join(format!("tv-policy-{id}.json"));
         let p = policy(&cfg, d, &path)?;
+        let baseline=resolve_policy(&cfg,d,&json!({}))?;
         let stats = dir.join(format!("tv-stats-{id}.json"));
         let state = Arc::new(Mutex::new(
-            json!({"id":id,"name":d["name"],"config_section":d["config_section"],"connection":"disconnected","debug_capture_offline_supported":true,"connection_reason":null,"retry_count":0,"retry_in_ms":0,"policy_overrides":p,"policy_ready":true,"command_pending":false,"segments":[],"queue_requests":[],"controllers":[],"controller_changes":[],"volume":-1,"playback":-2}),
+            json!({"id":id,"name":d["name"],"config_section":d["config_section"],"connection":"disconnected","debug_capture_offline_supported":true,"connection_reason":null,"retry_count":0,"retry_in_ms":0,"policy_overrides":p,"_settings_baseline":baseline,"policy_ready":true,"command_pending":false,"segments":[],"queue_requests":[],"controllers":[],"controller_changes":[],"volume":-1,"playback":-2}),
         ));
         let (tx, rx) = mpsc::sync_channel(1);
         devices.push(Device {
@@ -576,7 +577,7 @@ mod api_tests {
         let (tx,_rx)=mpsc::sync_channel(1);
         let initial=json!({"id":"test","connection":"reconnecting","connection_reason":"network_error","queue":[{"id":"fixture","title":"Fixture"}],"segments":[{"start":1,"end":2}],"policy_overrides":{"skip_ads":"1"},"_command_ticket":"private"});
         let state=Arc::new(Mutex::new(initial.clone()));
-        let expected={let mut v=initial.clone();if let Some(o)=v.as_object_mut(){o.remove("_command_ticket");o.remove("_observability_history");}snooze::sanitize_snapshot(&mut v);current_channel::sanitize_snapshot(&mut v);normalize_connection(&mut v);v};
+        let expected={let mut v=initial.clone();if let Some(o)=v.as_object_mut(){o.remove("_command_ticket");o.remove("_observability_history");}snooze::sanitize_snapshot(&mut v);current_channel::sanitize_snapshot(&mut v);settings::sanitize_legacy(&mut v);normalize_connection(&mut v);v};
         let devices=[Device{state:state.clone(),tx,policy:PathBuf::new()}];
         let status=request(&devices,json!({"method":"status"}))?;
         assert_eq!(status["devices"],json!([expected]));
