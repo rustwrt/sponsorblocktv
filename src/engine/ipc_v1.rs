@@ -266,6 +266,7 @@ impl Server {
         self.observe(&s);
         match method {
             "device.show"=>{keys(p,&["id"])?;Ok(json!({"device":self.snapshot(&s)}))}
+            "observability.get"=>{keys(p,&["id"])?;Ok(json!({"summary":s["observability_summary"],"history":s["_observability_history"]}))}
             "channel.source"=>{
                 keys(p,&["id"])?;
                 super::current_channel::source(&s,&self.epoch)
@@ -334,6 +335,12 @@ impl Server {
         out.insert("policy_overrides".into(),policies(s));
         out.insert("snooze".into(),super::snooze::status(s));
         out.insert("current_channel_ready".into(),json!(super::current_channel::ready(s)));
+        if let Some(rows)=s["controllers"].as_array(){
+            out.insert("controllers".into(),json!(rows.iter().take(32).map(|row|{
+                let name=row["name"].as_str().filter(|n|!n.is_empty()&&n.len()<=128&&!n.chars().any(char::is_control));
+                json!({"name":name,"self":row["self"]==true})
+            }).collect::<Vec<_>>()));
+        }
         for key in ["segment_stats","lifetime_stats"]{
             if let Some(v)=s.get(key){
                 if v.is_null(){out.insert(key.into(),Value::Null);}else{
@@ -361,7 +368,7 @@ const PUBLIC_SNAPSHOT_FIELDS:&[&str]=&[
     "auto_seek_pending","autoplay","command_action","command_confirm_ms","command_pending","command_status",
     "config_section","connection","connection_reason","controller_count","debug_capture_offline_supported","duration",
     "has_next","has_previous","id","last_reported_name","last_reported_name_source","mute_known","muted","name",
-    "playback","policy_ready","position","position_known","quality","queue","queue_complete","reported_name",
+    "observability_summary","playback","policy_ready","position","position_known","quality","queue","queue_complete","reported_name",
     "reported_name_auth_fields","reported_name_availability_fields","reported_name_device_info_fields",
     "reported_name_device_info_status","reported_name_fields","reported_name_source","reported_name_status",
     "retry_count","retry_in_ms","seek_confirm_ms","seek_end","seek_start","segment_fetch_ms","segment_fetch_status",
@@ -437,7 +444,7 @@ mod tests {
     #[test]
     fn current_channel_is_local_read_only_and_generation_bound(){
         let(d,rx)=fixture();let devices=[d];let mut srv=Server::with_epoch("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into());
-        {let mut s=devices[0].state.lock().unwrap();s["video_id"]=json!("video123456");s["playback"]=json!(1);s["ad_active"]=json!(false);s["position_known"]=json!(true);
+        {let mut s=devices[0].state.lock().unwrap();s["video_id"]=json!("video123456");s["playback"]=json!(1);s["ad_active"]=json!(false);s["position_known"]=json!(true);s["command_pending"]=json!(false);
          crate::current_channel::invalidate(&mut s);crate::current_channel::confirm(&mut s);}
         let result=srv.dispatch(&devices,request("c1","channel.source",json!({"id":"dev"})));
         assert_eq!(result["result"]["video_id"],"video123456");assert_eq!(result["result"]["context"],"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1");
@@ -445,6 +452,17 @@ mod tests {
         let snap=srv.dispatch(&devices,request("c3","status",json!({})));assert_eq!(snap["result"]["devices"][0]["current_channel_ready"],true);assert!(!snap.to_string().contains("_current_channel"));
         {let mut s=devices[0].state.lock().unwrap();crate::current_channel::invalidate(&mut s);}
         assert_eq!(srv.dispatch(&devices,request("c4","channel.source",json!({"id":"dev"})))["error"]["code"],"CONFLICT");assert!(rx.try_recv().is_err());
+    }
+    #[test]
+    fn observability_history_is_explicit_and_controller_identity_is_private(){
+        let(d,rx)=fixture();let devices=[d];let mut srv=Server::with_epoch("epoch".into());
+        {let mut s=devices[0].state.lock().unwrap();s["observability_summary"]=json!({"schema":1,"health":"unknown","connection_failures":0,"control_failures":0,"latest":null});s["_observability_history"]=json!({"schema":1,"activity":[],"connections":[]});s["controllers"]=json!([{"name":"Fixture","self":true,"id":"PRIVATE"}]);}
+        let snap=srv.dispatch(&devices,request("h1","status",json!({})));
+        assert!(!snap.to_string().contains("_observability_history"));assert!(!snap.to_string().contains("PRIVATE"));
+        assert_eq!(snap["result"]["devices"][0]["controllers"][0],json!({"name":"Fixture","self":true}));
+        let result=srv.dispatch(&devices,request("h2","observability.get",json!({"id":"dev"})));
+        assert_eq!(result["result"]["history"]["schema"],1);assert!(rx.try_recv().is_err());
+        assert_eq!(srv.dispatch(&devices,request("h3","observability.get",json!({"id":"unknown"})))["error"]["code"],"NOT_FOUND");
     }
     #[test]
     fn snooze_is_ephemeral_replay_safe_and_manual_control_remains_available(){

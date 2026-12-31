@@ -694,6 +694,7 @@ pub struct Player {
     seek: Option<(f64, f64, Instant)>,
     seek_measure_at: Option<Instant>,
     undo: super::segment_undo::UndoWindow,
+    journal:super::observability::Journal,
     undo_policy_epoch:u64,
     lookup: Option<mpsc::Receiver<LookupReply>>,
     lookup_segments_delivered: bool,
@@ -715,6 +716,8 @@ impl Player {
     pub fn new(state: State, path: PathBuf, cfg: Value, offset: f64) -> Result<Self> {
         let stats=statistics::Store::read(&path).map_err(|_|eprintln!("Unable to read statistics; preserving file")).ok();
         let now = Instant::now();
+        let journal=super::observability::Journal::default();
+        if let Ok(mut s)=state.lock(){journal.publish(&mut s);}
         Ok(Self {
             debug: Default::default(),
             state,
@@ -771,6 +774,7 @@ impl Player {
             seek: None,
             seek_measure_at: None,
             undo: Default::default(),
+            journal,
             undo_policy_epoch:0,
             lookup: None,
             lookup_segments_delivered: false,
@@ -1123,6 +1127,7 @@ impl Player {
         super::current_channel::invalidate(&mut s);
         s["connection"] = json!("disconnected");
         s["connection_reason"] = json!(reason);
+        if self.journal.connection(false,reason,0){self.journal.publish(&mut s);}
     }
     /// Dedicated retry bookkeeping, never a connection state:
     /// consecutive attempts since the last proven connection and the
@@ -1139,6 +1144,7 @@ impl Player {
         s["connection_reason"] = json!(reason);
         s["retry_count"] = json!(count);
         s["retry_in_ms"] = json!(wait_ms);
+        if self.journal.connection(false,reason,count){self.journal.publish(&mut s);}
     }
     /// Session replacement always starts unproven: disconnected until
     /// validated receiver evidence in the new session says otherwise.
@@ -1146,6 +1152,7 @@ impl Player {
     /// can explain the disconnect; `retry_in_ms` 0 means an attempt
     /// is due now. Auto Mute ownership handling is unchanged.
     pub fn reset(&mut self) {
+        if self.journal.reset(){self.journal.publish(&mut self.state.lock().unwrap());}
         self.receiver_name = None;
         self.invalidate_command_timing();
         self.lookup_generation=self.lookup_generation.wrapping_add(1);
@@ -1287,14 +1294,15 @@ impl Player {
         s["position_known"] = json!(false);
         s["playback"] = json!(0);
     }
-    pub fn event(&mut self, name: &str, d: &Value) {
+    pub fn event(&mut self, name: &str, d: &Value){self.event_from_session(name,d,None)}
+    pub fn event_from_session(&mut self,name:&str,d:&Value,controller:Option<&str>){
         if !valid_receiver_event(name, d) {
             return;
         }
-        self.apply_event(name, d);
+        self.apply_event(name, d,controller);
         self.confirm(name, d);
     }
-    fn apply_event(&mut self, name: &str, d: &Value) {
+    fn apply_event(&mut self, name: &str, d: &Value,controller:Option<&str>) {
         let state = self.state.clone();
         let mut s = state.lock().unwrap();
         let id = text(&d["videoId"]);
@@ -1309,6 +1317,7 @@ impl Player {
             s["connection_reason"] = Value::Null;
             s["retry_count"] = json!(0);
             s["retry_in_ms"] = Value::Null;
+            if self.journal.connection(true,"",0){self.journal.publish(&mut s);}
             if name == "onVolumeChanged" {
                 // Only a complete audio sample (muted + volume) is
                 // fresh audio evidence for an audio decision.
@@ -1794,11 +1803,13 @@ impl Player {
                 }
                 self.roster_seen = true;
                 self.screen_present = present;
-                let controllers = roster
-                    .iter()
-                    .filter(|x| x["type"] == "REMOTE_CONTROL")
-                    .map(|x| json!({"name":x["name"]}))
-                    .collect::<Vec<_>>();
+                let own=controller.filter(|id|!id.is_empty()&&id.len()<=128);
+                let matches=own.map_or(0,|id|roster.iter().filter(|x|x["type"]=="REMOTE_CONTROL"&&x["id"].as_str()==Some(id)).count());
+                let controllers=roster.iter().filter(|x|x["type"]=="REMOTE_CONTROL").map(|x|{
+                    let is_self=matches==1&&own.is_some_and(|id|x["id"].as_str()==Some(id));
+                    let n=x["name"].as_str().filter(|n|!n.is_empty()&&n.len()<=128&&!n.chars().any(char::is_control)&&own!=Some(*n)&&x["id"].as_str()!=Some(*n));
+                    json!({"name":n,"self":is_self})
+                }).collect::<Vec<_>>();
                 if !present || controllers.len() != 1 {
                     self.idle_unmute_rearm_volume = None;
                 }
@@ -1862,6 +1873,8 @@ impl Player {
         }
         s["ad_mute_reason"] = json!(reason);
     }
+    pub(super) fn observe_auto_queued(&mut self,cmd:&str,muted:Option<bool>){if self.journal.queued(cmd,muted){self.journal.publish(&mut self.state.lock().unwrap());}}
+    pub(super) fn observe_auto_transport(&mut self,volume:bool,ok:bool){if self.journal.transport(volume,ok){self.journal.publish(&mut self.state.lock().unwrap());}}
     pub fn auto_seek_transport(&mut self,ok:bool){
         let state=self.state.clone();let s=state.lock().unwrap();
         self.undo.auto_transport(super::segment_undo::Epoch(self.lookup_generation),text(&s["video_id"]),ok,super::segment_undo::now_ms());
@@ -4497,4 +4510,16 @@ fn undo_command_uses_only_stored_target_and_safe_bounds(){
     assert_eq!(name,"seekTo");assert_eq!(args["newTime"],12.5);
     s["ad_active"]=json!(true);assert!(command(&s,&json!({"action":"undo_segment"})).is_err());
     s["ad_active"]=json!(false);s["undo_segment_available"]=json!(false);assert!(command(&s,&json!({"action":"undo_segment"})).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn controller_self_requires_exact_unique_session_id(){
+ let mut p=auto_mute_player();let own="PRIVATE-LOCAL-CONTROLLER";
+ let d=json!({"devices":[{"type":"LOUNGE_SCREEN"},{"type":"REMOTE_CONTROL","id":own,"name":"SponsorBlockTV"},{"type":"REMOTE_CONTROL","id":"PHONE-PRIVATE","name":"SponsorBlockTV"},{"type":"REMOTE_CONTROL","name":"SponsorBlockTV"}]});
+ p.event_from_session("loungeStatus",&d,Some(own));
+ {let s=p.state.lock().unwrap();assert_eq!(s["controller_count"],3);assert_eq!(s["controllers"][0]["self"],true);assert_eq!(s["controllers"][1]["self"],false);assert_eq!(s["controllers"][2]["self"],false);assert!(!s["controllers"].to_string().contains(own));assert!(!s["controllers"].to_string().contains("PHONE-PRIVATE"));}
+ p.event_from_session("loungeStatus",&json!({"devices":[{"type":"LOUNGE_SCREEN"},{"type":"REMOTE_CONTROL","id":own,"name":own},{"type":"REMOTE_CONTROL","id":own,"name":"Other"}]}),Some(own));
+ assert!(p.state.lock().unwrap()["controllers"].as_array().unwrap().iter().all(|x|x["self"]==false));
+ p.event("loungeStatus",&d);assert!(p.state.lock().unwrap()["controllers"].as_array().unwrap().iter().all(|x|x["self"]==false));
 }

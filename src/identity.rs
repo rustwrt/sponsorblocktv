@@ -7,7 +7,7 @@ pub const PROTOCOL_API: u32 = 1;
 pub const ENGINE_METHODS: &[&str] = &[
     "health", "status", "device.list", "device.show", "policy.get",
     "policy.set", "debug.events.start", "debug.events.read",
-    "debug.events.stop", "playback.control", "command.status", "snooze.set", "channel.source",
+    "debug.events.stop", "playback.control", "command.status", "snooze.set", "channel.source", "observability.get",
     #[cfg(feature = "handoff-runtime")]
     "handoff.apply",
 ];

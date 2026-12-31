@@ -95,7 +95,7 @@ impl Session {
                     p.observe_receiver_name(&e[1][1], &self.screen,
                         &[&self.token, &self.sid, &self.gsession, &self.controller_id]);
                 }
-                p.event(name, &e[1][1]);
+                p.event_from_session(name,&e[1][1],Some(&self.controller_id));
                 p.debug_snapshot();
                 // A full, newly sequenced roster removing the
                 // previously confirmed screen is stronger evidence
@@ -545,6 +545,7 @@ fn session_inner(p:&mut Player,commands:&mpsc::Receiver<Value>,mut s:Session,
             }
             Ok(Input::Done(kind, err)) => {
                 gate.finish(kind);
+                if matches!(kind,Kind::Auto|Kind::AutoSeek|Kind::AutoVolume){p.observe_auto_transport(matches!(kind,Kind::AutoVolume),err.is_none());}
                 let group=match kind{Kind::Auto|Kind::AutoSeek=>Some("auto"),Kind::AutoVolume=>Some("auto_volume"),Kind::Manual|Kind::ManualUndo=>Some("manual"),Kind::Probe=>None};
                 if let Some(group)=group{p.debug_command("command_transport_result",group,None,None,Some(err.is_none()));}
                 if matches!(kind, Kind::ManualUndo){p.undo_return_transport(err.is_none());}
@@ -685,6 +686,7 @@ fn session_inner(p:&mut Player,commands:&mpsc::Receiver<Value>,mut s:Session,
                     Kind::Auto
                 },
             )?;
+            p.observe_auto_queued(&cmd,args["muted"].as_bool());
             gate.control = true;
             p.debug_command("command_queued",if cmd=="setVolume"{"auto_volume"}else{"auto"},Some(&cmd),args["muted"].as_bool(),None);
             if cmd == "setVolume" {
