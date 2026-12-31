@@ -351,7 +351,15 @@ const PUBLIC_SNAPSHOT_FIELDS:&[&str]=&[
 ];
 fn public_snapshot_fields(s:&Value)->Map<String,Value>{
     let mut out=Map::new();
-    for &k in PUBLIC_SNAPSHOT_FIELDS {if let Some(v)=s.get(k){out.insert(k.into(),v.clone());}}
+    // Sparse snapshots are cheaper to traverse directly; dense ones
+    // avoid repeated allowlist binary searches before normalization.
+    if let Some(fields)=s.as_object().filter(|fields|fields.len()<=32){
+        for (k,v) in fields {
+            if PUBLIC_SNAPSHOT_FIELDS.binary_search(&k.as_str()).is_ok(){out.insert(k.clone(),v.clone());}
+        }
+    }else{
+        for &k in PUBLIC_SNAPSHOT_FIELDS {if let Some(v)=s.get(k){out.insert(k.into(),v.clone());}}
+    }
     let mut normalized=Value::Object(out);
     normalize_connection(&mut normalized);
     let Value::Object(mut out)=normalized else{unreachable!()};
@@ -480,6 +488,16 @@ mod tests {
                 assert_eq!(state,before);
             }
         }
+        // Exercise both sides of the sparse/dense dispatch threshold,
+        // including unknown internal fields that must never escape.
+        for count in [31,32,33,71] {
+            let mut state=json!({"connection":"connected"});
+            for n in 1..count {state[format!("private_{n}")]=json!(n);}
+            assert_eq!(public_snapshot_fields(&state),old_public_snapshot_fields(&state));
+        }
+        let mut dense=snapshot_fixture("disconnected",true);
+        for &k in PUBLIC_SNAPSHOT_FIELDS {dense.as_object_mut().unwrap().entry(k).or_insert(Value::Null);}
+        assert_eq!(public_snapshot_fields(&dense),old_public_snapshot_fields(&dense));
         let state=json!({});assert_eq!(public_snapshot_fields(&state),old_public_snapshot_fields(&state));
         let result=json!({"devices":[{"id":"dev"}],"resources":{"cpu_percent":0}});
         assert_eq!(reply("s",Ok(result.clone())),json!({"v":1,"id":"s","ok":true,"result":result}));
