@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Additive, one-request local API. Legacy RPC retains its existing shape.
-use super::{valid, save, synchronize_audio_policy, normalize_connection, player, Device};
+use super::{valid, save, synchronize_audio_policy, synchronize_segment_policy, invalidate_segment_policy, normalize_connection, player, Device};
 use rustwrt_cast_core::identity;
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{json, Map, Value};
@@ -275,8 +275,10 @@ impl Server {
                 if !next.is_object(){return Err(ApiError::internal())}
                 next[key]=json!(&val);
                 synchronize_audio_policy(&mut next,key,&val);
+                synchronize_segment_policy(&mut next,key,&val);
                 save(&d.policy,&next).map_err(|_|ApiError::internal())?;
                 s["policy_overrides"]=next;
+                invalidate_segment_policy(&mut s,key);
                 Ok(json!({"saved":true,"policies":policies(&s)}))
             }
             "snooze.set"=>{
@@ -337,7 +339,7 @@ impl Server {
         }
         if let Some(v)=s.get("period_stats"){out.insert("period_stats".into(),super::statistics::public_periods(v));}
         if let Some(a)=s["segments"].as_array(){
-            out.insert("segments".into(),Value::Array(a.iter().take(1024).map(|seg|json!({"start":seg["start"],"end":seg["end"]})).collect()));
+            out.insert("segments".into(),Value::Array(a.iter().take(1024).map(|seg|{let mut row=json!({"start":seg["start"],"end":seg["end"]}); if seg["mode"]=="mark"{row["mode"]=json!("mark");} row}).collect()));
         }
         out.insert("command_id".into(),s["id"].as_str().and_then(|id|self.active.get(id)).map(|id|json!(id)).unwrap_or(Value::Null));
         Value::Object(out)
@@ -406,6 +408,7 @@ fn policy_value(k:&str,v:&Value)->Result<String,ApiError>{
     let value=match k{
         "statistics"|"auto_play"|"mute_ads"|"skip_ads"|"skip_sponsorblock"|"early_audio_restore"=>v.as_bool().map(|b|if b{"1".into()}else{"0".into()}),
         "minimum_skip_length"=>v.as_u64().map(|n|n.to_string()),
+        super::segment_modes::KEY=>super::segment_modes::Plan::typed(v).map(|p|p.encode()),
         "controller_mode"|"auto_mute_mode"=>v.as_str().map(str::to_owned),
         "skip_categories"=>if v=="none"{Some("none".into())}else{
             v.as_array().filter(|a|a.len()<=16).and_then(|a|a.iter().map(Value::as_str).collect::<Option<Vec<_>>>())

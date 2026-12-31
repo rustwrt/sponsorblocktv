@@ -216,7 +216,7 @@ fn segment_items<'a>(data:&'a Value,id:&str)->Result<Option<&'a Vec<Value>>>{
         None=>Ok(None)
     }
 }
-fn segments(cfg: &Value, id: &str, cats: &str, minimum: f64) -> Result<Value> {
+fn segments(cfg: &Value, id: &str, cats: &str, plan:&segment_modes::Plan, minimum: f64) -> Result<Value> {
     let base = text(&cfg["sponsorblock_api_url"]).trim_end_matches('/');
     let hash = openssl::sha::sha256(id.as_bytes())
         .iter()
@@ -240,36 +240,10 @@ fn segments(cfg: &Value, id: &str, cats: &str, minimum: f64) -> Result<Value> {
         Err(e) if e.to_string() == "HTTP 404" => return Ok(json!([])),
         v => v?,
     };
-    let mut list = vec![];
-    if let Some(items) = segment_items(&data,id)? {
-        for seg in items.iter().take(1024) {
-            if !cats.split(',').any(|c| seg["category"] == c)
-                || (!seg["actionType"].is_null() && seg["actionType"] != "skip")
-            {
-                continue;
-            }
-            if let (Some(start), Some(end)) = (num(&seg["segment"][0]), num(&seg["segment"][1])) {
-                if start >= 0. && end > start && end <= 604800. {
-                    list.push((start, end, seg["UUID"].clone()));
-                }
-            }
-        }
-    }
-    list.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut merged: Vec<Value> = vec![];
-    for (start, end, id) in list {
-        if let Some(prev) = merged.last_mut() {
-            let last = num(&prev["end"]).unwrap();
-            if last >= start {
-                prev["end"] = json!(end.max(last));
-                prev["UUID"].as_array_mut().unwrap().push(id);
-                continue;
-            }
-        }
-        merged.push(json!({"start":start,"end":end,"UUID":[id]}));
-    }
-    merged.retain(|v| num(&v["end"]).unwrap() - num(&v["start"]).unwrap() >= minimum);
-    Ok(Value::Array(merged))
+    let items=segment_items(&data,id)?.map(|v|v.as_slice()).unwrap_or(&[]);
+    let list=segment_modes::merge_items(plan,items,minimum);
+    if !list.is_array(){return Err("invalid segment minimum".into())}
+    Ok(list)
 }
 // A required whitelist lookup is a safety gate: unknown must not
 // authorize a skip, but it must not permanently cache an empty result.
@@ -720,6 +694,7 @@ pub struct Player {
     seek: Option<(f64, f64, Instant)>,
     seek_measure_at: Option<Instant>,
     undo: super::segment_undo::UndoWindow,
+    undo_policy_epoch:u64,
     lookup: Option<mpsc::Receiver<LookupReply>>,
     lookup_segments_delivered: bool,
     lookup_generation:u64,
@@ -796,6 +771,7 @@ impl Player {
             seek: None,
             seek_measure_at: None,
             undo: Default::default(),
+            undo_policy_epoch:0,
             lookup: None,
             lookup_segments_delivered: false,
             lookup_generation:0,
@@ -1918,7 +1894,7 @@ impl Player {
             let mut prepared=command(&s,&r);
             if prepared.is_ok() {
                 if r["action"]=="undo_segment"{
-                    let valid=self.undo.take(super::segment_undo::Epoch(self.lookup_generation),text(&s["video_id"]),num(&s["position"]).unwrap_or(-1.),super::segment_undo::now_ms(),self.sample.elapsed()<Duration::from_secs(5)&&self.ad.is_none()&&s["ad_active"]==false,num(&s["seek_start"]).unwrap_or(0.),num(&s["seek_end"]).unwrap_or(0.));
+                    let valid=self.undo.take(super::segment_undo::Epoch(self.lookup_generation),text(&s["video_id"]),num(&s["position"]).unwrap_or(-1.),super::segment_undo::now_ms(),self.sample.elapsed()<Duration::from_secs(5)&&self.ad.is_none()&&s["ad_active"]==false&&self.undo_policy_epoch==s["_segment_policy_epoch"].as_u64().unwrap_or(0),num(&s["seek_start"]).unwrap_or(0.),num(&s["seek_end"]).unwrap_or(0.));
                     prepared=valid.map(|dest|("seekTo".into(),json!({"newTime":dest}))).ok_or_else(||"undo unavailable".into());
                 }else{
                     // Explicit manual control invalidates any old offer or
@@ -2107,6 +2083,8 @@ impl Player {
         let state = self.state.clone();
         let mut s = state.lock().unwrap();
         let snoozed=crate::snooze::active(&mut s);
+        let policy_epoch=s["_segment_policy_epoch"].as_u64().unwrap_or(0);
+        if self.undo_policy_epoch!=policy_epoch{self.undo.invalidate();self.undo_policy_epoch=policy_epoch;s["undo_segment_available"]=json!(false);if let Some(o)=s.as_object_mut(){o.remove("_undo_segment_target");}}
         if s["connection"] != "connected" {
             return None;
         }
@@ -2473,9 +2451,13 @@ impl Player {
             s["segment_fetch_status"]=Value::Null;s["segment_fetch_ms"]=Value::Null;
             return None;
         }
-        let cats = text(&p["skip_categories"]).to_owned();
+        let plan=segment_modes::Plan::from_policy(p);
+        let cats = plan.fetch_categories();
         let minimum = num(&p["minimum_skip_length"]).unwrap_or(1.);
-        let key = format!("{id}:{cats}:{minimum}:{}", p["skip_sponsorblock"]);
+        let mut key = format!("{id}:{cats}:{minimum}:{}", p["skip_sponsorblock"]);
+        if p.get(segment_modes::KEY).is_some() || s.get("_segment_policy_epoch").is_some(){
+            key.push_str(&format!(":{}:{}",plan.encode(),s["_segment_policy_epoch"].as_u64().unwrap_or(0)));
+        }
         if self.lookup_diag_key!=key {
             self.lookup_diag_key=key.clone();
             self.lookup_generation=self.lookup_generation.wrapping_add(1);
@@ -2509,7 +2491,7 @@ impl Player {
                 #[cfg(any(test, feature = "handoff-runtime"))]
                 if stop.as_ref().is_some_and(|t|t.stopped()){return;}
                 let (mut data,mut status,ms)=if fetch{
-                    let at=Instant::now();let result=segments(&cfg,&id,&cats,minimum);
+                    let at=Instant::now();let result=segments(&cfg,&id,&cats,&plan,minimum);
                     let ms=Some(at.elapsed().as_millis() as u64);
                     match result{
                         Ok(v)=>{let status=if v.as_array().is_some_and(|a|a.is_empty()){"empty"}else if v.is_array(){"ready"}else{"failed"};(v,status,ms)},
@@ -2608,7 +2590,7 @@ impl Player {
             && s["playback"] == 1
         {
             for item in s["segments"].as_array().into_iter().flatten() {
-                if item["mode"]=="mark"{continue;}
+                if !item["mode"].is_null(){continue;} // only automatic rows may trigger seek
                 let start=num(&item["start"])?;
                 let end = num(&item["end"])?;
                 if self.undo.bypasses(super::segment_undo::Epoch(self.lookup_generation),&id,pos,start,end,super::segment_undo::now_ms()){continue;}
@@ -3229,6 +3211,17 @@ mod tests {
         let mut p=player();p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1,"currentTime":12,"duration":60}));
         p.lookup_key="abcdefghijk:sponsor:1:\"1\"".into();p.state.lock().unwrap()["segments"]=json!([{"start":10,"end":30}]);
         assert_eq!(p.tick().unwrap().0,"seekTo");p.invalidate_command_timing();p.event("onStateChange",&json!({"state":1,"currentTime":30}));assert!(p.state.lock().unwrap()["seek_confirm_ms"].is_null());
+    }
+    #[test]
+    fn mark_only_never_triggers_auto_seek_but_manual_skip_is_available() {
+        let mut p=player();
+        p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1,"currentTime":12,"duration":60}));
+        p.lookup_key="abcdefghijk:sponsor:1:\"1\"".into();
+        p.state.lock().unwrap()["segments"]=json!([{"start":10,"end":30,"mode":"mark"}]);
+        assert!(p.tick().is_none_or(|cmd|cmd.0!="seekTo"));
+        let s=p.state.lock().unwrap();
+        assert_eq!(command(&s,&json!({"action":"skip_segment","value":0})).unwrap().1["newTime"],30.);
+        assert!(p.seek.is_none());
     }
     #[test]
     fn segments_once() {

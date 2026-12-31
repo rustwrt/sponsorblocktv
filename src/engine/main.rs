@@ -17,6 +17,8 @@ mod player;
 mod statistics;
 mod snooze;
 mod segment_undo;
+#[path="../segment_modes.rs"]
+mod segment_modes;
 use net::Result;
 use serde_json::{json, Value};
 use std::{
@@ -66,6 +68,7 @@ fn read(path: &Path) -> Result<Value> {
 }
 fn valid(k: &str, v: &str) -> bool {
     match k {
+        segment_modes::KEY => segment_modes::Plan::parse(v).is_some(),
         "controller_mode" => matches!(v, "standard" | "passive" | "cooperative"),
         "minimum_skip_length" => v.parse::<u32>().is_ok_and(|n| n <= 604800),
         "skip_categories" => {
@@ -138,6 +141,17 @@ fn policy(cfg: &Value, d: &Value, path: &Path) -> Result<Value> {
             }
         }
     }
+    // Per-tier mode plan wins over a legacy automatic set. New records
+    // mirror only auto categories so an older engine never skips marks.
+    let mut plan = segment_modes::Plan::legacy("sponsor").unwrap();
+    for src in [cfg, d, &saved] {
+        if let Some(v) = src.get(segment_modes::KEY).filter(|v|*v!="inherit"){
+            plan=v.as_str().and_then(segment_modes::Plan::parse).ok_or("invalid segment category modes")?;
+        }else if let Some(v)=src.get("skip_categories").and_then(segment_modes::Plan::legacy_value){
+            plan=v;
+        }
+    }
+    plan.write(&mut policy);
     policy["auto_mute_mode"] = json!(mode);
     policy["mute_ads"] = json!(if mode == "normal" { "1" } else { "0" });
     Ok(policy)
@@ -153,6 +167,25 @@ fn synchronize_audio_policy(p: &mut Value, key: &str, value: &str) {
     }
 }
 type State = Arc<Mutex<Value>>;
+/// Atomic policy representation, preserving the downgrade-safe legacy mirror.
+fn synchronize_segment_policy(p:&mut Value,key:&str,value:&str) {
+    if key==segment_modes::KEY {
+        if let Some(plan)=segment_modes::Plan::parse(value){plan.write(p);}
+    }else if key=="skip_categories" {
+        let mut plan=segment_modes::Plan::from_policy(p);
+        if let Some(auto)=segment_modes::Plan::legacy(value){plan.apply_legacy_edit(&auto);plan.write(p);}
+    }
+}
+/// Invalidate pending metadata replies as well as visible rows, even if
+/// policy A -> B -> A happens before the next player tick.
+fn invalidate_segment_policy(s:&mut Value,key:&str){
+    if matches!(key,segment_modes::KEY|"skip_categories"|"skip_sponsorblock"|"minimum_skip_length"){
+        let epoch=s["_segment_policy_epoch"].as_u64().unwrap_or(0).wrapping_add(1);
+        s["_segment_policy_epoch"]=json!(epoch);s["segments"]=json!([]);s["undo_segment_available"]=json!(false);if let Some(o)=s.as_object_mut(){o.remove("_undo_segment_target");}
+        s["segment_fetch_status"]=Value::Null;s["segment_fetch_ms"]=Value::Null;
+    }
+}
+
 struct Device {
     state: State,
     tx: mpsc::SyncSender<Value>,
@@ -204,7 +237,7 @@ fn rpc(devices: &[Device], mut req: Value, server: &mut ipc_v1::Server) -> Resul
         server.trial_mutation().map_err(|_| "upgrade preparation in progress")?
     } else { None };
     if req["method"] == "status" {
-        let snapshots=devices.iter().map(|d|{let mut snapshot=d.state.lock().unwrap().clone();if let Some(o)=snapshot.as_object_mut(){o.remove("_command_ticket");o.remove("_undo_segment_target");}snooze::sanitize_snapshot(&mut snapshot);normalize_connection(&mut snapshot);snapshot}).collect::<Vec<_>>();
+        let snapshots=devices.iter().map(|d|{let mut snapshot=d.state.lock().unwrap().clone();if let Some(o)=snapshot.as_object_mut(){o.remove("_command_ticket");o.remove("_undo_segment_target");o.remove("_segment_policy_epoch");}snooze::sanitize_snapshot(&mut snapshot);normalize_connection(&mut snapshot);snapshot}).collect::<Vec<_>>();
         let mut result=json!({"resources":server.resource_snapshot()});
         result["devices"]=Value::Array(snapshots);
         return Ok(result);
@@ -223,8 +256,10 @@ fn rpc(devices: &[Device], mut req: Value, server: &mut ipc_v1::Server) -> Resul
             let mut p = s["policy_overrides"].clone();
             p[key] = json!(val);
             synchronize_audio_policy(&mut p, key, val);
+            synchronize_segment_policy(&mut p,key,val);
             save(&d.policy, &p)?;
             s["policy_overrides"] = p.clone();
+            invalidate_segment_policy(&mut s,key);
             return Ok(json!({"ok":true,"saved":true,"policies":p}));
         }
         if req["method"] != "control"
@@ -546,6 +581,24 @@ mod api_tests {
         assert_eq!(status["resources"].as_object().unwrap().len(),2);
         assert_eq!(*state.lock().unwrap(),initial);
         Ok(())
+    }
+    #[test]
+    fn category_plan_migrates_atomically_and_invalidates_stale_rows(){
+        let path=PathBuf::from("/nonexistent/sbtv-policy-test-segments");
+        let mut p=policy(&json!({"skip_categories":["sponsor","intro"]}),&json!({}),&path).unwrap();
+        assert_eq!(p["skip_categories"],"sponsor,intro");
+        let mut plan=p[segment_modes::KEY].as_str().unwrap().replace("intro:auto","intro:mark");
+        assert!(valid(segment_modes::KEY,&plan));
+        synchronize_segment_policy(&mut p,segment_modes::KEY,&plan);
+        assert_eq!(p["skip_categories"],"sponsor");
+        let mut state=json!({"policy_overrides":p,"segments":[{"start":10,"end":30}]});
+        invalidate_segment_policy(&mut state,segment_modes::KEY);
+        assert_eq!(state["segments"],json!([]));
+        plan=plan.replace("intro:mark","intro:auto");
+        synchronize_segment_policy(&mut state["policy_overrides"],segment_modes::KEY,&plan);
+        invalidate_segment_policy(&mut state,segment_modes::KEY);
+        assert_eq!(state["_segment_policy_epoch"],2);
+        assert_eq!(state["policy_overrides"]["skip_categories"],"sponsor,intro");
     }
     #[test]
     fn rpc_policy_storage() -> Result<()> {

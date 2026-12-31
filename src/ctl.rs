@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use serde_json::{json, Value};
+mod segment_modes;
 use std::{env, io::{self, Read, Write}, net::Shutdown, os::unix::net::UnixStream, path::{Path, PathBuf}, sync::atomic::{AtomicU32, Ordering}, thread, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 const MAX_REQ: usize = 8192;
 const MAX_RESP: usize = 262144;
@@ -35,6 +36,7 @@ fn typed_policy(k: &str, s: &str) -> Result<Value> { match k {
     "controller_mode" if matches!(s,"standard"|"passive"|"cooperative") => Ok(json!(s)),
     "auto_mute_mode" if matches!(s,"off"|"normal"|"aggressive") => Ok(json!(s)),
     "minimum_skip_length" => Ok(json!(integer(s,0,604800)?)),
+    segment_modes::KEY => segment_modes::Plan::parse(s).map(|p|p.as_typed()).ok_or_else(||invalid("invalid segment category modes")),
     "skip_categories" if s=="none" => Ok(json!("none")),
     "skip_categories" => { let mut cats=Vec::new(); for c in s.split(',') {
         if !matches!(c,"sponsor"|"selfpromo"|"intro"|"outro"|"music_offtopic"|"interaction"|"exclusive_access"|"preview"|"filler"|"hook") || cats.contains(&c) { return Err(invalid("invalid or duplicate category")); } cats.push(c);
