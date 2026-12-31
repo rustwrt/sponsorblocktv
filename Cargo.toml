@@ -2,7 +2,6 @@
 name = "rustwrt-cast-core"
 version = "0.2.0"
 edition = "2021"
-description = "Experimental synchronous Cast V2 / YouTube MDX core for SponsorBlockTV"
 license = "GPL-3.0-or-later"
 
 [[bin]]

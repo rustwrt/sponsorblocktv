@@ -39,7 +39,7 @@ fn typed_policy(k: &str, s: &str) -> Result<Value> { match k {
     "skip_categories" => { let mut cats=Vec::new(); for c in s.split(',') {
         if !matches!(c,"sponsor"|"selfpromo"|"intro"|"outro"|"music_offtopic"|"interaction"|"exclusive_access"|"preview"|"filler"|"hook") || cats.contains(&c) { return Err(invalid("invalid or duplicate category")); } cats.push(c);
     } Ok(json!(cats)) },
-    "statistics"|"auto_play"|"mute_ads"|"skip_ads"|"skip_sponsorblock" => Ok(json!(boolean(s)?)),
+    "statistics"|"auto_play"|"mute_ads"|"skip_ads"|"skip_sponsorblock"|"early_audio_restore" => Ok(json!(boolean(s)?)),
     _ => Err(invalid("invalid policy key or value")),
 } }
 #[derive(Debug)]

@@ -85,7 +85,7 @@ fn valid(k: &str, v: &str) -> bool {
                         )
                     }))
         }
-        "statistics" | "auto_play" | "mute_ads" | "skip_ads" | "skip_sponsorblock" => {
+        "statistics" | "auto_play" | "mute_ads" | "skip_ads" | "skip_sponsorblock" | "early_audio_restore" => {
             matches!(v, "0" | "1")
         }
         "auto_mute_mode" => matches!(v, "off" | "normal" | "aggressive"),
@@ -93,7 +93,7 @@ fn valid(k: &str, v: &str) -> bool {
     }
 }
 fn policy(cfg: &Value, d: &Value, path: &Path) -> Result<Value> {
-    let mut policy = json!({"controller_mode":"cooperative","minimum_skip_length":"1","skip_categories":"sponsor","statistics":"0","skip_ads":"1","mute_ads":"1","auto_mute_mode":"normal","auto_play":"1","skip_sponsorblock":"1"});
+    let mut policy = json!({"controller_mode":"cooperative","minimum_skip_length":"1","skip_categories":"sponsor","statistics":"0","skip_ads":"1","mute_ads":"1","auto_mute_mode":"normal","early_audio_restore":"0","auto_play":"1","skip_sponsorblock":"1"});
     let saved = if path.exists() {
         read(path)?
     } else {

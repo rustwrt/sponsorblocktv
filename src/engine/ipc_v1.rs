@@ -394,7 +394,7 @@ fn policies(s:&Value)->Value {
 }
 fn policy_value(k:&str,v:&Value)->Result<String,ApiError>{
     let value=match k{
-        "statistics"|"auto_play"|"mute_ads"|"skip_ads"|"skip_sponsorblock"=>v.as_bool().map(|b|if b{"1".into()}else{"0".into()}),
+        "statistics"|"auto_play"|"mute_ads"|"skip_ads"|"skip_sponsorblock"|"early_audio_restore"=>v.as_bool().map(|b|if b{"1".into()}else{"0".into()}),
         "minimum_skip_length"=>v.as_u64().map(|n|n.to_string()),
         "controller_mode"|"auto_mute_mode"=>v.as_str().map(str::to_owned),
         "skip_categories"=>if v=="none"{Some("none".into())}else{
@@ -760,6 +760,9 @@ mod tests {
     fn auto_mute_policy_set_syncs_legacy_boolean() {
         assert_eq!(policy_value("auto_mute_mode", &json!("aggressive")).unwrap(), "aggressive");
         assert!(policy_value("auto_mute_mode", &json!("loud")).is_err());
+        assert_eq!(policy_value("early_audio_restore", &json!(true)).unwrap(), "1");
+        assert_eq!(policy_value("early_audio_restore", &json!(false)).unwrap(), "0");
+        assert!(policy_value("early_audio_restore", &json!("1")).is_err());
         let (mut d, _rx) = fixture();
         let path = std::env::temp_dir().join(format!("sbtv-ipc-policy-{}-{}.json", std::process::id(),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));

@@ -694,6 +694,8 @@ pub struct Player {
     // main_at = confirmed main Playing with a valid video id.
     content_at: Option<Instant>,
     main_at: Option<Instant>,
+    // Opt-in early restore requires a recent complete receiver buffering sample.
+    early_at: Option<Instant>,
     restore: Option<Restore>,
     restore_attempts_total: u8,
     volume_seq: u64,
@@ -768,6 +770,7 @@ impl Player {
             playback_at: None,
             content_at: None,
             main_at: None,
+            early_at: None,
             restore: None,
             restore_attempts_total: 0,
             volume_seq: 0,
@@ -956,6 +959,15 @@ impl Player {
     fn main_playing(&self, s: &Value) -> bool {
         self.ad.is_none() && s["playback"] == 1 && video(text(&s["video_id"]))
     }
+    // The buffering report can precede a late ad notification. This is an
+    // opt-in trade-off, not proof that no advertisement is forthcoming.
+    fn early_main(&self, s: &Value) -> bool {
+        matches!(auto_mute_mode(&s["policy_overrides"]), "normal" | "aggressive")
+            && s["policy_overrides"]["early_audio_restore"] == "1"
+            && self.ad.is_none() && s["playback"] == 3
+            && video(text(&s["video_id"]))
+            && self.early_at.is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+    }
     // Event and command traffic still uses the live Lounge channel.
     pub fn signal_timeout(&self, waiting: bool) -> u64 {
         if waiting && self.waiting_for_screen() {
@@ -1061,7 +1073,7 @@ impl Player {
             && !self.audio_suppressed
             && s["connection"] == "connected"
             && s["muted"] == false
-            && !self.main_playing(&s)
+            && !self.main_playing(&s) && !self.early_main(&s)
             && matches!(s["playback"].as_i64(), Some(-1 | 0 | 2 | 3 | 4 | 5))
     }
     pub fn audio_waiting(&self) -> bool {
@@ -1162,6 +1174,7 @@ impl Player {
         self.playback_at = None;
         self.content_at = None;
         self.main_at = None;
+        self.early_at = None;
         // A pending restore never survives a session/epoch change; the
         // bounded owned-mute window may re-create it only from fresh
         // volume + content evidence on the reconnected same screen.
@@ -1326,6 +1339,7 @@ impl Player {
         }
         let ad_code = num(&d["adState"]).unwrap_or(code as f64) as i32;
         if name == "onAdStateChange" && matches!(ad_code, 0 | 1082) || code == 1082 {
+            self.early_at = None;
             self.finish_ad(&mut s, ad_code == 1082 || code == 1082);
             return;
         }
@@ -1335,6 +1349,7 @@ impl Player {
                     && !text(&d["adVideoId"]).is_empty()
                     && num(&d["adCurrentTime"]).is_some()));
         if matches!(name, "adPlaying" | "onAdStateChange") || code == 1081 || embedded {
+            self.early_at = None;
             if name == "onAdStateChange"
                 && self.ad.is_none()
                 && ad_code == -99
@@ -1512,6 +1527,31 @@ impl Player {
                 }
                 if code != -99 {
                     s["playback"] = json!(code)
+                }
+                // Only an explicit same-frame main video identity, valid
+                // position and duration can qualify early restore. Never
+                // extrapolate from previous media, an idle state, a timer,
+                // incomplete state events, or any ad marker.
+                if code != -99 || d["videoId"].is_string() {
+                    let complete_buffer = name == "nowPlaying" && num(&d["state"]) == Some(3.) && receiver_evidence(name, d)
+                        && video(id) && s["video_id"] == id
+                        && matches!(auto_mute_mode(&s["policy_overrides"]), "normal" | "aggressive")
+                        && s["policy_overrides"]["early_audio_restore"] == "1"
+                        && (d["adState"].is_null() || num(&d["adState"]) == Some(0.))
+                        && d["adCurrentTime"].is_null()
+                        && (d["adVideoId"].is_null() || d["adVideoId"] == "") && (d["adId"].is_null() || d["adId"] == "")
+                        && num(&d["currentTime"]).zip(num(&d["duration"]))
+                            .is_some_and(|(pos,dur)| pos.is_finite() && dur.is_finite()
+                                && pos >= 0. && dur > 0. && pos <= dur)
+                    ;
+                    if complete_buffer {
+                        self.early_at = Some(Instant::now());
+                    } else if code != 3 || d["videoId"].is_string()
+                        || !d["adState"].is_null() || !d["adCurrentTime"].is_null()
+                        || !(d["adVideoId"].is_null() || d["adVideoId"] == "") || !(d["adId"].is_null() || d["adId"] == "")
+                    {
+                        self.early_at = None;
+                    }
                 }
                 if matches!(code, 1 | 2) {
                     self.content_at = Some(Instant::now());
@@ -2042,6 +2082,7 @@ impl Player {
             self.mode_seen = mode;
         }
         let main = self.main_playing(&s);
+        let early_main = self.early_main(&s);
         if main && !self.was_main {
             self.audio_suppressed = false;
             self.idle_unmute_rearm_volume = None;
@@ -2095,14 +2136,15 @@ impl Player {
         // flight, and fresh playback + audio evidence. Anonymous
         // onVolumeChanged matching our dispatch is inferred ownership,
         // never authenticated attribution.
-        let aggressive_ok = mode == "aggressive"
-            && self.roster_seen
+        let receiver_audio_ready = self.roster_seen
             && self.screen_present
             && num(&s["controller_count"]) == Some(1.)
             && self.pending_video.is_empty()
             && self.pending.is_none()
             && self.playback_at.is_some_and(|t| t.elapsed() < Duration::from_secs(15))
             && self.volume_at.is_some_and(|t| t.elapsed() < Duration::from_secs(5));
+        let aggressive_ok = mode == "aggressive" && receiver_audio_ready;
+        let early_ready = early_main && receiver_audio_ready;
         if let Some(a) = &mut self.ad {
             Self::ad_snapshot(&mut s, a);
             s["ad_volume_age_ms"] = json!(self.volume_at.map(|t| t.elapsed().as_millis() as u64));
@@ -2245,7 +2287,7 @@ impl Player {
             && !self.owned
             && !self.audio_suppressed
             && s["muted"] == false
-            && !main
+            && !main && !early_main
             && matches!(s["playback"].as_i64(), Some(-1 | 0 | 2 | 3 | 4 | 5))
             && self.aggressive_attempts < 3
         {
@@ -2295,23 +2337,23 @@ impl Player {
                 || self.volume_at.is_some_and(|t| t.elapsed() < Duration::from_secs(5)))
             && match mode {
                 "aggressive" => {
-                    main && fresh_evidence(self.main_at)
+                    ((main && fresh_evidence(self.main_at)) || early_ready)
                         && self.roster_seen
                         && self.screen_present
                         && num(&s["controller_count"]) == Some(1.)
                 }
                 "off" => true,
                 _ => {
-                    matches!(s["playback"].as_i64(), Some(1 | 2))
-                        && fresh_evidence(self.content_at)
+                    (matches!(s["playback"].as_i64(), Some(1 | 2))
+                        && fresh_evidence(self.content_at)) || early_ready
                 }
             };
         if restore_eligible && !self.audio_suppressed {
             if self.restore.is_none() && self.restore_attempts_total < RESTORE_MAX_ATTEMPTS {
                 let since = match mode {
-                    "aggressive" => self.main_at,
+                    "aggressive" => if main { self.main_at } else { self.early_at },
                     "off" => None,
-                    _ => self.content_at,
+                    _ => if early_ready { self.early_at } else { self.content_at },
                 }
                 .unwrap_or_else(Instant::now);
                 self.restore = Some(Restore {
@@ -3458,6 +3500,63 @@ fn aggressive_mutes_idle_and_restores_only_on_main_playing() {
     p.event("onVolumeChanged", &json!({"volume": 42, "muted": false}));
     assert!(!p.owned);
 }
+#[test]
+fn early_audio_restore_is_opt_in_and_requires_complete_buffering_evidence() {
+    for enabled in [false, true] {
+        let mut p = aggressive_tv();
+        if enabled { p.state.lock().unwrap()["policy_overrides"]["early_audio_restore"] = json!("1"); }
+        p.event("nowPlaying", &json!({"state": -1, "videoId": ""}));
+        assert_eq!(p.tick().unwrap().1["muted"], true);
+        p.event("onVolumeChanged", &json!({"volume": 42, "muted": true}));
+        p.event("nowPlaying", &json!({"state": 3, "videoId": "abcdefghijk"}));
+        assert!(p.tick().is_none());
+        p.event("nowPlaying", &json!({"state": 3, "videoId": "abcdefghijk", "currentTime": 0, "duration": 120}));
+        if enabled {
+            assert_eq!(p.tick().unwrap().1["muted"], false);
+            p.event("onVolumeChanged", &json!({"volume": 42, "muted": false}));
+            assert!(p.tick().is_none(), "no remute on same buffering proof");
+        } else {
+            assert!(p.tick().is_none());
+        }
+    }
+}
+
+#[test]
+fn normal_early_audio_restore_only_restores_owned_ad_mute_after_end() {
+    for enabled in [false, true] {
+        let mut p = aggressive_tv();
+        set_mode(&mut p, "normal");
+        if enabled { p.state.lock().unwrap()["policy_overrides"]["early_audio_restore"] = json!("1"); }
+        p.event("nowPlaying", &json!({"state": 3, "videoId": "abcdefghijk", "currentTime": 0, "duration": 120}));
+        assert!(p.tick().is_none(), "Normal never acquires startup mute");
+        p.event("adPlaying", &json!({"adState":1,"adVideoId":"12345678901","isSkipEnabled":false}));
+        assert_eq!(p.tick().unwrap().1["muted"], true);
+        p.event("onVolumeChanged", &json!({"volume":42,"muted":true}));
+        p.event("onAdStateChange", &json!({"adState":0}));
+        p.event("nowPlaying", &json!({"state":3,"videoId":"abcdefghijk","currentTime":0,"duration":120}));
+        if enabled {
+            assert_eq!(p.tick().unwrap().1["muted"], false);
+        } else {
+            assert!(p.tick().is_none(), "Normal default waits for legacy content evidence");
+        }
+    }
+}
+
+#[test]
+fn early_audio_restore_never_overrides_observed_ad_or_incomplete_proof() {
+    let mut p = aggressive_tv();
+    p.state.lock().unwrap()["policy_overrides"]["early_audio_restore"] = json!("1");
+    p.event("nowPlaying", &json!({"state": -1, "videoId": ""}));
+    assert_eq!(p.tick().unwrap().1["muted"], true);
+    p.event("onVolumeChanged", &json!({"volume": 42, "muted": true}));
+    p.event("nowPlaying", &json!({"state": 3, "videoId": "abcdefghijk", "currentTime": 0, "duration": 120, "adState": 1}));
+    assert!(p.tick().is_none());
+    p.event("adPlaying", &json!({"adState": 1,"adVideoId":"abcdefghijk","isSkipEnabled":false}));
+    p.event("nowPlaying", &json!({"state": 3, "videoId": "12345678901", "currentTime": 0, "duration": 120}));
+    assert!(p.in_ad());
+    assert!(p.tick().is_none());
+}
+
 #[test]
 fn aggressive_never_acquires_premuted_or_shared_or_stale() {
     // Pre-muted TV is never acquired.

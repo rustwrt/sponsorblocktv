@@ -1,6 +1,6 @@
 # sponsorblocktv-core
 
-Rust core for SponsorBlockTV on OpenWrt, published from
+Published from
 [`rustwrt/sponsorblocktv-core`](https://github.com/rustwrt/sponsorblocktv-core).
 The OpenWrt backend package keeps the name `sponsorblocktv` (with
 `luci-app-sponsorblocktv` and its i18n packages) in
@@ -12,7 +12,7 @@ Package and binary names are unchanged.
 
 | Binary | Role |
 |---|---|
-| `sponsorblocktv-cast-bridge` | Cast V2 / YouTube MDX bridge: `self-test`, `interfaces`, `discover [path]`, `query host [name]`, `query-lan host`, `probe-lan host uuid path` |
+| `sponsorblocktv-cast-bridge` | Cast V2 / MDX bridge: `self-test`, `interfaces`, `discover [path]`, `query host [name]`, `query-lan host`, `probe-lan host uuid path` |
 | `sponsorblocktv-engine` | Lounge playback and ad handling daemon |
 | `sponsorblocktvctl` | Local API v1 CLI (`--json core-info`, `health`, `status`, `devices`, `policy`, `playback`, `watch`, `debug events start|read|stop ID`) |
 

@@ -209,7 +209,7 @@ impl Session {
                 }
             }
             if m.channel == CONNECTION && m.from == app && b.get("type").and_then(Value::as_str) == Some("CLOSE") {
-                return Err(invalid("YouTube virtual channel closed").into());
+                return Err(invalid("Playback virtual channel closed").into());
             }
         }
     }

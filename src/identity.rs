@@ -31,6 +31,7 @@ pub fn info(binary: &str, capabilities: &[&str]) -> Value {
         "ipc_protocols":if binary=="sponsorblocktv-cast-bridge"{json!([])}else if binary=="sponsorblocktvctl"{json!([1])}else{json!([0,1])},
         "capabilities":capabilities,
         "auto_mute_modes":if engine_side{json!(AUTO_MUTE_MODES)}else{json!([])},
+        "early_audio_restore":engine_side,
         "debug_events":if engine_side{json!({
             "methods":["debug.events.start","debug.events.read","debug.events.stop"],
             "transport":"unix-same-uid",
