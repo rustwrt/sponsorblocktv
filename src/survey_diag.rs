@@ -8,6 +8,8 @@ use openssl::{hash::MessageDigest,pkey::PKey,sign::Signer};
 use serde_json::{json,Value};
 use std::{collections::VecDeque,time::{Duration,Instant}};
 const LIMIT:usize=32;
+// Manual events keep their original ordinal and shared capture budget.
+const MANUAL_LIMIT:usize=32;
 const MAX_EVENTS:u16=256;
 const WINDOW:Duration=Duration::from_secs(60);
 // The non-playback names are hypotheses only, not confirmed Lounge events.
@@ -32,7 +34,9 @@ fn safe_value(event:&str,field:&str,v:&Value)->Option<Value>{
         _=>None
     }
 }
+#[derive(Clone)]
 struct Field{name:&'static str,kind:&'static str,value:Option<Value>}
+#[derive(Clone)]
 struct Entry{ordinal:u16,event:String,elapsed_ms:u64,fields:Vec<Field>,source:&'static str,confirmed:Option<bool>,inventory:Option<Value>}
 const PHASES:&[&str]=&["attempt_started","auth_started","auth_accepted","availability_started","availability_confirmed","availability_not_confirmed","bind_started","bind_accepted","reader_opened","reader_confirmed","reader_closed","handshake_received","session_received","receiver_disconnected","retry_scheduled"];
 const REASONS:&[&str]=&["offline","auth_error","network_error"];
@@ -80,9 +84,9 @@ impl<'de> serde::Deserialize<'de> for Unique {
     }
 }
 #[derive(Default)]
-pub struct Diagnostic{until:Option<Instant>,last:Option<Instant>,key:[u8;32],count:u16,ring:VecDeque<Entry>,last_inventory:Option<Value>,inventory_count:u8,last_telemetry:Option<Value>}
+pub struct Diagnostic{until:Option<Instant>,last:Option<Instant>,key:[u8;32],count:u16,ring:VecDeque<Entry>,manual_ring:VecDeque<Entry>,last_inventory:Option<Value>,inventory_count:u8,last_telemetry:Option<Value>}
 impl Diagnostic {
-    pub fn stop(&mut self){self.until=None;self.last=None;self.key.fill(0);self.count=0;self.ring.clear();self.last_inventory=None;self.inventory_count=0;self.last_telemetry=None;}
+    pub fn stop(&mut self){self.until=None;self.last=None;self.key.fill(0);self.count=0;self.ring.clear();self.manual_ring=VecDeque::new();self.last_inventory=None;self.inventory_count=0;self.last_telemetry=None;}
     pub fn start(&mut self,now:Instant)->Result<(),Box<dyn std::error::Error>>{
         self.stop();
         let until=now.checked_add(WINDOW).ok_or("capture monotonic deadline overflow")?;
@@ -103,8 +107,13 @@ impl Diagnostic {
         if !self.valid(now)||self.count>=MAX_EVENTS{return;}
         self.count+=1;
         let elapsed_ms=self.until.and_then(|end|end.checked_sub(WINDOW)).and_then(|start|now.checked_duration_since(start)).map(|t|t.as_millis().min(60_000) as u64).unwrap_or(0);
+        let entry=Entry{ordinal:self.count,event,elapsed_ms,fields,source,confirmed,inventory};
+        if entry.event=="manual_control" && entry.source=="internal" {
+            if self.manual_ring.len()==MANUAL_LIMIT{self.manual_ring.pop_front();}
+            self.manual_ring.push_back(entry.clone());
+        }
         if self.ring.len()==LIMIT{self.ring.pop_front();}
-        self.ring.push_back(Entry{ordinal:self.count,event,elapsed_ms,fields,source,confirmed,inventory});
+        self.ring.push_back(entry);
     }
     pub fn observe(&mut self,name:&str,payload:&Value,now:Instant){self.observe_receiver(name,payload,None,now);}
     fn observe_receiver(&mut self,name:&str,payload:&Value,confirmed:Option<bool>,now:Instant){
@@ -215,7 +224,10 @@ impl Diagnostic {
     }
     pub fn snapshot(&mut self,now:Instant)->Value{
         let active=self.valid(now)&&self.count<MAX_EVENTS;
-        json!({"active":active,"records":self.ring.iter().map(|e|json!({"ordinal":e.ordinal,"event":e.event,"elapsed_ms":e.elapsed_ms,"source":e.source,"stream_confirmed":e.confirmed,"inventory":e.inventory,"fields":e.fields.iter().map(|f|{let mut out=json!({"name":f.name,"type":f.kind});if let Some(v)=&f.value{out["value"]=v.clone();}out}).collect::<Vec<_>>() })).collect::<Vec<_>>()})
+        let encode=|e:&Entry|json!({"ordinal":e.ordinal,"event":e.event,"elapsed_ms":e.elapsed_ms,"source":e.source,"stream_confirmed":e.confirmed,"inventory":e.inventory,"fields":e.fields.iter().map(|f|{let mut out=json!({"name":f.name,"type":f.kind});if let Some(v)=&f.value{out["value"]=v.clone();}out}).collect::<Vec<_>>() });
+        let mut result=json!({"active":active,"records":self.ring.iter().map(&encode).collect::<Vec<_>>()});
+        if !self.manual_ring.is_empty(){result["manual_records"]=Value::Array(self.manual_ring.iter().map(&encode).collect());}
+        result
     }
 }
 #[cfg(test)] mod tests {
@@ -345,6 +357,23 @@ mod runtime {
             assert_eq!(rows[0]["fields"].as_array().unwrap().len(),2);assert_eq!(rows[1]["fields"][2]["value"],435);
             assert_eq!(rows[2]["fields"][1]["value"],"confirmation_timeout");assert!(!snap.to_string().contains("PRIVATE"));
             d.stop();d.manual_control("mute","requested",None,None,t+Duration::from_secs(9));assert_eq!(d.snapshot(t+Duration::from_secs(9))["records"],json!([]));
+        }
+        #[test] fn manual_retention_survives_receiver_flood_without_extra_ordinals(){
+            let t=Instant::now();let mut d=Diagnostic::default();d.start(t).unwrap();
+            let phases=["requested","accepted","dispatch_ready","receiver_confirmed"];
+            for action in ["pause","play"]{
+                for phase in phases{d.manual_control(action,phase,Some("PRIVATE-TICKET"),Some(1373),t);}
+                for i in 0..40{d.observe("nowPlaying",&json!({"state":1,"currentTime":i,"videoId":"PRIVATE-MEDIA"}),t);}
+            }
+            let snap=d.snapshot(t);let all=snap["records"].as_array().unwrap();let manual=snap["manual_records"].as_array().unwrap();
+            assert_eq!(all.len(),32);assert!(all.iter().all(|r|r["event"]!="manual_control"));assert_eq!(manual.len(),8);assert_eq!(d.count,88);
+            for (i,row) in manual.iter().enumerate(){assert_eq!(row["fields"][0]["value"],if i<4{"pause"}else{"play"});assert_eq!(row["fields"][1]["value"],phases[i%4]);assert_eq!(row["ordinal"].as_u64(),Some((if i<4{i+1}else{i+41}) as u64));}
+            assert!(!snap.to_string().contains("PRIVATE"));assert!(serde_json::to_vec(&snap).unwrap().len()<262_144);
+            d.stop();assert_eq!(d.snapshot(t),json!({"active":false,"records":[]}));assert_eq!(d.manual_ring.capacity(),0);
+            d.start(t).unwrap();for _ in 0..MAX_EVENTS {d.manual_control("pause","requested",None,None,t);}
+            d.manual_control("play","requested",None,None,t);let capped=d.snapshot(t);let manual=capped["manual_records"].as_array().unwrap();
+            assert_eq!(d.count,MAX_EVENTS);assert_eq!(manual.len(),MANUAL_LIMIT);assert_eq!(manual[0]["ordinal"],225);assert_eq!(manual[31]["ordinal"],256);
+            assert_eq!(capped["active"],false);assert_eq!(d.snapshot(t+WINDOW),json!({"active":false,"records":[]}));assert_eq!(d.manual_ring.capacity(),0);
         }
         #[test] fn runtime_expiry_without_reads(){
             let h=Handle::default();let reader=ReaderEpoch::begin(h.clone()).unwrap();reader.confirm();h.lock().unwrap().start().unwrap();
