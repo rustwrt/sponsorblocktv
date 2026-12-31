@@ -153,7 +153,7 @@ impl Diagnostic {
         if !self.valid(now)||self.count>=MAX_EVENTS{return}
         const BOOLS:&[&str]=&["ad_active","ad_can_skip","ad_skip_pending","auto_seek_pending","command_pending","mute_known"];
         const TIMES:&[&str]=&["auto_mute_confirm_ms","ad_dispatch_ms","ad_mute_ms","ad_restore_ms","ad_skip_dispatch_ms","ad_skip_confirm_ms","seek_confirm_ms","command_confirm_ms","segment_fetch_ms"];
-        const MUTE_REASONS:&[&str]=&["eligible","dispatched","confirmed","pre_muted","mode_off","passive","shared_controller","manual","suppressed","unknown_volume","stale_volume","roster_missing","screen_missing","controller_count","navigation_pending","command_pending","stale_playback","throttle","attempts_exhausted","skip_pending","transport_failed"];
+        const MUTE_REASONS:&[&str]=&["eligible","dispatched","confirmed","pre_muted","mode_off","snoozed","passive","shared_controller","manual","suppressed","unknown_volume","stale_volume","roster_missing","screen_missing","controller_count","navigation_pending","command_pending","stale_playback","throttle","attempts_exhausted","skip_pending","transport_failed"];
         let mut current=serde_json::Map::new();
         for &k in BOOLS{current.insert(k.into(),json!(state[k].as_bool()));}
         current.insert("muted".into(),json!(if state["mute_known"]==true{state["muted"].as_bool()}else{None}));

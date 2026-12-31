@@ -15,6 +15,7 @@ mod lounge;
 mod net;
 mod player;
 mod statistics;
+mod snooze;
 use net::Result;
 use serde_json::{json, Value};
 use std::{
@@ -202,7 +203,7 @@ fn rpc(devices: &[Device], mut req: Value, server: &mut ipc_v1::Server) -> Resul
         server.trial_mutation().map_err(|_| "upgrade preparation in progress")?
     } else { None };
     if req["method"] == "status" {
-        let snapshots=devices.iter().map(|d|{let mut snapshot=d.state.lock().unwrap().clone();if let Some(o)=snapshot.as_object_mut(){o.remove("_command_ticket");}normalize_connection(&mut snapshot);snapshot}).collect::<Vec<_>>();
+        let snapshots=devices.iter().map(|d|{let mut snapshot=d.state.lock().unwrap().clone();if let Some(o)=snapshot.as_object_mut(){o.remove("_command_ticket");}snooze::sanitize_snapshot(&mut snapshot);normalize_connection(&mut snapshot);snapshot}).collect::<Vec<_>>();
         let mut result=json!({"resources":server.resource_snapshot()});
         result["devices"]=Value::Array(snapshots);
         return Ok(result);
@@ -537,7 +538,7 @@ mod api_tests {
         let (tx,_rx)=mpsc::sync_channel(1);
         let initial=json!({"id":"test","connection":"reconnecting","connection_reason":"network_error","queue":[{"id":"fixture","title":"Fixture"}],"segments":[{"start":1,"end":2}],"policy_overrides":{"skip_ads":"1"},"_command_ticket":"private"});
         let state=Arc::new(Mutex::new(initial.clone()));
-        let expected={let mut v=initial.clone();v.as_object_mut().unwrap().remove("_command_ticket");normalize_connection(&mut v);v};
+        let expected={let mut v=initial.clone();v.as_object_mut().unwrap().remove("_command_ticket");snooze::sanitize_snapshot(&mut v);normalize_connection(&mut v);v};
         let devices=[Device{state:state.clone(),tx,policy:PathBuf::new()}];
         let status=request(&devices,json!({"method":"status"}))?;
         assert_eq!(status["devices"],json!([expected]));

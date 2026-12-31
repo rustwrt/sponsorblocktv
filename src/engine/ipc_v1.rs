@@ -199,7 +199,7 @@ impl Server {
             return if old.method==method && old.params==req["params"] {old.response.clone()}
                 else {reply(&id,Err(ApiError::new("CONFLICT","Request id already used",false)))};
         }
-        let mutation=matches!(method,"policy.set"|"playback.control"|"debug.events.start"|"debug.events.stop");
+        let mutation=matches!(method,"policy.set"|"playback.control"|"debug.events.start"|"debug.events.stop"|"snooze.set");
         if method=="playback.control"{self.debug_manual_admission(params,"requested",None);}
         if mutation && self.replay.len()>=MAX_HISTORY {
             if method=="playback.control"{self.debug_manual_admission(params,"rejected",Some("RESOURCE_LIMIT"));}
@@ -279,6 +279,15 @@ impl Server {
                 s["policy_overrides"]=next;
                 Ok(json!({"saved":true,"policies":policies(&s)}))
             }
+            "snooze.set"=>{
+                keys(p,&["id","mode"])?;
+                let mode=p.get("mode").and_then(Value::as_str).ok_or_else(ApiError::invalid)?;
+                let state=super::snooze::set(&mut s,mode).map_err(|e|match e{
+                    super::snooze::Error::InvalidMode=>ApiError::invalid(),
+                    super::snooze::Error::VideoUnavailable=>ApiError::new("CONFLICT","Confirmed current video unavailable",false),
+                })?;
+                Ok(json!({"snooze":state}))
+            }
             "playback.control"=>{
                 if !p.contains_key("action")||p.keys().any(|k|!["id","action","value","text"].contains(&k.as_str())){return Err(ApiError::invalid())}
                 let action=p["action"].as_str().filter(|a|safe_id(a,32)).ok_or_else(ApiError::invalid)?;
@@ -316,6 +325,7 @@ impl Server {
     fn snapshot(&self,s:&Value)->Value {
         let mut out=public_snapshot_fields(s);
         out.insert("policy_overrides".into(),policies(s));
+        out.insert("snooze".into(),super::snooze::status(s));
         for key in ["segment_stats","lifetime_stats"]{
             if let Some(v)=s.get(key){
                 if v.is_null(){out.insert(key.into(),Value::Null);}else{
@@ -415,6 +425,17 @@ mod tests {
         (d,rx)
     }
     fn request(id:&str,method:&str,params:Value)->Value{json!({"v":1,"id":id,"method":method,"params":params})}
+    #[test]
+    fn snooze_is_ephemeral_replay_safe_and_manual_control_remains_available(){
+        let(d,rx)=fixture();let devices=[d];let mut srv=Server::with_epoch("epoch".into());
+        let req=request("s1","snooze.set",json!({"id":"dev","mode":"15m"}));
+        let first=srv.dispatch(&devices,req.clone());assert_eq!(first["result"]["snooze"]["active"],true);assert_eq!(first,srv.dispatch(&devices,req));
+        assert!(rx.try_recv().is_err());assert_eq!(devices[0].state.lock().unwrap()["policy_overrides"]["skip_ads"],"1");
+        assert_eq!(srv.dispatch(&devices,request("s2","snooze.set",json!({"id":"dev","mode":"video"})))["error"]["code"],"CONFLICT");
+        let snap=srv.dispatch(&devices,request("s3","status",json!({})));assert_eq!(snap["result"]["devices"][0]["snooze"]["mode"],"15m");assert!(!snap.to_string().contains("_automation_snooze"));
+        assert_eq!(srv.dispatch(&devices,request("s4","playback.control",json!({"id":"dev","action":"next"})))["ok"],true);assert_eq!(rx.try_recv().unwrap()["action"],"next");
+        assert_eq!(srv.dispatch(&devices,request("s5","snooze.set",json!({"id":"dev","mode":"off"})))["result"]["snooze"]["active"],false);
+    }
     #[test]
     fn manual_admission_is_capture_only_and_replay_safe(){
         let(d,_rx)=fixture();let devices=[d];let mut srv=Server::with_epoch("epoch".into());

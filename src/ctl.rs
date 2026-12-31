@@ -70,6 +70,7 @@ fn parse(args: &[&str]) -> Result<Command> { Ok(match args {
     ["devices","show",id] => Command::Rpc("device.show", json!({"id":arg_id(id)?})),
     ["policy","get",id] => Command::Rpc("policy.get", json!({"id":arg_id(id)?})),
     ["policy","set",id,key,value] => Command::Rpc("policy.set",json!({"id":arg_id(id)?,"key":key,"value":typed_policy(key,value)?})),
+    ["snooze",id,mode] if matches!(*mode,"off"|"15m"|"1h"|"video") => Command::Rpc("snooze.set",json!({"id":arg_id(id)?,"mode":mode})),
     ["playback",id,tail @ ..] => return playback(id,tail),
     ["command","status",id,cmd] => Command::Rpc("command.status",json!({"id":arg_id(id)?,"command_id":arg_id(cmd)?})),
     ["debug","events","start",id] => Command::Rpc("debug.events.start",json!({"id":arg_id(id)?})),
@@ -111,7 +112,7 @@ fn call(path:&Path, method:&str, params:Value)->Result<Value>{
     if !rustwrt_cast_core::ipc_peer::same_uid(&s){return Err(fail("PERMISSION_DENIED","Untrusted engine peer"));}
     exchange(s,method,params)
 }
-const HELP:&str="sponsorblocktvctl [--json] [--socket PATH] COMMAND\n  version | core-info | health | status | watch [COUNT]\n  devices list | devices show ID\n  policy get ID | policy set ID KEY VALUE\n  playback ID play|pause|next|previous|back10|forward10|skip_ad\n  playback ID volume N|mute BOOL|seek SECONDS|skip_segment N|dpad KEY\n  playback ID play_video|queue_add|queue_next|queue_remove VIDEO_ID\n  playback ID queue_move VIDEO_ID up|down\n  command status ID COMMAND_ID\n  debug events start|read|stop ID (60s, 256 events, last 32 sanitized; same-UID Unix IPC, no token)\n  policy set ID auto_mute_mode off|normal|aggressive (mute_ads 1=normal 0=off)\n  connection is exactly connected|disconnected; connection_reason (null|offline|auth_error|network_error), retry_count and retry_in_ms are separate fields\n  scan/pair/config/stats/service and device mutations not supported in API v1.\n  watch polls every 2 seconds; --json requires finite COUNT 1..10.\n  Playback acceptance does not confirm execution; check command status.\n";
+const HELP:&str="sponsorblocktvctl [--json] [--socket PATH] COMMAND\n  version | core-info | health | status | watch [COUNT]\n  devices list | devices show ID\n  policy get ID | policy set ID KEY VALUE\n  snooze ID off|15m|1h|video\n  playback ID play|pause|next|previous|back10|forward10|skip_ad\n  playback ID volume N|mute BOOL|seek SECONDS|skip_segment N|dpad KEY\n  playback ID play_video|queue_add|queue_next|queue_remove VIDEO_ID\n  playback ID queue_move VIDEO_ID up|down\n  command status ID COMMAND_ID\n  debug events start|read|stop ID (60s, 256 events, last 32 sanitized; same-UID Unix IPC, no token)\n  policy set ID auto_mute_mode off|normal|aggressive (mute_ads 1=normal 0=off)\n  connection is exactly connected|disconnected; connection_reason (null|offline|auth_error|network_error), retry_count and retry_in_ms are separate fields\n  scan/pair/config/stats/service and device mutations not supported in API v1.\n  watch polls every 2 seconds; --json requires finite COUNT 1..10.\n  Playback acceptance does not confirm execution; check command status.\n";
 fn local_success(result:Value)->Value{json!({"v":1,"id":null,"ok":true,"result":result})}
 fn execute(path:&Path,cmd:Command,machine:bool)->Result<Value>{match cmd{
     Command::Help=>Ok(local_success(json!({"help":HELP}))),

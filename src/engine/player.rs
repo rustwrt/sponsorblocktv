@@ -2061,11 +2061,12 @@ impl Player {
         self.refresh_statistics();
         let state = self.state.clone();
         let mut s = state.lock().unwrap();
+        let snoozed=crate::snooze::active(&mut s);
         if s["connection"] != "connected" {
             return None;
         }
         let p = &s["policy_overrides"];
-        let skip_ads = p["skip_ads"] == "1";
+        let skip_ads = !snoozed && p["skip_ads"] == "1";
         let mode = auto_mute_mode(p);
         if self.mode_seen != mode {
             // An explicit mode change ends manual suppression; an
@@ -2093,7 +2094,7 @@ impl Player {
         }
         self.was_main = main;
         let p_audio = p["controller_mode"] != "passive";
-        let enabled = p_audio && s["command_pending"] != true;
+        let enabled = !snoozed && p_audio && s["command_pending"] != true;
         let shared =
             p["controller_mode"] == "cooperative" && num(&s["controller_count"]).unwrap_or(0.) > 1.;
         let fresh = self.sample.elapsed().as_secs() < 15;
@@ -2124,7 +2125,7 @@ impl Player {
                     text(&s["command_action"]),
                     "previous" | "next" | "play_video"
                 ));
-        let can_mute = audio_allowed
+        let can_mute = !snoozed && audio_allowed
             && !shared
             && s["mute_known"] == true
             && num(&s["volume"]).is_some_and(|v| (0. ..=100.).contains(&v))
@@ -2171,6 +2172,8 @@ impl Player {
             // starvation and transport failure in a live snapshot.
             let block_reason = if s["muted"] == true {
                 if self.owned { "confirmed" } else { "pre_muted" }
+            } else if snoozed {
+                "snoozed"
             } else if mode == "off" {
                 "mode_off"
             } else if !p_audio {
@@ -4108,6 +4111,23 @@ fn p0_volume_only_event_does_not_refresh_mute_freshness() {
     assert_eq!(p.tick().expect("complete sample unblocks").1["muted"], true);
 }
 
+#[test]
+fn snooze_blocks_new_ad_actions_but_not_owned_audio_restore(){
+    let mut p=aggressive_tv();
+    p.event("nowPlaying",&json!({"state":1,"videoId":"abcdefghijk","currentTime":1}));
+    crate::snooze::set(&mut p.state.lock().unwrap(),"15m").unwrap();
+    p.event("adPlaying",&json!({"adState":1,"isSkipEnabled":true}));
+    assert!(p.tick().is_none());assert!(!p.owned);
+    assert_eq!(p.state.lock().unwrap()["ad_mute_reason"],"snoozed");
+    let mut p=owned_ad_muted();
+    crate::snooze::set(&mut p.state.lock().unwrap(),"1h").unwrap();
+    p.event("onAdStateChange",&json!({"adState":0}));
+    p.event("nowPlaying",&json!({"state":1,"videoId":"abcdefghijk","currentTime":3}));
+    assert_eq!(p.tick().unwrap().1,json!({"volume":40,"muted":false}));
+    p.event("onVolumeChanged",&json!({"volume":40,"muted":false}));
+    assert!(!p.owned);
+    assert!(crate::snooze::status(&p.state.lock().unwrap())["active"]==true);
+}
 #[test]
 fn p0_ad_mute_reason_distinguishes_guard_queue_and_transport() {
     // Pre-muted guard.
