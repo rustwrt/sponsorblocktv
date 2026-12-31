@@ -17,6 +17,7 @@ mod player;
 mod statistics;
 mod snooze;
 mod segment_undo;
+mod current_channel;
 #[path="../segment_modes.rs"]
 mod segment_modes;
 use net::Result;
@@ -237,7 +238,7 @@ fn rpc(devices: &[Device], mut req: Value, server: &mut ipc_v1::Server) -> Resul
         server.trial_mutation().map_err(|_| "upgrade preparation in progress")?
     } else { None };
     if req["method"] == "status" {
-        let snapshots=devices.iter().map(|d|{let mut snapshot=d.state.lock().unwrap().clone();if let Some(o)=snapshot.as_object_mut(){o.remove("_command_ticket");o.remove("_undo_segment_target");o.remove("_segment_policy_epoch");}snooze::sanitize_snapshot(&mut snapshot);normalize_connection(&mut snapshot);snapshot}).collect::<Vec<_>>();
+        let snapshots=devices.iter().map(|d|{let mut snapshot=d.state.lock().unwrap().clone();if let Some(o)=snapshot.as_object_mut(){o.remove("_command_ticket");o.remove("_undo_segment_target");o.remove("_segment_policy_epoch");}snooze::sanitize_snapshot(&mut snapshot);current_channel::sanitize_snapshot(&mut snapshot);normalize_connection(&mut snapshot);snapshot}).collect::<Vec<_>>();
         let mut result=json!({"resources":server.resource_snapshot()});
         result["devices"]=Value::Array(snapshots);
         return Ok(result);

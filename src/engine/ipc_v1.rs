@@ -266,6 +266,11 @@ impl Server {
         self.observe(&s);
         match method {
             "device.show"=>{keys(p,&["id"])?;Ok(json!({"device":self.snapshot(&s)}))}
+            "channel.source"=>{
+                keys(p,&["id"])?;
+                super::current_channel::source(&s,&self.epoch)
+                    .ok_or_else(||ApiError::new("CONFLICT","Confirmed current video unavailable",false))
+            }
             "policy.get"=>{keys(p,&["id"])?;Ok(json!({"policies":policies(&s)}))}
             "policy.set"=>{
                 keys(p,&["id","key","value"])?;
@@ -328,6 +333,7 @@ impl Server {
         let mut out=public_snapshot_fields(s);
         out.insert("policy_overrides".into(),policies(s));
         out.insert("snooze".into(),super::snooze::status(s));
+        out.insert("current_channel_ready".into(),json!(super::current_channel::ready(s)));
         for key in ["segment_stats","lifetime_stats"]{
             if let Some(v)=s.get(key){
                 if v.is_null(){out.insert(key.into(),Value::Null);}else{
@@ -428,6 +434,18 @@ mod tests {
         (d,rx)
     }
     fn request(id:&str,method:&str,params:Value)->Value{json!({"v":1,"id":id,"method":method,"params":params})}
+    #[test]
+    fn current_channel_is_local_read_only_and_generation_bound(){
+        let(d,rx)=fixture();let devices=[d];let mut srv=Server::with_epoch("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into());
+        {let mut s=devices[0].state.lock().unwrap();s["video_id"]=json!("video123456");s["playback"]=json!(1);s["ad_active"]=json!(false);s["position_known"]=json!(true);
+         crate::current_channel::invalidate(&mut s);crate::current_channel::confirm(&mut s);}
+        let result=srv.dispatch(&devices,request("c1","channel.source",json!({"id":"dev"})));
+        assert_eq!(result["result"]["video_id"],"video123456");assert_eq!(result["result"]["context"],"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1");
+        assert_eq!(srv.dispatch(&devices,request("c2","channel.source",json!({"id":"dev","video_id":"other123456"})))["error"]["code"],"INVALID_ARGUMENT");
+        let snap=srv.dispatch(&devices,request("c3","status",json!({})));assert_eq!(snap["result"]["devices"][0]["current_channel_ready"],true);assert!(!snap.to_string().contains("_current_channel"));
+        {let mut s=devices[0].state.lock().unwrap();crate::current_channel::invalidate(&mut s);}
+        assert_eq!(srv.dispatch(&devices,request("c4","channel.source",json!({"id":"dev"})))["error"]["code"],"CONFLICT");assert!(rx.try_recv().is_err());
+    }
     #[test]
     fn snooze_is_ephemeral_replay_safe_and_manual_control_remains_available(){
         let(d,rx)=fixture();let devices=[d];let mut srv=Server::with_epoch("epoch".into());

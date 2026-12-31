@@ -1120,6 +1120,7 @@ impl Player {
         self.invalidate_command_timing();
         let mut s = self.state.lock().unwrap();
         Self::clear_receiver_name(&mut s);
+        super::current_channel::invalidate(&mut s);
         s["connection"] = json!("disconnected");
         s["connection_reason"] = json!(reason);
     }
@@ -1133,6 +1134,7 @@ impl Player {
         self.receiver_name = None;
         let mut s = self.state.lock().unwrap();
         Self::clear_receiver_name(&mut s);
+        super::current_channel::invalidate(&mut s);
         s["connection"] = json!("disconnected");
         s["connection_reason"] = json!(reason);
         s["retry_count"] = json!(count);
@@ -1200,6 +1202,7 @@ impl Player {
         }
         let mut s = self.state.lock().unwrap();
         Self::clear_receiver_name(&mut s);
+        super::current_channel::invalidate(&mut s);
         let reset_action=if s["command_pending"] == true {
             s["command_status"] = json!("failed");
             s["command_action"].as_str().and_then(rustwrt_cast_core::survey_diag::manual_action)
@@ -1361,6 +1364,7 @@ impl Player {
                 .as_ref()
                 .is_none_or(|a| !aid.is_empty() && !a.id.is_empty() && a.id != aid)
             {
+                super::current_channel::invalidate(&mut s);
                 // A new ad epoch cancels any pending restore; the
                 // owned mute itself is re-evaluated for this ad.
                 self.restore = None;
@@ -1476,6 +1480,7 @@ impl Player {
                     self.nav = json!({});
                 }
                 if d["videoId"].is_string() && s["video_id"] != id {
+                    super::current_channel::invalidate(&mut s);
                     self.undo.invalidate();s["undo_segment_available"]=json!(false);if let Some(o)=s.as_object_mut(){o.remove("_undo_segment_target");}
                     s["video_id"] = json!(id);
                     s["title"] = json!("");
@@ -1520,6 +1525,12 @@ impl Player {
                 }
                 if code != -99 {
                     s["playback"] = json!(code)
+                }
+                // Current-channel proof must be tied to an explicit, positive
+                // non-ad receiver frame, not title/author or position alone.
+                if matches!(code,1|2)&&receiver_evidence(name,d)&&video(id)&&s["video_id"]==id&&
+                    num(&d["currentTime"]).is_some_and(|v|v.is_finite()&&v>=0.)&&s["ad_active"]==false {
+                    super::current_channel::confirm(&mut s);
                 }
                 // Only an explicit same-frame main video identity, valid
                 // position and duration can qualify early restore. Never
@@ -2122,6 +2133,7 @@ impl Player {
             p["controller_mode"] == "cooperative" && num(&s["controller_count"]).unwrap_or(0.) > 1.;
         let fresh = self.sample.elapsed().as_secs() < 15;
         if !fresh {
+            if s["position_known"]==true{super::current_channel::invalidate(&mut s);}
             s["position_known"] = json!(false)
         }
         let pos = self.pos
