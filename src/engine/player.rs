@@ -698,6 +698,7 @@ pub struct Player {
     early_at: Option<Instant>,
     restore: Option<Restore>,
     restore_attempts_total: u8,
+    restore_guard_trace: &'static str,
     volume_seq: u64,
     last_mute_at: Option<Instant>,
     restore_until: Option<Instant>,
@@ -773,6 +774,7 @@ impl Player {
             early_at: None,
             restore: None,
             restore_attempts_total: 0,
+            restore_guard_trace: "ready",
             volume_seq: 0,
             last_mute_at: None,
             restore_until: None,
@@ -946,6 +948,17 @@ impl Player {
     fn debug_manual(&self,action:Option<&str>,phase:&str,reason:Option<&str>,duration:Option<u64>){
         if let Some(action)=action.and_then(rustwrt_cast_core::survey_diag::manual_action){
             if let Ok(mut c)=self.debug.lock(){c.manual_control(action,phase,reason,duration);}
+        }
+    }
+    // Only the active developer capture sees this; no extra probe and
+    // no locking the player state while holding the diagnostic lock.
+    pub(super) fn debug_audio_guard(&self, gate:Option<&'static str>){
+        if !self.owned && self.restore.is_none() && self.unmute_sent.is_none(){return;}
+        if let Ok(mut c)=self.debug.lock(){
+            if !c.active(){return;}
+            let age=|t:Option<Instant>|t.map(|t|t.elapsed().as_millis().min(60_001) as u64);
+            let fresh=self.restore.as_ref().is_some_and(|r| self.volume_seq>r.volume_seq_at_send);
+            c.audio_guard(gate.unwrap_or(self.restore_guard_trace),self.restore_attempts_total,fresh,age(self.playback_at),age(self.volume_at),age(self.main_at));
         }
     }
     pub(super) fn debug_snapshot(&self){
@@ -2053,6 +2066,7 @@ impl Player {
         }
     }
     pub fn select_action(&mut self, urgent_only: bool) -> Option<(String, Value)> {
+        self.restore_guard_trace = "playback_or_roster_not_ready";
         self.expire_restore();
         if self.pending.is_some() {
             self.confirm("", &Value::Null)
@@ -2348,6 +2362,19 @@ impl Player {
                         && fresh_evidence(self.content_at)) || early_ready
                 }
             };
+        // This is an observational label only; restore_eligible and the
+        // actual retry decisions remain authoritative and unchanged.
+        self.restore_guard_trace = if !audio_allowed { "controller_or_command_blocked" }
+            else if shared { "shared_controller" }
+            else if self.audio_suppressed { "suppressed" }
+            else if s["mute_known"] != true || s["muted"] != true
+                || !num(&s["volume"]).is_some_and(|v| (0. ..=100.).contains(&v)) { "unknown_or_unmuted" }
+            else if self.restore_until.is_some() && self.volume_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) { "stale_volume" }
+            else if !restore_eligible { "playback_or_roster_not_ready" }
+            else if self.restore_attempts_total >= RESTORE_MAX_ATTEMPTS { "attempts_exhausted" }
+            else if self.restore.as_ref().is_some_and(|r|r.attempts>0 && self.volume_seq<=r.volume_seq_at_send) { "awaiting_fresh_volume" }
+            else if self.restore.as_ref().is_some_and(|r|r.last_sent.is_some_and(|t|t.elapsed()<restore_retry_delay(r.attempts))) { "retry_backoff" }
+            else { "ready" };
         if restore_eligible && !self.audio_suppressed {
             if self.restore.is_none() && self.restore_attempts_total < RESTORE_MAX_ATTEMPTS {
                 let since = match mode {
@@ -2391,6 +2418,7 @@ impl Player {
                         r.last_sent = Some(Instant::now());
                         r.volume_seq_at_send = self.volume_seq;
                         self.restore_attempts_total += 1;
+                        self.restore_guard_trace = "dispatch_restore";
                         self.mute_at = Some(Instant::now());
                         self.invalidate_mute_credit();
                         self.unmute_sent.get_or_insert_with(Instant::now);

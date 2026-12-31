@@ -84,9 +84,9 @@ impl<'de> serde::Deserialize<'de> for Unique {
     }
 }
 #[derive(Default)]
-pub struct Diagnostic{until:Option<Instant>,last:Option<Instant>,key:[u8;32],count:u16,ring:VecDeque<Entry>,manual_ring:VecDeque<Entry>,last_inventory:Option<Value>,inventory_count:u8,last_telemetry:Option<Value>}
+pub struct Diagnostic{until:Option<Instant>,last:Option<Instant>,key:[u8;32],count:u16,ring:VecDeque<Entry>,manual_ring:VecDeque<Entry>,last_inventory:Option<Value>,inventory_count:u8,last_telemetry:Option<Value>,last_audio_guard:Option<(&'static str,u8,bool)>}
 impl Diagnostic {
-    pub fn stop(&mut self){self.until=None;self.last=None;self.key.fill(0);self.count=0;self.ring.clear();self.manual_ring=VecDeque::new();self.last_inventory=None;self.inventory_count=0;self.last_telemetry=None;}
+    pub fn stop(&mut self){self.until=None;self.last=None;self.key.fill(0);self.count=0;self.ring.clear();self.manual_ring=VecDeque::new();self.last_inventory=None;self.inventory_count=0;self.last_telemetry=None;self.last_audio_guard=None;}
     pub fn start(&mut self,now:Instant)->Result<(),Box<dyn std::error::Error>>{
         self.stop();
         let until=now.checked_add(WINDOW).ok_or("capture monotonic deadline overflow")?;
@@ -140,6 +140,22 @@ impl Diagnostic {
         }
         if let Some(v)=ok{fields.push(Field{name:"transport_ok",kind:"bool",value:Some(json!(v))});}
         self.push(event.into(),fields,"internal",None,None,now);
+    }
+    // Restore diagnostics are capture-only. Dedupe by decision/attempt/freshness,
+    // not elapsed age, so a 60 s capture cannot be flooded by a blocked gate.
+    fn audio_guard(&mut self,reason:&'static str,attempt:u8,fresh:bool,playback_age:Option<u64>,volume_age:Option<u64>,main_age:Option<u64>,now:Instant){
+        const ALLOWED:&[&str]=&["control_in_flight","probe_in_flight","controller_or_command_blocked","shared_controller","unknown_or_unmuted","stale_volume","playback_or_roster_not_ready","suppressed","ready","awaiting_fresh_volume","retry_backoff","attempts_exhausted","dispatch_restore"];
+        if !self.valid(now)||self.count>=MAX_EVENTS||!ALLOWED.contains(&reason)||attempt>4{return;}
+        let key=(reason,attempt,fresh);
+        if self.last_audio_guard==Some(key){return;}
+        self.last_audio_guard=Some(key);
+        let mut fields=vec![Field{name:"reason",kind:"string",value:Some(json!(reason))},
+            Field{name:"restore_attempt",kind:"number",value:Some(json!(attempt))},
+            Field{name:"fresh_volume_after_send",kind:"bool",value:Some(json!(fresh))}];
+        for (name,age) in [("playback_age_ms",playback_age),("volume_age_ms",volume_age),("main_age_ms",main_age)]{
+            if let Some(ms)=age.filter(|ms|*ms<=60_000){fields.push(Field{name,kind:"number",value:Some(json!(ms))});}
+        }
+        self.push("audio_restore_guard".into(),fields,"internal",None,None,now);
     }
     fn manual_control(&mut self,action:&str,phase:&str,reason:Option<&str>,duration:Option<u64>,now:Instant){
         if !self.valid(now)||self.count>=MAX_EVENTS||!MANUAL_PHASES.contains(&phase){return}
@@ -251,6 +267,23 @@ impl Diagnostic {
     }
     #[test] fn unknown_names_keyed_and_bounded(){let t=Instant::now();let mut d=Diagnostic::default();d.start(t).unwrap();d.observe("unknownSurveyThing",&Value::Null,t);d.observe("unknownSurveyThing",&Value::Null,t);d.observe("someone@example.com",&Value::Null,t);d.observe(&"a".repeat(65),&Value::Null,t);let v=d.snapshot(t);let r=v["records"].as_array().unwrap();let digest=r[0]["event"].as_str().unwrap().to_owned();assert!(digest.starts_with("unknown:")&&digest.len()==24);assert_eq!(r[1]["event"],digest);assert_eq!(r[2]["event"],"other");assert_eq!(r[3]["event"],"other");assert!(!v.to_string().contains("unknownSurveyThing"));d.start(t).unwrap();d.observe("unknownSurveyThing",&Value::Null,t);assert_ne!(d.snapshot(t)["records"][0]["event"],digest);}
     #[test] fn ring_and_capture_caps(){let t=Instant::now();let mut d=Diagnostic::default();d.start(t).unwrap();for _ in 0..300{d.observe("nowPlaying",&json!({"state":1}),t);}let v=d.snapshot(t);let r=v["records"].as_array().unwrap();assert_eq!(v["active"],false);assert_eq!(r.len(),32);assert_eq!(r[0]["ordinal"],225);assert_eq!(r[31]["ordinal"],256);}
+    #[test] fn audio_guard_capture_dedup_and_bound(){
+        let t=Instant::now();let mut d=Diagnostic::default();
+        d.audio_guard("ready",0,true,Some(1),None,None,t);
+        assert_eq!(d.snapshot(t)["records"],json!([]));
+        d.start(t).unwrap();
+        d.audio_guard("control_in_flight",0,false,Some(10),Some(100),Some(50),t);
+        d.audio_guard("control_in_flight",0,false,Some(20),Some(110),Some(60),t+Duration::from_millis(10));
+        d.audio_guard("dispatch_restore",1,false,Some(30),Some(120),Some(70),t+Duration::from_millis(20));
+        d.audio_guard("awaiting_fresh_volume",1,false,Some(40),Some(61_000),None,t+Duration::from_millis(30));
+        d.audio_guard("PRIVATE",1,false,None,None,None,t+Duration::from_millis(40));
+        let snap=d.snapshot(t+Duration::from_millis(50));let rows=snap["records"].as_array().unwrap();
+        assert_eq!(rows.len(),3);
+        assert_eq!(rows[0]["event"],"audio_restore_guard");
+        assert_eq!(rows[1]["elapsed_ms"],20);
+        assert!(!snap.to_string().contains("PRIVATE")&&!snap.to_string().contains("61000"));
+        d.stop();assert_eq!(d.snapshot(t+Duration::from_millis(60))["records"],json!([]));
+    }
     #[test] fn backwards_time_clears(){let t=Instant::now();let mut d=Diagnostic::default();d.start(t).unwrap();d.observe("adPlaying",&Value::Null,t+Duration::from_secs(2));assert_eq!(d.snapshot(t+Duration::from_secs(1)),json!({"active":false,"records":[]}));}
 }
 
@@ -274,6 +307,7 @@ mod runtime {
         pub fn metadata(&mut self,payload:&Value,screen:&str){self.ring.metadata(payload,screen,Instant::now());}
         pub fn telemetry(&mut self,state:&Value){self.ring.telemetry(state,Instant::now());}
         pub fn command(&mut self,event:&str,group:&str,action:Option<&str>,muted:Option<bool>,ok:Option<bool>){self.ring.command(event,group,action,muted,ok,Instant::now());}
+        pub fn audio_guard(&mut self,reason:&'static str,attempt:u8,fresh:bool,playback_age:Option<u64>,volume_age:Option<u64>,main_age:Option<u64>){self.ring.audio_guard(reason,attempt,fresh,playback_age,volume_age,main_age,Instant::now());}
         pub fn manual_control(&mut self,action:&str,phase:&str,reason:Option<&str>,duration:Option<u64>){self.ring.manual_control(action,phase,reason,duration,Instant::now());}
         pub fn read(&mut self)->Value{self.ring.snapshot(Instant::now())}
         pub fn stop(&mut self)->Value{self.ring.stop();json!({"stopped":true})}

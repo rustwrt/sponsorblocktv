@@ -663,10 +663,12 @@ fn session_inner(p:&mut Player,commands:&mpsc::Receiver<Value>,mut s:Session,
             );
         }
         if !gate.ready(p.audio_urgent()) {
+            p.debug_audio_guard(Some(if gate.control {"control_in_flight"}else{"probe_in_flight"}));
             p.refresh_ad();
             continue;
         }
         let action=p.select_action(gate.probe);
+        p.debug_audio_guard(None);
         if trace_update||p.in_ad()||action.is_some(){p.debug_snapshot();}
         if let Some((cmd, args)) = action {
             dispatch(
