@@ -20,11 +20,21 @@ fn exact_identity_and_legacy_selftest(){
     for key in ["core_version","build_revision","source_sha","build_id","protocol_api","supported_protocols"]{
         assert_eq!(engine[key],bridge[key]);assert_eq!(engine[key],ctl[key]);
     }
-    assert_eq!(engine["protocol_api"],1);
+    assert_eq!(engine["protocol_api"],2);
+    assert_eq!(engine["supported_protocols"],json!([0,1]));
     assert_eq!(engine["ipc_protocols"],json!([0,1]));
     assert_eq!(bridge["ipc_protocols"],json!([]));
     assert_eq!(ctl["ipc_protocols"],json!([1]));
     for info in [&engine,&ctl]{
+        assert_eq!(info["runtime_owner_schema"],1);
+        assert_eq!(info["runtime_snapshot_schema"],2);
+        assert!(info["handoff_api"].is_null());
+        assert!(info["profiles_offline_schema"].is_null());
+        assert!(info["profiles_marker_schema"].is_null());
+        let methods=info["capabilities"].as_array().unwrap();
+        assert!(methods.iter().any(|m|m=="runtime.config.status"));
+        assert!(methods.iter().any(|m|m=="runtime.config.apply"));
+        assert!(methods.iter().all(|m|m.as_str().is_some_and(|s|!s.starts_with("profiles.")&&!matches!(s,"policy.set"|"settings.mutate"|"handoff.apply"))));
         assert_eq!(info["auto_mute_modes"],json!(["off","normal","aggressive"]));
         assert_eq!(info["debug_events"]["window_seconds"],60);
         assert_eq!(info["debug_events"]["max_events"],256);
@@ -33,6 +43,11 @@ fn exact_identity_and_legacy_selftest(){
         assert_eq!(info["debug_events"]["premium_dismiss"],false);
         assert!(info["capabilities"].as_array().unwrap().iter().any(|c|c=="debug.events.start"));
     }
+    assert!(bridge["runtime_owner_schema"].is_null());
+    assert!(bridge["runtime_snapshot_schema"].is_null());
+    assert!(bridge["handoff_api"].is_null());
+    assert_eq!(engine["profiles_migration_inspector_schema"],1);
+    assert!(ctl["profiles_migration_inspector_schema"].is_null());
     assert_eq!(bridge["auto_mute_modes"],json!([]));
     assert!(bridge["debug_events"].is_null());
     let e=output(ENGINE,&["self-test"]);let b=output(BRIDGE,&["self-test"]);
@@ -56,6 +71,7 @@ fn actual_daemon_cli_and_legacy_empty_fixture() {
     while !socket.exists(){assert!(daemon.0.try_wait().unwrap().is_none());assert!(Instant::now()<end);thread::sleep(Duration::from_millis(20));}
     let sock=socket.to_str().unwrap();
     let health=output(CTL,&["--json","--socket",sock,"health"]);assert_eq!(health["ok"],true);assert_eq!(health["result"]["service"],"running");
+    assert_eq!(health["v"],1);assert_eq!(health["result"]["core"]["protocol_api"],2);assert_eq!(health["result"]["core"]["runtime_snapshot_schema"],2);
     assert_eq!(health["result"]["limits"]["request_bytes"],8192);
     assert_eq!(health["result"]["limits"]["response_bytes"],262144);
     assert_eq!(health["result"]["limits"]["debug_window_seconds"],60);
@@ -78,4 +94,26 @@ fn actual_daemon_cli_and_legacy_empty_fixture() {
     let status=output(CTL,&["--json","--socket",sock,"status"]);assert_eq!(status["result"]["devices"],json!([]));
     let bad=Command::new(CTL).args(["--json","--socket",sock,"pair","code"]).output().unwrap();
     assert_eq!(bad.status.code(),Some(8));assert_eq!(serde_json::from_slice::<Value>(&bad.stdout).unwrap()["error"]["code"],"UNSUPPORTED");
+    // Exercise actual daemon's old API paths; Backend-managed config must reject before file writes.
+    let config_before=fs::read(dir.0.join("config.json")).unwrap();
+    let names=||{let mut v=fs::read_dir(&dir.0).unwrap().map(|e|e.unwrap().file_name()).collect::<Vec<_>>();v.sort();v};
+    let before=names();
+    for (n,(method,params)) in [
+        ("policy.set",json!({"id":"nope","key":"statistics","value":false})),
+        ("settings.mutate",json!({"id":"nope","action":"reset","revision":"epoch:0"})),
+        ("profiles.list",json!({})),
+        ("profiles.delete",json!({"id":"00000000000000000000000000000003","revision":"epoch:0"})),
+        ("profiles.assign",json!({"tv_id":"00000000000000000000000000000001","profile_id":null,"revision":"epoch:0"})),
+    ].into_iter().enumerate(){
+        let req=json!({"v":1,"id":format!("blocked-{n}"),"method":method,"params":params}).to_string();
+        let reply=Command::new(ENGINE).args(["rpc",req.as_str()]).env("SBTV_SOCKET",&socket).output().unwrap();
+        assert!(reply.status.success());let v:Value=serde_json::from_slice(&reply.stdout).unwrap();
+        assert_eq!(v["v"],1);assert_eq!(v["id"],format!("blocked-{n}"));assert_eq!(v["ok"],false);assert_eq!(v["error"]["code"],"BACKEND_MANAGED");
+    }
+    let req=json!({"method":"policy","id":"nope","key":"statistics","value":"1"}).to_string();
+    let reply=Command::new(ENGINE).args(["rpc",req.as_str()]).env("SBTV_SOCKET",&socket).output().unwrap();
+    assert!(reply.status.success());let v:Value=serde_json::from_slice(&reply.stdout).unwrap();
+    assert_eq!(v["saved"],false);assert_eq!(v["error_code"],"BACKEND_MANAGED");
+    assert_eq!(fs::read(dir.0.join("config.json")).unwrap(),config_before);
+    assert_eq!(names(),before);
 }
