@@ -255,6 +255,7 @@ struct Post {
     // cancellation. Never use a dropped receiver or reset as proof of
     // completed delivery. The ticket's Drop releases the private reservation.
     automatic_ticket: Option<player::AutomaticWriteTicket>,
+    control_ticket:Option<super::dry_run::WriteTicket>,
 }
 fn writer(events: mpsc::SyncSender<Input>) -> Result<mpsc::SyncSender<Post>> {
     let (send, recv) = mpsc::sync_channel::<Post>(1);
@@ -279,7 +280,7 @@ fn writer(events: mpsc::SyncSender<Input>) -> Result<mpsc::SyncSender<Post>> {
                 .map(|e| e.to_string());
                 // Request is terminal before reporting Done; release even
                 // if the session receiver has disappeared.
-                drop(job.automatic_ticket);
+                drop(job.automatic_ticket);drop(job.control_ticket);
                 if events.send(Input::Done(job.kind, result)).is_err() {
                     break;
                 }
@@ -311,7 +312,7 @@ fn writer_trial(events: mpsc::SyncSender<Input>, tasks: &Arc<super::teardown_tri
                     let _=cancel.send(&events,Input::ProbeWritten(Instant::now()));
                 }
             }).err().map(|e|e.to_string());
-            drop(job.automatic_ticket);
+            drop(job.automatic_ticket);drop(job.control_ticket);
             if cancel.send(&events,Input::Done(job.kind,result)).is_err() { break; }
         }
     })?;
@@ -490,12 +491,13 @@ fn session_inner(p:&mut Player,commands:&mpsc::Receiver<Value>,mut s:Session,
     let mut probe = make_writer(tx.clone())?;
     let mut gate = Gate::default();
     let mut dispatch = |s: &mut Session, cmd: &str, args: &Value, kind: Kind,
-                        automatic_ticket:Option<player::AutomaticWriteTicket>| -> Result<()> {
+                        automatic_ticket:Option<player::AutomaticWriteTicket>,control_ticket:Option<super::dry_run::WriteTicket>| -> Result<()> {
         // A stale/missing ticket cannot authorize an autoplay or automatic
         // seek POST. Manual seeks use no automatic reservation. Any
         // preparation/queue failure drops this exact ticket.
         if (cmd=="setAutoplayMode"||matches!(kind,Kind::AutoSeek))!=automatic_ticket.is_some()
             ||(matches!(kind,Kind::AutoSeek)&&cmd!="seekTo"){return Err("automatic write admission".into());}
+        if matches!(kind,Kind::Probe)!=control_ticket.is_none()||matches!(kind,Kind::Probe)&&!matches!(cmd,"getVolume"|"getNowPlaying"){return Err("control write admission".into());}
         let (url, body) = s.prepare(cmd, args)?;
         let out = if matches!(kind, Kind::Probe) {
             // Only schedule a new probe when both workers are idle. Keep
@@ -505,7 +507,7 @@ fn session_inner(p:&mut Player,commands:&mpsc::Receiver<Value>,mut s:Session,
         } else {
             &post
         };
-        out.try_send(Post { url, body, kind, automatic_ticket })
+        out.try_send(Post { url, body, kind, automatic_ticket,control_ticket })
             .map_err(|_| "writer unavailable".into())
     };
     let mut epoch = 0;
@@ -705,6 +707,7 @@ fn session_inner(p:&mut Player,commands:&mpsc::Receiver<Value>,mut s:Session,
                     Kind::Auto
                 },
                 automatic_ticket,
+                Some(p.take_control_write_ticket().ok_or("control reservation unavailable")?),
             )?;
             p.observe_auto_queued(&cmd,args["muted"].as_bool());
             gate.control = true;
@@ -726,7 +729,7 @@ fn session_inner(p:&mut Player,commands:&mpsc::Receiver<Value>,mut s:Session,
         // manual work for one read-only probe; otherwise the mute
         // decision can starve behind unrelated commands.
         if p.in_ad() && p.awaiting_volume() && Instant::now() >= volume_retry {
-            dispatch(&mut s, "getVolume", &json!({}), Kind::Probe,None)?;
+            dispatch(&mut s, "getVolume", &json!({}), Kind::Probe,None,None)?;
             gate.probe = true;
             last_was_volume = true;
             volume = false;
@@ -736,7 +739,7 @@ fn session_inner(p:&mut Player,commands:&mpsc::Receiver<Value>,mut s:Session,
         if let Ok(req) = commands.try_recv() {
             let undo=req["action"]=="undo_segment";
             if let Some((name, args)) = p.manual(req) {
-                dispatch(&mut s, &name, &args, if undo{Kind::ManualUndo}else{Kind::Manual},None)?;
+                dispatch(&mut s, &name, &args, if undo{Kind::ManualUndo}else{Kind::Manual},None,Some(p.take_control_write_ticket().ok_or("control reservation unavailable")?))?;
                 gate.control = true;
                 p.debug_command("command_queued","manual",Some(&name),args["muted"].as_bool(),None);
                 if name == "setVolume" {
@@ -757,7 +760,7 @@ fn session_inner(p:&mut Player,commands:&mpsc::Receiver<Value>,mut s:Session,
                 } else {
                     "getNowPlaying"
                 };
-                dispatch(&mut s, query, &json!({}), Kind::Probe,None)?;
+                dispatch(&mut s, query, &json!({}), Kind::Probe,None,None)?;
                 gate.probe = true;
                 if ask_volume {
                     volume_retry = Instant::now()

@@ -6,7 +6,7 @@ pub const CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
 // Release compatibility API, distinct from local IPC envelope v1.
 pub const PROTOCOL_API: u32 = 2;
 pub const ENGINE_METHODS: &[&str] = &[
-    "health", "status", "device.list", "device.show", "policy.get", "policy.preview",
+    "health", "status", "device.list", "device.show", "policy.get", "policy.preview", "dry_run.start", "dry_run.status", "dry_run.stop",
     "policy.set", "debug.events.start", "debug.events.read",
     "debug.events.stop", "playback.control", "command.status", "snooze.set", "channel.source", "observability.get", "settings.get", "settings.mutate",
     "profiles.list", "profiles.get", "profiles.create", "profiles.update", "profiles.delete", "profiles.assign",

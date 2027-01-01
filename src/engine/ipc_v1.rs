@@ -419,7 +419,7 @@ impl Server {
             return if old.method==method && old.params==req["params"] {old.response.clone()}
                 else {reply(&id,Err(ApiError::new("CONFLICT","Request id already used",false)))};
         }
-        let mutation=matches!(method,"policy.set"|"playback.control"|"debug.events.start"|"debug.events.stop"|"snooze.set"|"settings.mutate"|"profiles.create"|"profiles.update"|"profiles.delete"|"profiles.assign"|"runtime.config.apply");
+        let mutation=matches!(method,"policy.set"|"playback.control"|"debug.events.start"|"debug.events.stop"|"snooze.set"|"settings.mutate"|"profiles.create"|"profiles.update"|"profiles.delete"|"profiles.assign"|"runtime.config.apply"|"dry_run.start"|"dry_run.stop");
         if method=="playback.control"{self.debug_manual_admission(params,"requested",None);}
         if mutation && self.replay.len()>=MAX_HISTORY {
             if method=="playback.control"{self.debug_manual_admission(params,"rejected",Some("RESOURCE_LIMIT"));}
@@ -502,6 +502,12 @@ impl Server {
         }
         let (d,mut s)=found.ok_or_else(ApiError::not_found)?;
         if method=="policy.preview"{keys(p,&["id"])?;return Ok(super::policy_preview::snapshot(&s));}
+        if matches!(method,"dry_run.status"|"dry_run.start"|"dry_run.stop"){
+            keys(p,&["id"])?;return match method{
+                "dry_run.status"=>Ok(super::dry_run::status(&s)),"dry_run.stop"=>Ok(super::dry_run::stop(&mut s)),
+                _=>super::dry_run::start(&mut s).map_err(|e|match e{super::dry_run::StartError::Offline=>ApiError::new("OFFLINE","Device not connected",true),super::dry_run::StartError::Busy=>ApiError::new("BUSY","Wait until TV audio is unmuted and no command is pending",true)})
+            };
+        }
         self.observe(&s);
         match method {
             "device.show"=>{keys(p,&["id"])?;Ok(json!({"device":self.snapshot(&s)}))}
@@ -544,6 +550,7 @@ impl Server {
                 if !p.contains_key("action")||p.keys().any(|k|!["id","action","value","text"].contains(&k.as_str())){return Err(ApiError::invalid())}
                 let action=p["action"].as_str().filter(|a|safe_id(a,32)).ok_or_else(ApiError::invalid)?;
                 validate_action(action,p)?;
+                if super::dry_run::would_send(&mut s,"manual_blocked"){return Err(ApiError::new("DRY_RUN_ACTIVE","Stop Dry Run before sending a TV command",false));}
                 if s["connection"]!="connected"{return Err(ApiError::new("OFFLINE","Device not connected",true))}
                 if s["policy_overrides"]["controller_mode"]=="passive"{return Err(ApiError::new("PERMISSION_DENIED","Controller is passive",false))}
                 if s["command_pending"]==true{return Err(ApiError::new("BUSY","Device command pending",true))}
@@ -615,7 +622,7 @@ const PUBLIC_SNAPSHOT_FIELDS:&[&str]=&[
     "ad_restore_ms","ad_skip_at","ad_skip_confirm_ms","ad_skip_dispatch_ms","ad_skip_estimated","ad_skip_in",
     "ad_skip_pending","ad_skippable","ad_volume_age_ms","author","auto_mute_confirm_ms","auto_mute_confirm_scope",
     "auto_seek_pending","autoplay","command_action","command_confirm_ms","command_pending","command_status",
-    "config_section","connection","connection_reason","controller_count","debug_capture_offline_supported","duration",
+    "config_section","connection","connection_reason","controller_count","debug_capture_offline_supported","dry_run_active","duration",
     "has_next","has_previous","id","last_reported_name","last_reported_name_source","mute_known","muted","name",
     "observability_summary","playback","policy_ready","position","position_known","quality","queue","queue_complete","reported_name",
     "reported_name_auth_fields","reported_name_availability_fields","reported_name_device_info_fields",
@@ -741,6 +748,17 @@ mod tests {
         let snap=srv.dispatch(&devices,request("c3","status",json!({})));assert_eq!(snap["result"]["devices"][0]["current_channel_ready"],true);assert!(!snap.to_string().contains("_current_channel"));
         {let mut s=devices[0].state.lock().unwrap();crate::current_channel::invalidate(&mut s);}
         assert_eq!(srv.dispatch(&devices,request("c4","channel.source",json!({"id":"dev"})))["error"]["code"],"CONFLICT");assert!(rx.try_recv().is_err());
+    }
+    #[test]
+    fn dry_run_typed_start_stop_manual_rejection_and_private_status(){
+        let(d,rx)=fixture();let devices=[d];let mut srv=Server::with_epoch("epoch".into());
+        {let mut s=devices[0].state.lock().unwrap();for (k,v) in json!({"mute_known":true,"muted":false,"volume":42,"_settings_audio_busy":false,"_runtime_segment_seek_busy":false,"_dry_run_write_busy":false,"command_pending":false,"ad_active":false,"ad_skip_pending":false,"auto_seek_pending":false}).as_object().unwrap(){s[k]=v.clone();}}
+        let p=json!({"id":"dev"});assert_eq!(srv.dispatch(&devices,request("dry1","dry_run.start",p.clone()))["result"]["active"],true);
+        let before=srv.commands.len();for (i,action) in ["next","pause","play","previous","skip_ad","undo_segment","back10","forward10"].iter().enumerate(){let req=json!({"id":"dev","action":action});assert_eq!(srv.dispatch(&devices,request(&format!("dry-m{i}"),"playback.control",req))["error"]["code"],"DRY_RUN_ACTIVE");}
+        for (i,req) in [json!({"id":"dev","action":"volume","value":80}),json!({"id":"dev","action":"mute","value":1}),json!({"id":"dev","action":"seek","value":20}),json!({"id":"dev","action":"skip_segment","value":0}),json!({"id":"dev","action":"dpad","text":"LEFT"}),json!({"id":"dev","action":"play_video","text":"abcdefghijk"}),json!({"id":"dev","action":"queue_add","text":"abcdefghijk"}),json!({"id":"dev","action":"queue_next","text":"abcdefghijk"}),json!({"id":"dev","action":"queue_remove","text":"abcdefghijk"}),json!({"id":"dev","action":"queue_move","text":"abcdefghijk","value":1})].into_iter().enumerate(){assert_eq!(srv.dispatch(&devices,request(&format!("dry-v{i}"),"playback.control",req))["error"]["code"],"DRY_RUN_ACTIVE");}
+        assert_eq!(srv.commands.len(),before);assert!(rx.try_recv().is_err());let status=srv.dispatch(&devices,request("dry-status","status",json!({})));assert_eq!(status["result"]["devices"][0]["dry_run_active"],true);assert!(!status.to_string().contains("_dry_run_session"));assert!(!status.to_string().contains("_dry_run_write_busy"));
+        let events=srv.dispatch(&devices,request("dry-log","dry_run.status",p.clone()));assert_eq!(events["result"]["events"][0]["action"],"manual_blocked");assert!(!events.to_string().contains("abcdefghijk"));assert_eq!(srv.dispatch(&devices,request("dry-invalid","dry_run.start",json!({"id":"dev","execute":true})))["error"]["code"],"INVALID_ARGUMENT");
+        assert_eq!(srv.dispatch(&devices,request("dry-stop","dry_run.stop",p))["result"]["active"],false);assert_eq!(srv.dispatch(&devices,request("dry-post","playback.control",json!({"id":"dev","action":"next"})))["result"]["accepted"],true);assert_eq!(rx.try_recv().unwrap()["action"],"next");
     }
     #[test]
     fn policy_preview_has_no_command_state_or_replay_effects(){

@@ -21,6 +21,7 @@ mod segment_undo;
 mod current_channel;
 mod observability;
 mod policy_preview;
+mod dry_run;
 #[path="../segment_modes.rs"]
 mod segment_modes;
 mod settings;
@@ -328,7 +329,7 @@ fn rpc(devices: &[Device], mut req: Value, server: &mut ipc_v1::Server) -> Resul
         server.trial_mutation().map_err(|_| "upgrade preparation in progress")?
     } else { None };
     if req["method"] == "status" {
-        let snapshots=devices.iter().map(|d|{let guard=d.state.lock().unwrap();let mut snapshot=Value::Object(guard.as_object().unwrap().iter().filter(|(k,_)| ![managed_runtime::CHANNEL,managed_runtime::VIDEO,"_runtime_segment_seek_busy","_command_ticket","_undo_segment_target","_segment_policy_epoch","_observability_history"].contains(&k.as_str())).map(|(k,v)|(k.clone(),v.clone())).collect());drop(guard);snooze::sanitize_snapshot(&mut snapshot);current_channel::sanitize_snapshot(&mut snapshot);settings::sanitize_legacy(&mut snapshot);server.add_profile_metadata(&mut snapshot);if snapshot["policy_ready"]==true{snapshot["category_edit_epoch"]=json!(server.category_epoch());}normalize_connection(&mut snapshot);snapshot}).collect::<Vec<_>>();
+        let snapshots=devices.iter().map(|d|{let guard=d.state.lock().unwrap();let mut snapshot=Value::Object(guard.as_object().unwrap().iter().filter(|(k,_)| ![managed_runtime::CHANNEL,managed_runtime::VIDEO,dry_run::PRIVATE,dry_run::WRITE_BUSY,"_runtime_segment_seek_busy","_command_ticket","_undo_segment_target","_segment_policy_epoch","_observability_history"].contains(&k.as_str())).map(|(k,v)|(k.clone(),v.clone())).collect());drop(guard);snooze::sanitize_snapshot(&mut snapshot);current_channel::sanitize_snapshot(&mut snapshot);settings::sanitize_legacy(&mut snapshot);server.add_profile_metadata(&mut snapshot);if snapshot["policy_ready"]==true{snapshot["category_edit_epoch"]=json!(server.category_epoch());}normalize_connection(&mut snapshot);snapshot}).collect::<Vec<_>>();
         let mut result=json!({"resources":server.resource_snapshot()});
         result["devices"]=Value::Array(snapshots);
         if let Some(proof)=server.applied_runtime(){result["runtime_config"]=proof;}
@@ -377,6 +378,7 @@ fn rpc(devices: &[Device], mut req: Value, server: &mut ipc_v1::Server) -> Resul
         {
             return Err("TV unavailable or busy".into());
         }
+        if dry_run::active(&s){return Err("Dry Run is active".into());}
         player::command(&s, &req)?;
         let action=req["action"].clone();
         let ticket=server.next_ticket().ok_or("command sequence exhausted")?;
@@ -659,6 +661,19 @@ mod api_tests {
         assert_eq!(request(&devices, req.clone())?["accepted"], true);
         assert!(request(&devices, req)?["error"].is_string());
         assert_eq!(rx.try_recv()?["action"], "next");
+        Ok(())
+    }
+    #[test]
+    fn legacy_dry_run_blocks_control_and_strips_private_log() -> Result<()> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let state = Arc::new(Mutex::new(json!({"id":"test","connection":"connected","has_next":true,"policy_overrides":{},"dry_run_active":true,"_dry_run_session":{"events":[]},"_dry_run_write_busy":false})));
+        let devices = [Device { state, tx, policy: PathBuf::new() }];
+        let status=request(&devices,json!({"method":"status"}))?;
+        assert_eq!(status["devices"][0]["dry_run_active"],true);
+        assert!(!status.to_string().contains("_dry_run_session"));
+        assert!(!status.to_string().contains("_dry_run_write_busy"));
+        assert!(request(&devices,json!({"method":"control","action":"next","id":"test"}))?["error"].is_string());
+        assert!(rx.try_recv().is_err());
         Ok(())
     }
     #[test]
