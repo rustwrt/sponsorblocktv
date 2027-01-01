@@ -1226,6 +1226,15 @@ impl Player {
         self.recovery_grace_used = false;
         self.recovery_grace_until = None;
     }
+    fn veto_reconnect_grace(&mut self) {
+        // Explicitly contradictory audio evidence irrevocably disqualifies
+        // this ownership episode from extension. Do not change the old
+        // predeadline ownership rules or acquire ownership from this event.
+        self.recovery_mute_admitted=false;
+        self.recovery_mute_confirmed=false;
+        self.recovery_grace_until=None;
+        if self.owned {self.recovery_grace_used=true;}
+    }
     fn reconnect_grace_policy_safe(&self, s:&mut Value) -> bool {
         self.control_writes.publish(s);
         auto_mute_mode(&s["policy_overrides"]) == "aggressive"
@@ -1552,6 +1561,7 @@ impl Player {
     pub fn event(&mut self, name: &str, d: &Value){self.event_from_session(name,d,None)}
     pub fn event_from_session(&mut self,name:&str,d:&Value,controller:Option<&str>){
         if !valid_receiver_event(name, d) {
+            if name=="onVolumeChanged" {self.veto_reconnect_grace();}
             return;
         }
         self.apply_event(name, d,controller);
@@ -1873,8 +1883,24 @@ impl Player {
                     s["volume"] = json!(vol as i64)
                 }
                 let muted = flag(&d["muted"]);
-                self.recovery_volume_matching=self.owned && muted==Some(true)
-                    && volume.is_some_and(|v|v.fract()==0. && Some(v as i64)==self.owned_volume);
+                // Missing fields are partial evidence and cannot authorize
+                // recovery; explicitly malformed, fractional or different
+                // volume is contradictory evidence and must never be
+                // repaired by a later matching sample. In particular the
+                // legacy integer projection of 42.5 to 42 is not equality.
+                let exact_volume=volume.is_some_and(|v|v.fract()==0. && Some(v as i64)==self.owned_volume);
+                if self.owned && ((d.get("volume").is_some() && !exact_volume)
+                    || (d.get("muted").is_some() && muted.is_none()))
+                {self.veto_reconnect_grace();}
+                self.recovery_volume_matching=self.owned && muted==Some(true) && exact_volume;
+                // An actual unmuted observation ends the candidate's
+                // old mute proof even when legacy ownership intentionally
+                // survives a delayed restore ACK across an immediately
+                // following advertisement. Only a new admitted mute and
+                // matching full ACK may reopen this extension later.
+                if muted==Some(false) && self.recovery_mute_confirmed {
+                    self.veto_reconnect_grace();
+                }
                 if let Some(previous) = self.idle_unmute_rearm_volume {
                     if muted == Some(true)
                         || volume.is_some_and(|v| v != previous as f64)
@@ -1949,6 +1975,7 @@ impl Player {
                             // automatic mute, not transport acceptance or a
                             // muted-only sample, qualifies for reconnect grace.
                             self.recovery_mute_confirmed=self.recovery_mute_admitted
+                                && !self.recovery_grace_used
                                 && self.restore_until.is_none()
                                 && matching_full && volume.is_some_and(|v|v.fract()==0.)
                                 && sent.elapsed()<Duration::from_secs(5)
@@ -2264,6 +2291,11 @@ impl Player {
                 s["undo_segment_available"]=json!(false);if let Some(o)=s.as_object_mut(){o.remove("_undo_segment_target");}
             }
             if let Ok(cmd) = prepared {
+                // A validated manual dispatch may complete before the next
+                // automatic selector observes any pending flag. Veto only
+                // reconnect grace here; ordinary non-audio manual commands
+                // retain their existing ownership/transport behavior.
+                self.veto_reconnect_grace();
                 if matches!(r["action"].as_str(), Some("mute" | "volume")) {
                     self.clear_owned();
                     self.audio_suppressed = true;
@@ -5801,7 +5833,7 @@ fn reconnect_grace_roster(p:&mut Player, kind:&str){
     p.event_from_session("loungeStatus",&json!({"devices":roster}),Some("controller"));
 }
 #[cfg(test)]
-fn reconnect_grace_owned(ack:&str)->Player{
+fn reconnect_grace_episode(ack:&str)->Player{
     let mut p=auto_mute_player();set_mode(&mut p,"aggressive");
     {
         let mut s=p.state.lock().unwrap();
@@ -5823,6 +5855,11 @@ fn reconnect_grace_owned(ack:&str)->Player{
         _=>(),
     }
     assert_eq!(p.recovery_mute_confirmed,ack=="confirmed");
+    p
+}
+#[cfg(test)]
+fn reconnect_grace_owned(ack:&str)->Player{
+    let mut p=reconnect_grace_episode(ack);
     p.disconnect("network_error");p.reset();
     assert!(p.restore_until.is_some()&&p.owned);
     p
@@ -5862,8 +5899,6 @@ fn reconnect_grace_at_119s_waits_for_exact_full_main_and_no_early_restore(){
     p.event_from_session("onVolumeChanged",&json!({"volume":42}),Some("controller"));
     p.event_from_session("nowPlaying",&json!({"state":1,"videoId":"abcdefghijk","currentTime":1}),Some("controller"));
     assert!(p.tick().is_none(),"partial update invalidates full proof");
-    p.event_from_session("onVolumeChanged",&json!({"volume":42.5,"muted":true}),Some("controller"));
-    assert!(p.tick().is_none(),"fractional volume is NOT an exact match");
     p.event_from_session("onVolumeChanged",&json!({"volume":42,"muted":true}),Some("controller"));
     let (cmd,args)=p.tick().expect("fresh matching main may restore within the one-shot cap");
     assert_eq!(cmd,"setVolume");assert_eq!(args,json!({"volume":42,"muted":false}));
@@ -5872,6 +5907,86 @@ fn reconnect_grace_at_119s_waits_for_exact_full_main_and_no_early_restore(){
     assert!(p.tick().is_none(),"do not dispatch duplicate without fresh post-send proof");
     p.event_from_session("onVolumeChanged",&json!({"volume":42,"muted":false}),Some("controller"));
     assert!(!p.owned);assert!(p.recovery_grace_until.is_none());assert!(p.tick().is_none());
+}
+#[test]
+fn reconnect_grace_fractional_or_malformed_audio_veto_is_irrevocable(){
+    // Past the original deadline, a later matching full report cannot
+    // repair an explicitly contradictory sample from this ownership episode.
+    for bad in [
+        json!({"volume":42.5,"muted":true}),
+        json!({"volume":"not numeric"}),
+        json!({"volume":101,"muted":true}),
+        json!({"volume":42,"muted":"unknown"}),
+    ]{
+        let mut p=reconnect_grace_owned("confirmed");
+        reconnect_grace_near(&mut p);reconnect_grace_past(&mut p);
+        reconnect_grace_roster(&mut p,"exact");
+        p.event_from_session("onVolumeChanged",&bad,Some("controller"));
+        assert!(p.recovery_grace_used);
+        assert!(!p.recovery_mute_confirmed);
+        assert!(p.recovery_grace_until.is_none());
+        reconnect_grace_main(&mut p,42);
+        assert!(p.tick().is_none(),"later matching sample must not clear veto: {bad}");
+        assert!(!p.owned);
+    }
+    // Also veto grace if the contradictory sample preceded the disconnect;
+    // the ordinary 120s policy is not tightened before its old deadline.
+    let mut p=reconnect_grace_episode("confirmed");
+    p.event_from_session("onVolumeChanged",&json!({"volume":42.5,"muted":true}),Some("controller"));
+    assert!(p.owned);assert!(p.recovery_grace_used);
+    assert!(p.recovery_grace_until.is_none());
+    p.disconnect("network_error");p.reset();reconnect_grace_near(&mut p);
+    assert!(p.recovery_grace_until.is_none());
+    reconnect_grace_past(&mut p);reconnect_grace_roster(&mut p,"exact");
+    reconnect_grace_main(&mut p,42);assert!(p.tick().is_none());assert!(!p.owned);
+}
+#[test]
+fn reconnect_grace_old_restore_ack_during_ad_is_not_new_mute_proof(){
+    let mut p=reconnect_grace_episode("confirmed");
+    p.event_from_session("nowPlaying",&json!({"state":1,"videoId":"abcdefghijk","currentTime":3}),Some("controller"));
+    let (cmd,args)=p.tick().expect("core-owned mute restores on main");
+    assert_eq!(args,json!({"volume":42,"muted":false}));
+    let ticket=p.take_control_write_ticket().unwrap();p.observe_auto_queued(&cmd,Some(false));
+    drop(ticket);p.observe_auto_transport(true,true);
+    // New ad before the old restore ACK. Legacy intentionally retains
+    // owned so it can re-mute the next ad; do not inherit candidate proof.
+    p.event_from_session("adPlaying",&json!({"adVideoId":"11234567890","isSkipEnabled":false}),Some("controller"));
+    p.event_from_session("onVolumeChanged",&json!({"volume":42,"muted":false}),Some("controller"));
+    assert!(p.owned,"preserve legacy back-to-back ad re-mute");
+    assert!(!p.recovery_mute_admitted&&!p.recovery_mute_confirmed);
+    assert!(p.recovery_grace_used);
+    // Disconnect before core has admitted and confirmed a new mute.
+    p.disconnect("network_error");p.reset();
+    reconnect_grace_near(&mut p);assert!(p.recovery_grace_until.is_none());
+    reconnect_grace_past(&mut p);reconnect_grace_roster(&mut p,"exact");
+    reconnect_grace_main(&mut p,42);assert!(p.tick().is_none(),"later pre-muted receiver cannot borrow old ownership");
+    assert!(!p.owned);
+}
+#[test]
+fn reconnect_grace_manual_dispatch_ack_between_selects_vetoes_extension(){
+    let mut p=reconnect_grace_owned("confirmed");reconnect_grace_near(&mut p);reconnect_grace_past(&mut p);
+    reconnect_grace_roster(&mut p,"exact");
+    p.event_from_session("onVolumeChanged",&json!({"volume":42,"muted":true}),Some("controller"));
+    p.event_from_session("nowPlaying",&json!({"state":2,"videoId":"abcdefghijk","currentTime":3}),Some("controller"));
+    p.state.lock().unwrap()["command_pending"]=json!(true);
+    let cmd=p.manual(json!({"action":"play"})).expect("validated manual dispatch");
+    assert_eq!(cmd.0,"play");assert!(p.owned,"legacy non-audio dispatch preserves ownership");
+    let ticket=p.take_control_write_ticket().unwrap();drop(ticket);p.delivered(true);
+    p.event_from_session("nowPlaying",&json!({"state":1,"videoId":"abcdefghijk","currentTime":3}),Some("controller"));
+    assert!(p.pending.is_none());assert_eq!(p.state.lock().unwrap()["command_pending"],false);
+    assert_eq!(p.state.lock().unwrap()["command_status"],"sent");
+    assert!(p.recovery_grace_used);assert!(p.recovery_grace_until.is_none());
+    reconnect_grace_main(&mut p,42);
+    assert!(p.tick().is_none(),"complete local command between selectors must still veto grace");
+    assert!(!p.owned);
+    // Rejected command never reached dispatch and must not consume grace.
+    let mut p=reconnect_grace_owned("confirmed");reconnect_grace_near(&mut p);reconnect_grace_past(&mut p);
+    reconnect_grace_roster(&mut p,"exact");
+    p.state.lock().unwrap()["command_pending"]=json!(true);
+    assert!(p.manual(json!({"action":"invalid"})).is_none());
+    assert!(p.recovery_grace_until.is_some());
+    reconnect_grace_main(&mut p,42);
+    assert_eq!(p.tick().unwrap().1,json!({"volume":42,"muted":false}));
 }
 #[test]
 fn reconnect_grace_late_or_ambiguous_mute_never_extends(){
