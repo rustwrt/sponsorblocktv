@@ -798,6 +798,7 @@ pub struct Player {
     seek_measure_at: Option<Instant>,
     undo: super::segment_undo::UndoWindow,
     journal:super::observability::Journal,
+    selected_reason:Option<super::observability::Reason>,
     undo_policy_epoch:u64,
     lookup: Option<mpsc::Receiver<LookupReply>>,
     title:super::title_metadata::Lane,
@@ -896,6 +897,7 @@ impl Player {
             seek_measure_at: None,
             undo: Default::default(),
             journal,
+            selected_reason:None,
             undo_policy_epoch:0,
             lookup: None,
             title:super::title_metadata::Lane::new(),
@@ -1319,6 +1321,7 @@ impl Player {
     /// can explain the disconnect; `retry_in_ms` 0 means an attempt
     /// is due now. Auto Mute ownership handling is unchanged.
     pub fn reset(&mut self) {
+        self.selected_reason=None;
         if self.journal.reset(){self.journal.publish(&mut self.state.lock().unwrap());}
         self.receiver_name = None;
         self.invalidate_command_timing();
@@ -2082,7 +2085,7 @@ impl Player {
         }
         s["ad_mute_reason"] = json!(reason);
     }
-    pub(super) fn observe_auto_queued(&mut self,cmd:&str,muted:Option<bool>){if self.journal.queued(cmd,muted){self.journal.publish(&mut self.state.lock().unwrap());}}
+    pub(super) fn observe_auto_queued(&mut self,cmd:&str,muted:Option<bool>){if self.journal.queued(cmd,muted,self.selected_reason.take()){self.journal.publish(&mut self.state.lock().unwrap());}}
     pub(super) fn observe_auto_transport(&mut self,volume:bool,ok:bool){if self.journal.transport(volume,ok){self.journal.publish(&mut self.state.lock().unwrap());}}
     pub fn auto_seek_transport(&mut self,ok:bool){
         let state=self.state.clone();let s=state.lock().unwrap();
@@ -2333,6 +2336,8 @@ impl Player {
         }
     }
     pub fn select_action(&mut self, urgent_only: bool) -> Option<(String, Value)> {
+        use super::observability::Reason;
+        self.selected_reason=None;
         // A previous selection that was never handed out cannot execute.
         // A handed-out ticket is not here and remains owned by its Post.
         drop(self.autoplay_ticket.take());drop(self.seek_write_ticket.take());drop(self.control_write_ticket.take());
@@ -2553,6 +2558,7 @@ impl Player {
                     if mute_eligible { "skip_pending" } else { block_reason },
                 );
                 self.control_write_ticket=Some(self.control_writes.reserve(&mut s));
+                self.selected_reason=Some(Reason::AdSkippable);
                 return Some(("skipAd".into(), json!({})));
             }
             if mute_eligible && skip_grace {
@@ -2587,6 +2593,7 @@ impl Player {
                 self.last_mute_at = Some(Instant::now());
                 self.publish_settings_audio_busy(&mut s);
                 self.control_write_ticket=Some(self.control_writes.reserve(&mut s));
+                self.selected_reason=Some(Reason::Advertisement);
                 return Some((
                     "setVolume".into(),
                     json!({"volume":s["volume"],"muted":true}),
@@ -2626,6 +2633,7 @@ impl Player {
             self.last_mute_at = Some(Instant::now());
             self.publish_settings_audio_busy(&mut s);
             self.control_write_ticket=Some(self.control_writes.reserve(&mut s));
+            self.selected_reason=Some(Reason::AggressiveNonMain);
             return Some((
                 "setVolume".into(),
                 json!({"volume":s["volume"],"muted":true}),
@@ -2645,6 +2653,7 @@ impl Player {
         let fresh_evidence = |t: Option<Instant>| {
             t.is_some_and(|t| t.elapsed() < Duration::from_secs(15))
         };
+        let mut restore_reason=Reason::MainContent;
         let restore_eligible = audio_allowed
             && !shared
             && self.owned
@@ -2661,15 +2670,18 @@ impl Player {
                     // Playing report must not restore audio while the TV's
                     // selected target is still pending. Early restore is
                     // already subject to the stricter receiver-ready gate.
-                    ((main && (!self.preroll_owned || self.pending_video.is_empty()) && fresh_evidence(self.main_at)) || early_ready)
+                    let confirmed=main && (!self.preroll_owned || self.pending_video.is_empty()) && fresh_evidence(self.main_at);
+                    if !confirmed{restore_reason=Reason::EarlyContent;}
+                    (confirmed || early_ready)
                         && self.roster_seen
                         && self.screen_present
                         && num(&s["controller_count"]) == Some(1.)
                 }
-                "off" => true,
+                "off" => {restore_reason=Reason::AutoMuteDisabled;true},
                 _ => {
-                    (matches!(s["playback"].as_i64(), Some(1 | 2))
-                        && fresh_evidence(self.content_at)) || early_ready
+                    let confirmed=matches!(s["playback"].as_i64(), Some(1 | 2)) && fresh_evidence(self.content_at);
+                    if !confirmed{restore_reason=Reason::EarlyContent;}
+                    confirmed || early_ready
                 }
             };
         if restore_eligible && !self.audio_suppressed {
@@ -2721,6 +2733,7 @@ impl Player {
                         self.unmute_sent.get_or_insert_with(Instant::now);
                         self.mute_sent = None;self.mute_sent_ad_started=None;
                         self.control_write_ticket=Some(self.control_writes.reserve(&mut s));
+                        self.selected_reason=Some(restore_reason);
                         return Some((
                             "setVolume".into(),
                             json!({"volume":s["volume"],"muted":false}),
@@ -2899,6 +2912,7 @@ impl Player {
                     self.seek_measure_at=self.seek.map(|(_,_,t)|t);s["seek_confirm_ms"]=Value::Null;
                     self.reserve_seek_write(&mut s);
                     self.control_write_ticket=Some(self.control_writes.reserve(&mut s));
+                    self.selected_reason=Some(Reason::SegmentMatch);
                     return Some(("seekTo".into(), json!({"newTime":end})));
                 }
             }
@@ -2917,6 +2931,7 @@ impl Player {
                 self.manual_deadline = Some(Instant::now() + Duration::from_secs(60));
                 self.reserve_autoplay(&mut s);
                 self.control_write_ticket=Some(self.control_writes.reserve(&mut s));
+                self.selected_reason=Some(Reason::AutoplayMismatch);
                 return Some(("setAutoplayMode".into(), json!({"autoplayMode":mode})));
             }
         }
@@ -2970,6 +2985,18 @@ mod tests {
     }
     fn dry_start(p:&mut Player){assert!(super::super::dry_run::start(&mut p.state.lock().unwrap()).is_ok());}
     fn dry_action(p:&Player,a:&str)->bool{super::super::dry_run::status(&p.state.lock().unwrap())["events"].as_array().unwrap().iter().any(|r|r["action"]==a&&r["phase"]=="would_send")}
+    #[test]
+    fn automatic_admission_reason_not_inferred_from_later_status(){
+        let mut p=player();dry_ready(&mut p);p.event("adPlaying",&json!({"adVideoId":"01234567890","adState":1,"isSkipEnabled":true}));
+        let (cmd,args)=p.tick().unwrap();assert_eq!(cmd,"skipAd");p.observe_auto_queued(&cmd,args["muted"].as_bool());
+        assert_eq!(p.state.lock().unwrap()["observability_summary"]["latest"]["reason"],"ad_skippable");
+        p.observe_auto_transport(false,true);assert_eq!(p.state.lock().unwrap()["observability_summary"]["latest"]["phase"],"transport_accepted");
+        p.reset();assert!(p.selected_reason.is_none());
+        let mut p=player();dry_ready(&mut p);p.event("adPlaying",&json!({"adVideoId":"01234567890","adState":1,"isSkipEnabled":false}));
+        let (cmd,args)=p.tick().unwrap();assert_eq!(cmd,"setVolume");p.observe_auto_queued(&cmd,args["muted"].as_bool());assert_eq!(p.state.lock().unwrap()["observability_summary"]["latest"]["reason"],"advertisement");
+        let mut p=player();dry_ready(&mut p);install_segment_fixture(&mut p,"abcdefghijk");p.lookup_diag_key=p.lookup_key.clone();let (cmd,args)=p.tick().unwrap();assert_eq!(cmd,"seekTo");p.observe_auto_queued(&cmd,args["muted"].as_bool());assert_eq!(p.state.lock().unwrap()["observability_summary"]["latest"]["reason"],"segment_match");
+        let mut p=autoplay_fixture();let (cmd,args)=p.tick().unwrap();p.observe_auto_queued(&cmd,args["muted"].as_bool());assert_eq!(p.state.lock().unwrap()["observability_summary"]["latest"]["reason"],"autoplay_mismatch");
+    }
     #[test]
     fn dry_run_skippable_and_unskippable_ads_do_not_dispatch_or_credit(){
         let mut p=player();dry_ready(&mut p);dry_start(&mut p);let stats=p.session.public();
