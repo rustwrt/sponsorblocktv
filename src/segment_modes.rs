@@ -9,7 +9,7 @@ pub const KEY: &str = "segment_category_modes";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode { Auto, Mark, Ignore }
 impl Mode {
-    fn parse(s: &str)->Option<Self>{ match s { "auto"=>Some(Self::Auto), "mark"=>Some(Self::Mark), "ignore"=>Some(Self::Ignore), _=>None } }
+    pub(crate) fn parse(s: &str)->Option<Self>{ match s { "auto"=>Some(Self::Auto), "mark"=>Some(Self::Mark), "ignore"=>Some(Self::Ignore), _=>None } }
     fn text(self)->&'static str{match self{Self::Auto=>"auto",Self::Mark=>"mark",Self::Ignore=>"ignore"}}
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -68,6 +68,9 @@ impl Plan {
     pub fn auto_categories(&self)->String{self.categories(|m|m==Mode::Auto)}
     pub fn fetch_categories(&self)->String{self.categories(|m|m!=Mode::Ignore)}
     pub fn mode(&self,cat:&str)->Mode{Self::index(cat).map(|i|self.0[i]).unwrap_or(Mode::Ignore)}
+    pub(crate) fn set_mode(&mut self,cat:&str,mode:Mode)->Option<()> {
+        self.0[Self::index(cat)?]=mode;Some(())
+    }
     pub fn write(&self,p:&mut Value){
         p[KEY]=json!(self.encode());p["skip_categories"]=json!(self.auto_categories());
     }

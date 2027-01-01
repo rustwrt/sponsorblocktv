@@ -5,9 +5,10 @@ use serde_json::{json, Value};
 pub const CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const PROTOCOL_API: u32 = 1;
 pub const ENGINE_METHODS: &[&str] = &[
-    "health", "status", "device.list", "device.show", "policy.get",
+    "health", "status", "device.list", "device.show", "policy.get", "policy.preview",
     "policy.set", "debug.events.start", "debug.events.read",
     "debug.events.stop", "playback.control", "command.status", "snooze.set", "channel.source", "observability.get", "settings.get", "settings.mutate",
+    "profiles.list", "profiles.get", "profiles.create", "profiles.update", "profiles.delete", "profiles.assign",
     #[cfg(feature = "handoff-runtime")]
     "handoff.apply",
 ];
@@ -27,6 +28,7 @@ pub fn info(binary: &str, capabilities: &[&str]) -> Value {
         "build_arch":option_env!("SBTV_BUILD_ARCH"),
         "handoff_api":if binary=="sponsorblocktv-engine" && cfg!(feature="handoff-runtime"){json!(1)}else{Value::Null},
         "protocol_api":PROTOCOL_API,
+        "profiles_offline_schema":if binary=="sponsorblocktv-engine"{json!(1)}else{Value::Null},
         "supported_protocols":[0,1], // shared core contract baseline
         "ipc_protocols":if binary=="sponsorblocktv-cast-bridge"{json!([])}else if binary=="sponsorblocktvctl"{json!([1])}else{json!([0,1])},
         "capabilities":capabilities,

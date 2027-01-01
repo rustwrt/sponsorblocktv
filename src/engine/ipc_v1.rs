@@ -22,6 +22,21 @@ impl ApiError {
     fn not_found() -> Self { Self::new("NOT_FOUND","Device or command not found",false) }
     fn internal() -> Self { Self::new("INTERNAL","Local operation failed",false) }
     fn limit() -> Self { Self::new("RESOURCE_LIMIT","Bounded command history is full",true) }
+    // Permanent request/data limits are not a full transient replay or
+    // command-history window. Keep the code and retryability distinct.
+    fn settings(e:super::settings::Error) -> Self {
+        use super::settings::Error;
+        match e {
+            Error::Invalid=>Self::invalid(),
+            Error::Conflict=>Self::new("CONFLICT","Settings changed; refresh before retrying",false),
+            Error::Busy=>Self::new("BUSY","TV playback or audio change in progress",false),
+            Error::NotFound=>Self::not_found(),
+            Error::PolicySize=>Self::new("POLICY_SIZE_LIMIT","Saved settings exceed 4095 bytes",false),
+            Error::ProfileLimit=>Self::new("PROFILE_LIMIT","Maximum 8 saved TV profiles",false),
+            Error::RevisionExhausted=>Self::new("SETTINGS_REVISION_EXHAUSTED","Settings revision exhausted",false),
+            Error::Storage=>Self::internal(),
+        }
+    }
 }
 type ApiResult = std::result::Result<Value,ApiError>;
 pub fn failure(id: Value, code: &'static str, message: &'static str, retryable: bool) -> Value {
@@ -114,17 +129,19 @@ pub struct Server {
     replay:VecDeque<Replay>,
     debug:HashMap<String,rustwrt_cast_core::survey_diag::Handle>,
     resources:ProcessResources,
+    profiles:Option<super::profile_runtime::Runtime>,
     #[cfg(any(test, feature = "handoff-runtime"))]
     trial_gate: Option<std::sync::Arc<super::quiesce_trial::Coordinator>>,
 }
 impl Server {
     pub(super) fn resource_snapshot(&mut self)->Value{self.resources.snapshot()}
+    pub(super) fn category_epoch(&self)->&str{&self.epoch}
     pub fn new()->super::Result<Self> {
         let mut bytes=[0u8;16];openssl::rand::rand_bytes(&mut bytes)?;
         Ok(Self::with_epoch(bytes.iter().map(|b|format!("{b:02x}")).collect()))
     }
     fn with_epoch(epoch:String)->Self {
-        Self{epoch,sequence:0,active:HashMap::new(),commands:VecDeque::new(),replay:VecDeque::new(),debug:HashMap::new(),resources:Default::default(),
+        Self{epoch,sequence:0,active:HashMap::new(),commands:VecDeque::new(),replay:VecDeque::new(),debug:HashMap::new(),resources:Default::default(),profiles:None,
             #[cfg(any(test, feature = "handoff-runtime"))] trial_gate: None,
         }
     }
@@ -170,6 +187,179 @@ impl Server {
         self.sequence=self.sequence.checked_add(1)?;
         Some(format!("{}:{}",self.epoch,self.sequence))
     }
+
+    pub(super) fn attach_profiles(&mut self,runtime:super::profile_runtime::Runtime){self.profiles=Some(runtime);}
+    pub(super) fn profiles_active(&self)->bool{self.profiles.is_some()}
+    pub(super) fn apply_profile_startup(&self,id:&str,policy:&mut Value)->super::Result<()>{
+        if let Some(r)=&self.profiles{r.apply_startup(id,policy).map_err(|_|"invalid shared profile startup")?;}
+        Ok(())
+    }
+    pub(super) fn add_profile_metadata(&self,value:&mut Value){
+        if let Some(rt)=&self.profiles {
+            if let Some(id)=value["id"].as_str() {
+                if let Ok(sel)=rt.public_selection(&self.epoch,id){
+                    value["profile_id"]=sel["profile_id"].clone();
+                    value["profile_revision"]=sel["revision"].clone();
+                }
+            }
+        }
+    }
+
+    fn shared_settings_state(&self,s:&Value)->Value{
+        let mut value=super::settings::state(s,&self.epoch);
+        if let Some(rt)=&self.profiles{
+            if let Some(o)=value.as_object_mut(){o.remove("presets");o.insert("profiles".into(),json!([]));}
+            value["undo_available"]=json!(s["id"].as_str().is_some_and(|id|rt.custom_undo_available(id,s)));
+        }
+        value
+    }
+    fn shared_custom_action(&mut self,devices:&[Device],id:&str,p:&Map<String,Value>)->ApiResult{
+        use super::profile_runtime::Outcome;
+        keys(p,&["id","revision","action"])?;
+        let local=self.profile_revision(p.get("revision").ok_or_else(ApiError::invalid)?)?;
+        let action=p.get("action").and_then(Value::as_str).ok_or_else(ApiError::invalid)?;
+        let rt=self.profiles.as_mut().ok_or_else(ApiError::internal)?;
+        let expected=rt.revision();
+        let result=match action{
+            "undo"=>rt.undo_custom(id,expected,local,devices),
+            "reset"=>rt.reset_custom(id,expected,local,devices),
+            _=>return Err(ApiError::new("UNSUPPORTED","Use shared Profiles",false)),
+        }.map_err(Self::profile_error)?;
+        let changed=match result{
+            Outcome::Unchanged{..}=>false,Outcome::Committed{..}=>true,
+            Outcome::CommittedUnconfirmed{..}=>return Err(ApiError::new("UNCONFIRMED","Profile durability unconfirmed; refresh",false)),
+        };
+        for d in devices{
+            let s=d.state.lock().map_err(|_|ApiError::new("UNCONFIRMED","TV settings unavailable; refresh",false))?;
+            if s["id"]==id{return Ok(json!({"changed":changed,"settings":self.shared_settings_state(&s),"policies":policies(&s)}))}
+        }
+        Err(ApiError::new("UNCONFIRMED","TV settings unavailable; refresh",false))
+    }
+
+    fn profile_error(error:super::profile_runtime::Error)->ApiError{
+        use super::{profile_runtime::Error as E,profile_registry::Error as R,profile_storage::Error as S,profile_projection::ProjectionError as P};
+        let code=match error {
+            E::Registry(R::Conflict|R::DuplicateId)|E::Storage(S::Conflict)|E::Projection(P::Conflict)|E::DeviceConflict=>"CONFLICT",
+            E::Registry(R::DuplicateName)=>"DUPLICATE_NAME",
+            E::Registry(R::InvalidId|R::InvalidName|R::InvalidPolicy)=>"INVALID_ARGUMENT",
+            E::Registry(R::NotFound)|E::NotActive=>"NOT_FOUND",
+            E::Registry(R::ProfileInUse)=>"PROFILE_IN_USE",
+            E::Registry(R::ProfileManaged)=>"PROFILE_MANAGED",
+            E::Registry(R::ProfileLimit)=>"PROFILE_LIMIT",
+            E::Registry(R::TvLimit)=>"TV_LIMIT",
+            E::Registry(R::PolicySizeLimit)=>"POLICY_SIZE_LIMIT",
+            E::Registry(R::RegistrySizeLimit)|E::Storage(S::TooLarge)=>"REGISTRY_SIZE_LIMIT",
+            E::Registry(R::RevisionExhausted)|E::Projection(P::RevisionExhausted)=>"SETTINGS_REVISION_EXHAUSTED",
+            E::Projection(P::Busy)=>"BUSY",
+            E::LifecycleRequired=>"UNSUPPORTED",
+            _=>"INTERNAL",
+        };
+        ApiError::new(code,"Shared profile operation not confirmed",false)
+    }
+    fn profile_revision(&self,token:&Value)->Result<u64,ApiError>{
+        let raw=token.as_str().ok_or_else(ApiError::invalid)?;
+        let (epoch,rev)=raw.split_once(':').ok_or_else(ApiError::invalid)?;
+        let n=rev.parse::<u64>().map_err(|_|ApiError::invalid())?;
+        if rev!=n.to_string(){return Err(ApiError::invalid())}
+        if epoch!=self.epoch{return Err(ApiError::new("CONFLICT","Profiles changed",false))}
+        Ok(n)
+    }
+    fn current_public_policy(devices:&[Device],id:&str)->ApiResult{
+        for d in devices{
+            let s=d.state.lock().map_err(|_|ApiError::internal())?;
+            if s["id"]==id{return Ok(policies(&s))}
+        }
+        Err(ApiError::not_found())
+    }
+    fn profiles_call(&mut self,devices:&[Device],method:&str,p:&Map<String,Value>)->ApiResult{
+        use super::{profile_registry::Operation,profile_runtime::Outcome};
+        if self.profiles.is_none(){return Err(ApiError::new("UNSUPPORTED","Shared profiles unavailable",false))}
+        if method=="profiles.list"{
+            keys(p,&[])?;return Ok(self.profiles.as_ref().unwrap().public_list(&self.epoch));
+        }
+        if method=="profiles.get"{
+            keys(p,&["id"])?;
+            let id=p.get("id").and_then(Value::as_str).ok_or_else(ApiError::invalid)?;
+            return self.profiles.as_ref().unwrap().public_get(&self.epoch,id).map_err(Self::profile_error);
+        }
+        let expected=self.profile_revision(p.get("revision").ok_or_else(ApiError::invalid)?)?;
+        let strv=|k:&str|p.get(k).and_then(Value::as_str).map(str::to_owned).ok_or_else(ApiError::invalid);
+        let (op,status,tv)=match method{
+            "profiles.create"=>{
+                keys(p,&["revision","name","policy"])?;
+                let mut bytes=[0u8;16];openssl::rand::rand_bytes(&mut bytes).map_err(|_|ApiError::internal())?;
+                (Operation::Create{id:bytes.iter().map(|b|format!("{b:02x}")).collect(),name:strv("name")?,policy:p["policy"].clone()},"created",None)
+            }
+            "profiles.update"=>{keys(p,&["revision","id","name","policy"])?;(Operation::Update{id:strv("id")?,name:strv("name")?,policy:p["policy"].clone()},"updated",None)}
+            "profiles.delete"=>{keys(p,&["revision","id"])?;(Operation::Delete{id:strv("id")?},"deleted",None)}
+            "profiles.assign"=>{
+                keys(p,&["revision","tv_id","profile_id"])?;
+                let tv=strv("tv_id")?;let selected=match p.get("profile_id"){Some(Value::Null)=>None,Some(Value::String(x))=>Some(x.clone()),_=>return Err(ApiError::invalid())};
+                (Operation::Assign{tv:tv.clone(),profile:selected},"assigned",Some(tv))
+            }
+            _=>return Err(ApiError::new("UNSUPPORTED","Unknown shared profile operation",false)),
+        };
+        let rt=self.profiles.as_mut().unwrap();
+        let outcome=rt.apply(op,expected,devices).map_err(Self::profile_error)?;
+        let status=match outcome{Outcome::Unchanged{..}=>"unchanged",Outcome::Committed{..}=>status,Outcome::CommittedUnconfirmed{..}=>return Err(ApiError::new("UNCONFIRMED","Profile durability unconfirmed; refresh",false))};
+        let mut result=json!({"status":status,"revision":rt.revision_token(&self.epoch)});
+        if let Some(id)=tv{
+            let sel=rt.public_selection(&self.epoch,&id).map_err(Self::profile_error)?;
+            result["profile_id"]=sel["profile_id"].clone();
+            result["policies"]=Self::current_public_policy(devices,&id).map_err(|_|ApiError::new("UNCONFIRMED","Profile state unavailable; refresh",false))?;
+        }
+        Ok(result)
+    }
+    // Shared registry is the only authority for profile-owned behavior and
+    // per-TV statistics consent; legacy policy sidecar APIs cannot bypass it.
+    fn shared_policy_value(&mut self,devices:&[Device],id:&str,key:&str,value:&str)->ApiResult{
+        use super::{profile_registry::Operation,profile_runtime::Outcome,profile_policy,profile_projection::BEHAVIOR_KEYS,segment_modes::{self,Mode,Plan}};
+        let rt=self.profiles.as_mut().ok_or_else(ApiError::internal)?;
+        let tv=rt.registry().tv(id).ok_or_else(ApiError::not_found)?;
+        let expected=rt.revision();
+        let op=if key=="statistics"{
+            if !matches!(value,"0"|"1"){return Err(ApiError::invalid())}
+            Operation::SetStatistics{tv:id.to_owned(),enabled:value=="1"}
+        }else{
+            if tv.selected().is_some(){return Err(ApiError::new("PROFILE_MANAGED","Settings managed by shared profile",false))}
+            let mut next=profile_policy::with_mirrors(rt.effective(id).ok_or_else(ApiError::not_found)?).ok_or_else(ApiError::internal)?;
+            if key=="segment_category_delta"{
+                let fields=value.split(':').collect::<Vec<_>>();
+                if fields.len()!=4||value.len()>96||!segment_modes::CATEGORIES.contains(&fields[1]){return Err(ApiError::invalid())}
+                if fields[0]!=self.epoch||next["skip_sponsorblock"]!="1"{return Err(ApiError::new("CONFLICT","Category settings changed",false))}
+                let from=Mode::parse(fields[2]).ok_or_else(ApiError::invalid)?;
+                let to=Mode::parse(fields[3]).ok_or_else(ApiError::invalid)?;
+                let mut plan=next[segment_modes::KEY].as_str().and_then(Plan::parse).ok_or_else(ApiError::internal)?;
+                if plan.mode(fields[1])!=from && plan.mode(fields[1])!=to{return Err(ApiError::new("CONFLICT","Category settings changed",false))}
+                plan.set_mode(fields[1],to).ok_or_else(ApiError::invalid)?;plan.write(&mut next);
+            }else{
+                if !BEHAVIOR_KEYS.contains(&key)&&!matches!(key,"mute_ads"|"skip_categories"){return Err(ApiError::invalid())}
+                if !valid(key,value){return Err(ApiError::invalid())}
+                next[key]=json!(value);
+                synchronize_audio_policy(&mut next,key,value);
+                synchronize_segment_policy(&mut next,key,value);
+            }
+            let policy=profile_policy::from_effective(&next).ok_or_else(ApiError::invalid)?;
+            Operation::SetCustom{tv:id.to_owned(),policy}
+        };
+        let changed=match rt.apply(op,expected,devices).map_err(Self::profile_error)?{
+            Outcome::Unchanged{..}=>false,Outcome::Committed{..}=>true,
+            Outcome::CommittedUnconfirmed{..}=>return Err(ApiError::new("UNCONFIRMED","Profile durability unconfirmed; refresh",false))
+        };
+        let policies=Self::current_public_policy(devices,id).map_err(|_|ApiError::new("UNCONFIRMED","Profile state unavailable; refresh",false))?;
+        Ok(json!({"saved":true,"changed":changed,"policies":policies}))
+    }
+    pub(super) fn legacy_shared_policy(&mut self,devices:&[Device],req:&Value)->Option<Value>{
+        self.profiles.as_ref()?;
+        let id=req["id"].as_str()?;
+        let key=req["key"].as_str()?;
+        let value=req["value"].as_str()?;
+        Some(match self.shared_policy_value(devices,id,key,value){
+            Ok(r)=>r,
+            Err(e)=>{let current=Self::current_public_policy(devices,id).unwrap_or(Value::Null);json!({"saved":false,"error_code":e.code,"policies":current})}
+        })
+    }
+
     fn enabled(&self,method:&str)->bool {identity::ENGINE_METHODS.contains(&method)}
     fn debug_manual_admission(&self,p:&Map<String,Value>,phase:&str,reason:Option<&str>){
         let Some(action)=p.get("action").and_then(Value::as_str).and_then(rustwrt_cast_core::survey_diag::manual_action) else{return};
@@ -179,7 +369,7 @@ impl Server {
         if let Ok(mut c)=h.lock(){c.manual_control(action,phase,reason,None);}
     }
     pub fn dispatch(&mut self,devices:&[Device],req:Value)->Value {
-        self.prune();
+        if req["method"]!="policy.preview"{self.prune();}
         let fallback=req["id"].as_str().filter(|s|safe_id(s,64)).map(str::to_owned);
         if req["v"]!=1 {
             return failure(json!(fallback),"VERSION","Unsupported protocol version",false);
@@ -199,7 +389,7 @@ impl Server {
             return if old.method==method && old.params==req["params"] {old.response.clone()}
                 else {reply(&id,Err(ApiError::new("CONFLICT","Request id already used",false)))};
         }
-        let mutation=matches!(method,"policy.set"|"playback.control"|"debug.events.start"|"debug.events.stop"|"snooze.set"|"settings.mutate");
+        let mutation=matches!(method,"policy.set"|"playback.control"|"debug.events.start"|"debug.events.stop"|"snooze.set"|"settings.mutate"|"profiles.create"|"profiles.update"|"profiles.delete"|"profiles.assign");
         if method=="playback.control"{self.debug_manual_admission(params,"requested",None);}
         if mutation && self.replay.len()>=MAX_HISTORY {
             if method=="playback.control"{self.debug_manual_admission(params,"rejected",Some("RESOURCE_LIMIT"));}
@@ -226,6 +416,7 @@ impl Server {
         response
     }
     fn call(&mut self,devices:&[Device],method:&str,p:&Map<String,Value>)->ApiResult {
+        if method.starts_with("profiles."){return self.profiles_call(devices,method,p)}
         if matches!(method,"health"|"status"|"device.list") {
             if !p.is_empty(){return Err(ApiError::invalid())}
             if method=="health" {
@@ -257,12 +448,19 @@ impl Server {
                 _=>Ok(c.stop()),
             };
         }
+        if method=="policy.set"&&self.profiles_active(){
+            keys(p,&["id","key","value"])?;let key=p.get("key").and_then(Value::as_str).ok_or_else(ApiError::invalid)?;
+            let val=policy_value(key,p.get("value").ok_or_else(ApiError::invalid)?)?;
+            return self.shared_policy_value(devices,device,key,&val);
+        }
+        if method=="settings.mutate"&&self.profiles_active() && p.get("action").and_then(Value::as_str)!=Some("schedule"){return self.shared_custom_action(devices,device,p)}
         let mut found=None;
         for d in devices {
             let s=d.state.lock().map_err(|_|ApiError::internal())?;
             if s["id"]==device {found=Some((d,s));break;}
         }
         let (d,mut s)=found.ok_or_else(ApiError::not_found)?;
+        if method=="policy.preview"{keys(p,&["id"])?;return Ok(super::policy_preview::snapshot(&s));}
         self.observe(&s);
         match method {
             "device.show"=>{keys(p,&["id"])?;Ok(json!({"device":self.snapshot(&s)}))}
@@ -282,21 +480,13 @@ impl Server {
                 next[key]=json!(&val);
                 synchronize_audio_policy(&mut next,key,&val);
                 synchronize_segment_policy(&mut next,key,&val);
-                super::settings::commit(&mut s,&d.policy,next,true).map_err(|_|ApiError::internal())?;
+                super::settings::commit(&mut s,&d.policy,next,true).map_err(ApiError::settings)?;
                 Ok(json!({"saved":true,"policies":policies(&s)}))
             }
-            "settings.get"=>{keys(p,&["id"])?;Ok(super::settings::state(&s,&self.epoch))}
+            "settings.get"=>{keys(p,&["id"])?;Ok(self.shared_settings_state(&s))}
             "settings.mutate"=>{
-                use super::settings::Error;
-                let changed=super::settings::mutate(&mut s,&d.policy,&self.epoch,p).map_err(|e|match e{
-                    Error::Invalid=>ApiError::invalid(),
-                    Error::Conflict=>ApiError::new("CONFLICT","Settings changed; refresh before retrying",false),
-                    Error::Busy=>ApiError::new("BUSY","TV playback or audio change in progress",false),
-                    Error::NotFound=>ApiError::not_found(),
-                    Error::Limit=>ApiError::limit(),
-                    Error::Storage=>ApiError::internal(),
-                })?;
-                Ok(json!({"changed":changed,"settings":super::settings::state(&s,&self.epoch),"policies":policies(&s)}))
+                let changed=if self.profiles_active(){super::settings::mutate_shared_schedule(&mut s,&d.policy,&self.epoch,p)}else{super::settings::mutate(&mut s,&d.policy,&self.epoch,p)}.map_err(ApiError::settings)?;
+                Ok(json!({"changed":changed,"settings":self.shared_settings_state(&s),"policies":policies(&s)}))
             }
             "snooze.set"=>{
                 keys(p,&["id","mode"])?;
@@ -344,6 +534,7 @@ impl Server {
     fn snapshot(&self,s:&Value)->Value {
         let mut out=public_snapshot_fields(s);
         out.insert("policy_overrides".into(),policies(s));
+        if let Some(rt)=&self.profiles{if let Some(id)=s["id"].as_str(){if let Ok(sel)=rt.public_selection(&self.epoch,id){out.insert("profile_id".into(),sel["profile_id"].clone());out.insert("profile_revision".into(),sel["revision"].clone());}}}
         out.insert("snooze".into(),super::snooze::status(s));
         out.insert("current_channel_ready".into(),json!(super::current_channel::ready(s)));
         out.insert("schedule".into(),super::settings::schedule_status(s));
@@ -464,6 +655,23 @@ mod tests {
         let snap=srv.dispatch(&devices,request("c3","status",json!({})));assert_eq!(snap["result"]["devices"][0]["current_channel_ready"],true);assert!(!snap.to_string().contains("_current_channel"));
         {let mut s=devices[0].state.lock().unwrap();crate::current_channel::invalidate(&mut s);}
         assert_eq!(srv.dispatch(&devices,request("c4","channel.source",json!({"id":"dev"})))["error"]["code"],"CONFLICT");assert!(rx.try_recv().is_err());
+    }
+    #[test]
+    fn policy_preview_has_no_command_state_or_replay_effects(){
+        let(d,rx)=fixture();let devices=[d];let mut srv=Server::with_epoch("epoch".into());
+        let before=devices[0].state.lock().unwrap().clone();
+        let counts=(srv.replay.len(),srv.commands.len(),srv.active.len(),srv.sequence);
+        let a=srv.dispatch(&devices,request("p1","policy.preview",json!({"id":"dev"})));
+        let b=srv.dispatch(&devices,request("p2","policy.preview",json!({"id":"dev"})));
+        assert_eq!(a["ok"],true);assert_eq!(a["result"],b["result"]);
+        assert_eq!(a["result"]["schema"],1);
+        assert_eq!(a["result"]["actions"]["skip_ad"]["state"],"additional_checks");
+        assert!(!a.to_string().contains("secret"));assert!(!a.to_string().contains("hidden"));
+        assert_eq!(srv.dispatch(&devices,request("p3","policy.preview",json!({"id":"dev","execute":true})))["error"]["code"],"INVALID_ARGUMENT");
+        assert_eq!(srv.dispatch(&devices,request("p4","policy.preview",json!({"id":"unknown"})))["error"]["code"],"NOT_FOUND");
+        assert_eq!(*devices[0].state.lock().unwrap(),before);
+        assert_eq!((srv.replay.len(),srv.commands.len(),srv.active.len(),srv.sequence),counts);
+        assert!(rx.try_recv().is_err());
     }
     #[test]
     fn observability_history_is_explicit_and_controller_identity_is_private(){
@@ -793,6 +1001,84 @@ mod tests {
         assert!(!status.to_string().contains("_undo_segment_target"));
     }
     #[test]
+    fn permanent_settings_bounds_have_distinct_api_errors_and_preserve_state(){
+        let (mut d,rx)=fixture();
+        let path=std::env::temp_dir().join(format!("sbtv-settings-ipc-limit-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        d.policy=path.clone();
+        {let mut s=d.state.lock().unwrap();s["policy_overrides"]=super::super::resolve_policy(&json!({}),&json!({}),&json!({})).unwrap();}
+        let devices=[d];let mut srv=Server::with_epoch("epoch".into());
+        for i in 0..8 {
+            let r=srv.dispatch(&devices,request(&format!("profile-{i}"),"settings.mutate",
+                json!({"id":"dev","revision":format!("epoch:{i}"),"action":"profile.save","name":format!("TV {i}")})));
+            assert_eq!(r["ok"],true,"{r}");
+        }
+        let before=devices[0].state.lock().unwrap().clone();
+        let bytes=std::fs::read(&path).unwrap();
+        let ninth=request("ninth","settings.mutate",json!({"id":"dev","revision":"epoch:8","action":"profile.save","name":"Ninth"}));
+        let result=srv.dispatch(&devices,ninth.clone());
+        assert_eq!(result,failure(json!("ninth"),"PROFILE_LIMIT","Maximum 8 saved TV profiles",false));
+        assert_eq!(srv.dispatch(&devices,ninth),result); // exact replay of rejection
+        assert_eq!(*devices[0].state.lock().unwrap(),before);
+        assert_eq!(std::fs::read(&path).unwrap(),bytes);
+        // An explicit delete frees capacity. Retrying the old request ID
+        // is still its original cached rejection, not a new mutation.
+        let r=srv.dispatch(&devices,request("delete","settings.mutate",json!({"id":"dev","revision":"epoch:8","action":"profile.delete","name":"TV 0"})));
+        assert_eq!(r["ok"],true);
+        assert_eq!(srv.dispatch(&devices,request("ninth","settings.mutate",json!({"id":"dev","revision":"epoch:8","action":"profile.save","name":"Ninth"}))),result);
+        let r=srv.dispatch(&devices,request("new-ninth","settings.mutate",json!({"id":"dev","revision":"epoch:9","action":"profile.save","name":"Ninth"})));
+        assert_eq!(r["ok"],true);
+        assert!(rx.try_recv().is_err());
+
+        // Synthetic exact storage boundary; the production writer consumes
+        // this same resolved-policy JSON. No profile-count error involved.
+        {
+            let mut s=devices[0].state.lock().unwrap();
+            let mut p=super::super::resolve_policy(&json!({}),&json!({}),&json!({})).unwrap();
+            p["padding"]=json!("");
+            let n=4095-serde_json::to_vec(&p).unwrap().len();
+            p["padding"]=json!("x".repeat(n));
+            assert_eq!(serde_json::to_vec(&p).unwrap().len(),4095);
+            assert_eq!(super::super::settings::commit(&mut s,&path,p,true),Ok(true));
+        }
+        let before=devices[0].state.lock().unwrap().clone();
+        let bytes=std::fs::read(&path).unwrap();
+        let revision=super::super::settings::revision_token(&before,"epoch");
+        let r=srv.dispatch(&devices,request("oversize-profile","settings.mutate",json!({"id":"dev","revision":revision,"action":"profile.save","name":"Extra"})));
+        assert_eq!(r,failure(json!("oversize-profile"),"POLICY_SIZE_LIMIT","Saved settings exceed 4095 bytes",false));
+        let r=srv.dispatch(&devices,request("oversize-policy","policy.set",json!({"id":"dev","key":"minimum_skip_length","value":60})));
+        assert_eq!(r,failure(json!("oversize-policy"),"POLICY_SIZE_LIMIT","Saved settings exceed 4095 bytes",false));
+        assert_eq!(*devices[0].state.lock().unwrap(),before);
+        assert_eq!(std::fs::read(&path).unwrap(),bytes);
+
+        // Counter overflow is not a full replay window and must not wrap
+        // or reset the revision. A smaller policy avoids size rejection.
+        {
+            let mut s=devices[0].state.lock().unwrap();
+            let p=super::super::resolve_policy(&json!({}),&json!({}),&json!({})).unwrap();
+            assert_eq!(super::super::settings::commit(&mut s,&path,p,true),Ok(true));
+            s["_settings_revision"]=json!(u64::MAX);
+        }
+        let before=devices[0].state.lock().unwrap().clone();
+        let bytes=std::fs::read(&path).unwrap();
+        let r=srv.dispatch(&devices,request("exhausted","settings.mutate",json!({"id":"dev","revision":format!("epoch:{}",u64::MAX),"action":"profile.save","name":"Another"})));
+        assert_eq!(r,failure(json!("exhausted"),"SETTINGS_REVISION_EXHAUSTED","Settings revision exhausted",false));
+        assert_eq!(*devices[0].state.lock().unwrap(),before);
+        assert_eq!(std::fs::read(&path).unwrap(),bytes);
+        assert!(rx.try_recv().is_err());
+        let _=std::fs::remove_file(path);
+    }
+    #[test]
+    fn command_history_bound_still_reports_retryable_resource_limit(){
+        let(d,rx)=fixture();let devices=[d];let mut srv=Server::with_epoch("epoch".into());
+        for i in 0..MAX_HISTORY {
+            srv.commands.push_back(CommandRecord{id:format!("epoch:{i}"),device:"dev".into(),state:"sent",updated:Instant::now()});
+        }
+        let r=srv.dispatch(&devices,request("command-full","playback.control",json!({"id":"dev","action":"next"})));
+        assert_eq!(r,failure(json!("command-full"),"RESOURCE_LIMIT","Bounded command history is full",true));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(srv.sequence,0);
+    }
+    #[test]
     fn typed_policy_validation_and_bounded_replay(){
         assert_eq!(policy_value("skip_ads",&json!(true)).unwrap(),"1");
         assert!(policy_value("skip_ads",&json!("1")).is_err());
@@ -804,7 +1090,7 @@ mod tests {
             let r=srv.dispatch(&devices,request(&format!("id{i}"),"playback.control",json!({"id":"dev","action":"invalid"})));
             assert_eq!(r["error"]["code"],"INVALID_ARGUMENT");
         }
-        assert_eq!(srv.dispatch(&devices,request("limit","playback.control",json!({"id":"dev","action":"next"})))["error"]["code"],"RESOURCE_LIMIT");
+        assert_eq!(srv.dispatch(&devices,request("limit","playback.control",json!({"id":"dev","action":"next"}))),failure(json!("limit"),"RESOURCE_LIMIT","Bounded command history is full",true));
     }
     #[test]
     fn debug_events_local_only_no_token_and_multi_tv() {

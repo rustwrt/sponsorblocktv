@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use serde_json::{json, Value};
 mod segment_modes;
+mod profile_cli;
 use std::{env, io::{self, Read, Write}, net::Shutdown, os::unix::net::UnixStream, path::{Path, PathBuf}, sync::atomic::{AtomicU32, Ordering}, thread, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 const MAX_REQ: usize = 8192;
 const MAX_RESP: usize = 262144;
@@ -23,7 +24,7 @@ fn io_fail(e: io::Error, connect: bool) -> Failure {
 }
 fn exit_code(code: &str) -> u8 { match code {
     "INVALID_ARGUMENT" => 2, "NOT_FOUND" => 3, "PERMISSION_DENIED" => 4,
-    "BUSY" | "CONFLICT" | "RESOURCE_LIMIT" => 5, "OFFLINE" | "NETWORK" => 6,
+    "BUSY" | "CONFLICT" | "RESOURCE_LIMIT" | "POLICY_SIZE_LIMIT" | "PROFILE_LIMIT" | "REGISTRY_SIZE_LIMIT" | "PROFILE_IN_USE" | "PROFILE_MANAGED" | "SETTINGS_REVISION_EXHAUSTED" => 5, "OFFLINE" | "NETWORK" => 6,
     "TIMEOUT" | "UNCONFIRMED" => 7, "UNSUPPORTED" | "VERSION" => 8, _ => 1,
 } }
 fn arg_id(s: &str) -> Result<&str> {
@@ -71,11 +72,14 @@ fn parse(args: &[&str]) -> Result<Command> { Ok(match args {
     ["devices","list"] => Command::Rpc("device.list",json!({})),
     ["devices","show",id] => Command::Rpc("device.show", json!({"id":arg_id(id)?})),
     ["policy","get",id] => Command::Rpc("policy.get", json!({"id":arg_id(id)?})),
+    ["policy","preview",id] => Command::Rpc("policy.preview", json!({"id":arg_id(id)?})),
     ["policy","set",id,key,value] => Command::Rpc("policy.set",json!({"id":arg_id(id)?,"key":key,"value":typed_policy(key,value)?})),
     ["channel-context",id] => Command::Rpc("channel.source",json!({"id":arg_id(id)?})),
+    ["profiles", ..] => { let (m,p)=profile_cli::parse_profiles(args).map_err(|e|invalid(e.message()))?; Command::Rpc(m,p) },
     ["settings","get",id] => Command::Rpc("settings.get",json!({"id":arg_id(id)?})),
     ["settings", action @ ("undo"|"reset"),id,revision] => Command::Rpc("settings.mutate",json!({"id":arg_id(id)?,"action":action,"revision":arg_id(revision)?})),
     ["settings", action @ ("profile.save"|"profile.apply"|"profile.delete"),id,revision,name] if !name.is_empty()&&name.len()<=64&&!name.chars().any(char::is_control) => Command::Rpc("settings.mutate",json!({"id":arg_id(id)?,"action":action,"revision":arg_id(revision)?,"name":name})),
+    ["settings","preset.apply",id,revision,preset @ ("balanced"|"aggressive"|"monitor")] => Command::Rpc("settings.mutate",json!({"id":arg_id(id)?,"action":"preset.apply","revision":arg_id(revision)?,"preset":preset})),
     ["settings","schedule",id,revision,value] if value.len()<=4096 => Command::Rpc("settings.mutate",json!({"id":arg_id(id)?,"action":"schedule","revision":arg_id(revision)?,"schedule":serde_json::from_str::<Value>(value).map_err(|_|invalid("invalid schedule JSON"))?})),
     ["observability",id]=>Command::Rpc("observability.get",json!({"id":arg_id(id)?})),
     ["snooze",id,mode] if matches!(*mode,"off"|"15m"|"1h"|"video") => Command::Rpc("snooze.set",json!({"id":arg_id(id)?,"mode":mode})),
@@ -120,7 +124,7 @@ fn call(path:&Path, method:&str, params:Value)->Result<Value>{
     if !rustwrt_cast_core::ipc_peer::same_uid(&s){return Err(fail("PERMISSION_DENIED","Untrusted engine peer"));}
     exchange(s,method,params)
 }
-const HELP:&str="sponsorblocktvctl [--json] [--socket PATH] COMMAND\n  version | core-info | health | status | watch [COUNT]\n  devices list | devices show ID\n  policy get ID | policy set ID KEY VALUE\n  snooze ID off|15m|1h|video\n  settings get ID | settings undo|reset ID REVISION\n  settings profile.save|profile.apply|profile.delete ID REVISION NAME\n  settings schedule ID REVISION JSON\n  channel-context ID (local read-only current-video proof)\n  observability ID (local activity/history snapshot)\n  playback ID play|pause|next|previous|back10|forward10|skip_ad|undo_segment\n  playback ID volume N|mute BOOL|seek SECONDS|skip_segment N|dpad KEY\n  playback ID play_video|queue_add|queue_next|queue_remove VIDEO_ID\n  playback ID queue_move VIDEO_ID up|down\n  command status ID COMMAND_ID\n  debug events start|read|stop ID (60s, 256 events, last 32 sanitized; same-UID Unix IPC, no token)\n  policy set ID auto_mute_mode off|normal|aggressive (mute_ads 1=normal 0=off)\n  connection is exactly connected|disconnected; connection_reason (null|offline|auth_error|network_error), retry_count and retry_in_ms are separate fields\n  scan/pair/config/stats/service and device mutations not supported in API v1.\n  watch polls every 2 seconds; --json requires finite COUNT 1..10.\n  Playback acceptance does not confirm execution; check command status.\n";
+const HELP:&str="sponsorblocktvctl [--json] [--socket PATH] COMMAND\n  version | core-info | health | status | watch [COUNT]\n  devices list | devices show ID\n  policy get ID | policy preview ID | policy set ID KEY VALUE\n  snooze ID off|15m|1h|video\n  settings get ID | settings undo|reset ID REVISION\n  settings profile.save|profile.apply|profile.delete ID REVISION NAME\n  settings preset.apply ID REVISION balanced|aggressive|monitor\n  settings schedule ID REVISION JSON\n  channel-context ID (local read-only current-video proof)\n  observability ID (local activity/history snapshot)\n  playback ID play|pause|next|previous|back10|forward10|skip_ad|undo_segment\n  playback ID volume N|mute BOOL|seek SECONDS|skip_segment N|dpad KEY\n  playback ID play_video|queue_add|queue_next|queue_remove VIDEO_ID\n  playback ID queue_move VIDEO_ID up|down\n  command status ID COMMAND_ID\n  debug events start|read|stop ID (60s, 256 events, last 32 sanitized; same-UID Unix IPC, no token)\n  policy set ID auto_mute_mode off|normal|aggressive (mute_ads 1=normal 0=off)\n  connection is exactly connected|disconnected; connection_reason (null|offline|auth_error|network_error), retry_count and retry_in_ms are separate fields\n  scan/pair/config/stats/service and device mutations not supported in API v1.\n  watch polls every 2 seconds; --json requires finite COUNT 1..10.\n  Playback acceptance does not confirm execution; check command status.\n";
 fn local_success(result:Value)->Value{json!({"v":1,"id":null,"ok":true,"result":result})}
 fn execute(path:&Path,cmd:Command,machine:bool)->Result<Value>{match cmd{
     Command::Help=>Ok(local_success(json!({"help":HELP}))),
@@ -146,6 +150,14 @@ fn main()->std::process::ExitCode{
 #[test]fn debug_and_auto_mute_parse(){let Command::Rpc(m,p)=parse(&["debug","events","start","dev"]).unwrap()else{panic!()};assert_eq!(m,"debug.events.start");assert_eq!(p,json!({"id":"dev"}));let Command::Rpc(m,_)=parse(&["debug","events","read","dev"]).unwrap()else{panic!()};assert_eq!(m,"debug.events.read");let Command::Rpc(m,_)=parse(&["debug","events","stop","dev"]).unwrap()else{panic!()};assert_eq!(m,"debug.events.stop");assert!(parse(&["debug","events","start"]).is_err());assert!(parse(&["debug","events","start","dev","token"]).is_err());let Command::Rpc(_,p)=parse(&["policy","set","dev","auto_mute_mode","aggressive"]).unwrap()else{panic!()};assert_eq!(p["value"],"aggressive");assert!(parse(&["policy","set","dev","auto_mute_mode","loud"]).is_err());}
 #[test]fn invalid_and_unsupported(){assert!(parse(&["playback","dev","volume","101"]).is_err());assert!(parse(&["playback","dev","seek","-1"]).is_err());assert!(parse(&["playback","dev","queue_add","x"]).is_err());assert_eq!(parse(&["pair","code"]).unwrap_err().code,"UNSUPPORTED");assert_eq!(exit_code("CONFLICT"),5);}
 #[test]fn bad_response(){assert_eq!(decode(br#"{"v":1,"id":"wrong","ok":true,"result":{}}"#,"correct").unwrap_err().code,"UNCONFIRMED");assert_eq!(decode(br#"{"v":1,"id":"correct","ok":false,"error":{"code":"BUSY","message":"busy","retryable":true}}"#,"correct").unwrap_err().code,"BUSY");assert!(decode(br#"{"v":1,"id":"correct","ok":true}"#,"correct").is_err());}
+#[test]fn settings_capacity_errors_keep_json_identity(){
+    for (code,retryable) in [("POLICY_SIZE_LIMIT",false),("PROFILE_LIMIT",false),("SETTINGS_REVISION_EXHAUSTED",false),("RESOURCE_LIMIT",true)] {
+        let bytes=serde_json::to_vec(&json!({"v":1,"id":"req","ok":false,"error":{"code":code,"message":"limit","retryable":retryable}})).unwrap();
+        let err=decode(&bytes,"req").unwrap_err();
+        assert_eq!(err.code,code);assert_eq!(err.retryable,retryable);
+        assert_eq!(err.id.as_deref(),Some("req"));assert_eq!(exit_code(&err.code),5);
+    }
+}
 #[test]fn socket_exchange(){let(c,mut s)=UnixStream::pair().unwrap();let worker=thread::spawn(move||{let mut b=Vec::new();s.read_to_end(&mut b).unwrap();let r:Value=serde_json::from_slice(&b).unwrap();assert_eq!(r["method"],"status");serde_json::to_writer(&mut s,&json!({"v":1,"id":r["id"],"ok":true,"result":{"devices":[{"id":"dev","connection":"disconnected","connection_reason":"offline","retry_count":2,"retry_in_ms":1000,"policy_overrides":{"auto_mute_mode":"aggressive","mute_ads":"0"}}]}})).unwrap();});let r=exchange(c,"status",json!({})).unwrap();assert_eq!(r["result"]["devices"],json!([{"id":"dev","connection":"disconnected","connection_reason":"offline","retry_count":2,"retry_in_ms":1000,"policy_overrides":{"auto_mute_mode":"aggressive","mute_ads":"0"}}]));worker.join().unwrap();}
 #[test]fn two_state_help(){assert!(HELP.contains("connection is exactly connected|disconnected"));assert!(HELP.contains("retry_count"));assert!(!HELP.contains("checking"));assert!(!HELP.contains("reconnecting"));}
 }

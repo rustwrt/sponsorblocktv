@@ -19,9 +19,16 @@ mod snooze;
 mod segment_undo;
 mod current_channel;
 mod observability;
+mod policy_preview;
 #[path="../segment_modes.rs"]
 mod segment_modes;
 mod settings;
+mod profile_registry;
+mod profile_storage;
+mod profile_projection;
+mod profile_policy;
+mod profile_runtime;
+mod profile_offline;
 use net::Result;
 use serde_json::{json, Value};
 use std::{
@@ -233,6 +240,66 @@ pub fn normalize_connection(s: &mut Value) {
         s["retry_in_ms"] = Value::Null;
     }
 }
+
+fn read_shared_policy_sidecar(path:&Path)->Result<Value>{
+    let saved=match fs::symlink_metadata(path){
+        Ok(meta) if meta.file_type().is_file()&&meta.len()<=4096=>ipc_v1::parse(&fs::read(path)?)?,
+        Ok(_)=>return Err("unsafe legacy profile policy".into()),
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>json!({}),
+        Err(e)=>return Err(e.into()),
+    };
+    if !saved.is_object(){return Err("invalid legacy policy".into())}
+    Ok(saved)
+}
+fn shared_local_policy(cfg:&Value,d:&Value,path:&Path)->Result<Value>{
+    // Once canonical behavior exists, stale legacy copies must not affect
+    // it. The sidecar still owns schedule; never silently discard a bad one.
+    let saved=read_shared_policy_sidecar(path)?;
+    let mut local=json!({});
+    if let Some(schedule)=saved.get("automation_schedule"){
+        if !settings::valid_schedule(schedule){return Err("invalid TV schedule".into())}
+        local["automation_schedule"]=schedule.clone();
+    }
+    resolve_policy(cfg,d,&local)
+}
+fn open_profile_runtime(dir:&Path,cfg:&Value,configured:&[Value])->Result<profile_runtime::Runtime>{
+    use profile_registry::{LegacyProfile,LegacyTv};
+    // Read canonical IDs first. Runtime will load and CAS the same store
+    // under the existing daemon/lifecycle lock; old behavior isn't authority.
+    let store=profile_storage::Store::open(dir).map_err(|_|"Shared profile storage unavailable")?;
+    let known=store.load(&ipc_v1::parse,&profile_policy::normalize).map_err(|_|"Shared profile registry unavailable")?;
+    let mut legacy=Vec::with_capacity(configured.len());
+    for d in configured {
+        let screen=d["screen_id"].as_str().ok_or("invalid configured screen")?;
+        let id=md5(screen);
+        let path=dir.join(format!("tv-policy-{id}.json"));
+        if let Some(row)=known.as_ref().and_then(|r|r.registry.tv(&id)){
+            // Validate independent schedule before any registry reconciliation.
+            let _=shared_local_policy(cfg,d,&path)?;
+            legacy.push(LegacyTv{id,custom:row.custom().clone(),statistics:row.statistics(),profiles:vec![]});
+            continue;
+        }
+        let saved=read_shared_policy_sidecar(&path)?;
+        if saved.get("automation_schedule").is_some_and(|s|!settings::valid_schedule(s)){return Err("invalid TV schedule".into())}
+        let effective=resolve_policy(cfg,d,&saved)?;
+        let custom=profile_policy::from_effective(&effective).ok_or("invalid effective policy")?;
+        let statistics=effective["statistics"]=="1";
+        let mut profiles=Vec::new();
+        if let Some(raw)=saved.get("tv_profiles"){
+            if !settings::valid_profiles(raw){return Err("invalid legacy saved profiles".into())}
+            for row in raw.as_array().ok_or("invalid legacy profiles")? {
+                let name=row["name"].as_str().ok_or("invalid legacy profile name")?.to_owned();
+                let policy=profile_policy::from_effective(&row["policies"]).ok_or("invalid legacy profile policy")?;
+                let mut bytes=[0u8;16];openssl::rand::rand_bytes(&mut bytes)?;
+                let profile_id=bytes.iter().map(|b|format!("{b:02x}")).collect();
+                profiles.push(LegacyProfile{id:profile_id,name,policy});
+            }
+        }
+        legacy.push(LegacyTv{id,custom,statistics,profiles});
+    }
+    profile_runtime::Runtime::open(dir,legacy).map_err(|_|"Shared profile registry unavailable".into())
+}
+
 fn rpc(devices: &[Device], mut req: Value, server: &mut ipc_v1::Server) -> Result<Value> {
     // Admission guard around the legacy mutation path; no update RPC yet.
     #[cfg(any(test, feature = "handoff-runtime"))]
@@ -240,11 +307,12 @@ fn rpc(devices: &[Device], mut req: Value, server: &mut ipc_v1::Server) -> Resul
         server.trial_mutation().map_err(|_| "upgrade preparation in progress")?
     } else { None };
     if req["method"] == "status" {
-        let snapshots=devices.iter().map(|d|{let mut snapshot=d.state.lock().unwrap().clone();if let Some(o)=snapshot.as_object_mut(){o.remove("_command_ticket");o.remove("_undo_segment_target");o.remove("_segment_policy_epoch");o.remove("_observability_history");}snooze::sanitize_snapshot(&mut snapshot);current_channel::sanitize_snapshot(&mut snapshot);settings::sanitize_legacy(&mut snapshot);normalize_connection(&mut snapshot);snapshot}).collect::<Vec<_>>();
+        let snapshots=devices.iter().map(|d|{let mut snapshot=d.state.lock().unwrap().clone();if let Some(o)=snapshot.as_object_mut(){o.remove("_command_ticket");o.remove("_undo_segment_target");o.remove("_segment_policy_epoch");o.remove("_observability_history");}snooze::sanitize_snapshot(&mut snapshot);current_channel::sanitize_snapshot(&mut snapshot);settings::sanitize_legacy(&mut snapshot);server.add_profile_metadata(&mut snapshot);if snapshot["policy_ready"]==true{snapshot["category_edit_epoch"]=json!(server.category_epoch());}normalize_connection(&mut snapshot);snapshot}).collect::<Vec<_>>();
         let mut result=json!({"resources":server.resource_snapshot()});
         result["devices"]=Value::Array(snapshots);
         return Ok(result);
     }
+    if req["method"]=="policy" && server.profiles_active(){return server.legacy_shared_policy(devices,&req).ok_or_else(||"invalid shared policy request".into())}
     for d in devices {
         let mut s = d.state.lock().unwrap();
         if s["id"] != req["id"] {
@@ -253,6 +321,19 @@ fn rpc(devices: &[Device], mut req: Value, server: &mut ipc_v1::Server) -> Resul
         if req["method"] == "policy" {
             let key = req["key"].as_str().ok_or("key")?;
             let val = req["value"].as_str().ok_or("value")?;
+            if key=="segment_category_delta" {
+                let result=settings::set_category_delta(&mut s,&d.policy,server.category_epoch(),val);
+                let mut p=s["policy_overrides"].clone();settings::public_policy(&mut p);
+                return Ok(match result {
+                    Ok(changed)=>json!({"saved":true,"changed":changed,"policies":p}),
+                    Err(e)=>{
+                        use settings::Error;
+                        let code=match e{Error::Conflict=>"CONFLICT",Error::PolicySize=>"POLICY_SIZE_LIMIT",Error::RevisionExhausted=>"SETTINGS_REVISION_EXHAUSTED",
+                            Error::Invalid=>"INVALID_ARGUMENT",_=>"UNCONFIRMED"};
+                        json!({"saved":false,"error_code":code,"policies":p})
+                    }
+                });
+            }
             if !valid(key, val) {
                 return Err("invalid policy".into());
             }
@@ -333,6 +414,10 @@ fn serve_inner(mut socket: UnixStream, devices: &[Device], server: &mut ipc_v1::
 }
 fn run() -> Result<()> {
     let args: Vec<_> = env::args().collect();
+    if args.get(1).is_some_and(|a| a=="profiles-offline-plan") {
+        if args.len()!=2 { return Err("usage".into()); }
+        return profile_offline::run();
+    }
     let socket = socket_path();
     if args.get(1).is_some_and(|a| a == "core-info") {
         if args.len()!=2 {println!("{{\"error\":\"usage\"}}");std::process::exit(2);}
@@ -445,6 +530,15 @@ fn run() -> Result<()> {
     }
     let configured = cfg["devices"].as_array().ok_or("devices")?;
     if configured.len() > 64 { return Err("too many devices".into()); }
+    if cfg["shared_profiles_schema"]==1 {
+        server.attach_profiles(open_profile_runtime(&dir,&cfg,configured)?);
+    } else {
+        match fs::symlink_metadata(dir.join("profiles-v1.json")){
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+            Ok(_)=>return Err("Shared profiles require compatible backend configuration".into()),
+            Err(e)=>return Err(e.into()),
+        }
+    }
     #[cfg(feature = "handoff-runtime")]
     let gate = quiesce_trial::Coordinator::new(0..configured.len() as u32);
     #[cfg(feature = "handoff-runtime")]
@@ -455,11 +549,12 @@ fn run() -> Result<()> {
         let id = md5(&screen);
         let controller = md5(&format!("rustwrt-sponsorblocktv:{seed}:{screen}"));
         let path = dir.join(format!("tv-policy-{id}.json"));
-        let p = policy(&cfg, d, &path)?;
+        let mut p = if server.profiles_active(){shared_local_policy(&cfg,d,&path)?}else{policy(&cfg,d,&path)?};
+        server.apply_profile_startup(&id,&mut p)?;
         let baseline=resolve_policy(&cfg,d,&json!({}))?;
         let stats = dir.join(format!("tv-stats-{id}.json"));
         let state = Arc::new(Mutex::new(
-            json!({"id":id,"name":d["name"],"config_section":d["config_section"],"connection":"disconnected","debug_capture_offline_supported":true,"connection_reason":null,"retry_count":0,"retry_in_ms":0,"policy_overrides":p,"_settings_baseline":baseline,"policy_ready":true,"command_pending":false,"segments":[],"queue_requests":[],"controllers":[],"controller_changes":[],"volume":-1,"playback":-2}),
+            json!({"id":id,"name":d["name"],"config_section":d["config_section"],"connection":"disconnected","debug_capture_offline_supported":true,"connection_reason":null,"retry_count":0,"retry_in_ms":0,"policy_overrides":p,"_settings_baseline":baseline,"_settings_audio_busy":false,"policy_ready":true,"command_pending":false,"segments":[],"queue_requests":[],"controllers":[],"controller_changes":[],"volume":-1,"playback":-2}),
         ));
         let (tx, rx) = mpsc::sync_channel(1);
         devices.push(Device {
@@ -516,6 +611,21 @@ mod api_tests {
         client.shutdown(std::net::Shutdown::Write)?;
         serve(server, devices, &mut ipc_v1::Server::new()?)?;
         Ok(serde_json::from_reader(client)?)
+    }
+    #[test]
+    fn shared_startup_ignores_obsolete_behavior_but_preserves_valid_schedule()->Result<()>{
+        let name=format!("sbtv-local-policy-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos());
+        let path=std::env::temp_dir().join(name);
+        let schedule=json!({"enabled":true,"windows":[{"days":127,"start":60,"end":120}]});
+        fs::write(&path,json!({"auto_mute_mode":"obsolete","segment_category_modes":"obsolete","tv_profiles":"obsolete","automation_schedule":schedule}).to_string())?;
+        let policy=shared_local_policy(&json!({}),&json!({}),&path)?;
+        assert_eq!(policy["automation_schedule"],schedule);
+        assert_eq!(policy["auto_mute_mode"],"normal");
+        assert!(policy.get("tv_profiles").is_none());
+        fs::write(&path,json!({"automation_schedule":{"enabled":true,"windows":[]}}).to_string())?;
+        assert!(shared_local_policy(&json!({}),&json!({}),&path).is_err());
+        fs::remove_file(path)?;
+        Ok(())
     }
     #[test]
     fn rpc_status_control_and_busy() -> Result<()> {
