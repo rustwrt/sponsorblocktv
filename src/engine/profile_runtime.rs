@@ -141,6 +141,9 @@ impl Runtime {
                 }
             }
         };
+        // Durable registry publication precedes initialization evidence.
+        // No worker starts until the sentinel is valid and durable.
+        store.ensure_initialized(&snapshot)?;
         Ok(Self{store,registry,snapshot,active})
     }
 
@@ -302,6 +305,7 @@ impl Runtime {
         let index=self.device_index(devices,&affected)?;
         // Serialization, temp creation/write/fsync outside worker locks.
         // Existing writer admission is retained by caller throughout.
+        self.store.ensure_initialized(&self.snapshot)?;
         let disk=self.store.stage(Expected::Present(self.snapshot.clone()),&change.next)?;
 
         // Stable ordering by ID. Hold ALL affected state guards through
@@ -492,6 +496,19 @@ mod tests {
     fn worker(registry:&Registry,id:&str)->(Device,std::sync::mpsc::Receiver<Value>){
         let (tx,rx)=std::sync::mpsc::sync_channel(1);
         (Device{state:std::sync::Arc::new(std::sync::Mutex::new(state(registry,id))),tx,policy:std::path::PathBuf::new()},rx)
+    }
+    #[test]
+    fn startup_marker_blocks_missing_registry_instead_of_legacy_reseed(){
+        let lab=Lab::open();
+        let rt=Runtime::open_store(Store::open_test(&lab.0).unwrap(),vec![legacy(100,true)]).unwrap();
+        let marker=lab.0.join("profiles-v1.seeded");
+        assert_eq!(std::fs::read(&marker).unwrap().as_slice(),b"profiles-v1\n");
+        drop(rt);
+        std::fs::remove_file(lab.0.join("profiles-v1.json")).unwrap();
+        assert!(matches!(Runtime::open_store(Store::open_test(&lab.0).unwrap(),vec![legacy(100,false)]),
+            Err(Error::Storage(profile_storage::Error::MissingInitializedRegistry))));
+        assert!(!lab.0.join("profiles-v1.json").exists());
+        assert_eq!(std::fs::read(&marker).unwrap().as_slice(),b"profiles-v1\n");
     }
     #[test]
     fn real_local_registry_transaction_blocks_all_then_publishes_once(){

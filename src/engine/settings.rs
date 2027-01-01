@@ -88,12 +88,21 @@ pub(super) fn state(s:&Value,epoch:&str)->Value{
 pub(super) fn public_policy(p:&mut Value){
     if let Some(o)=p.as_object_mut(){o.remove("tv_profiles");o.remove("automation_schedule");}
 }
+// Redact only a PUBLIC snapshot, never the worker's live counter fields.
+// The worker will refresh its visibility cache on its next loop; clearing
+// live fields here could lose visibility after a rapid Off -> On transition.
+pub(super) fn redact_disabled_statistics(s:&mut Value){
+    if s["policy_overrides"]["statistics"]=="0"{
+        for key in ["segment_stats","lifetime_stats","period_stats"]{s[key]=Value::Null;}
+    }
+}
 pub(super) fn sanitize_legacy(s:&mut Value){
     // New real device states advertise the small schedule capability; legacy
     // fixtures or states without a resolved baseline remain unchanged.
     if s.get("_settings_baseline").is_some(){s["schedule"]=schedule_status(s);}
     if let Some(o)=s.as_object_mut(){for k in ["_settings_revision","_settings_undo","_settings_baseline",AUDIO_BUSY_KEY,super::profile_runtime::CUSTOM_UNDO_KEY]{o.remove(k);}}
     if let Some(p)=s.get_mut("policy_overrides"){public_policy(p);}
+    redact_disabled_statistics(s);
 }
 /// Save on disk first, then publish policy and one-level Undo atomically
 /// under the existing per-device state mutex. No-op does not write flash.

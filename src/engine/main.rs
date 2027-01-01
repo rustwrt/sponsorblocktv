@@ -262,6 +262,15 @@ fn shared_local_policy(cfg:&Value,d:&Value,path:&Path)->Result<Value>{
     }
     resolve_policy(cfg,d,&local)
 }
+// A missing marker is the older backend's legacy contract. An explicitly
+// present unknown/malformed marker must not silently select that contract.
+fn shared_profile_mode(cfg:&Value)->Result<bool>{
+    match cfg.get("shared_profiles_schema"){
+        None=>Ok(false),
+        Some(v) if v.as_u64()==Some(1)=>Ok(true),
+        Some(_)=>Err("Unsupported shared profile configuration".into()),
+    }
+}
 fn open_profile_runtime(dir:&Path,cfg:&Value,configured:&[Value])->Result<profile_runtime::Runtime>{
     use profile_registry::{LegacyProfile,LegacyTv};
     // Read canonical IDs first. Runtime will load and CAS the same store
@@ -508,7 +517,9 @@ fn run() -> Result<()> {
     #[cfg(not(feature = "handoff-runtime"))]
     let (listener,_daemon_lock)=ipc_socket::bind(&socket)?;
     let mut server=ipc_v1::Server::new()?;
-    let cfg:Value=serde_json::from_slice(&cfg_bytes)?;
+    // The generated config must have a single unambiguous schema marker.
+    let cfg:Value=ipc_v1::parse(&cfg_bytes)?;
+    let shared_profiles=shared_profile_mode(&cfg)?;
     #[cfg(feature = "handoff-runtime")]
     let config_digest=handoff_runtime::config_digest(&cfg_bytes);
     let seedpath = dir.join("controller-id");
@@ -530,13 +541,15 @@ fn run() -> Result<()> {
     }
     let configured = cfg["devices"].as_array().ok_or("devices")?;
     if configured.len() > 64 { return Err("too many devices".into()); }
-    if cfg["shared_profiles_schema"]==1 {
+    if shared_profiles {
         server.attach_profiles(open_profile_runtime(&dir,&cfg,configured)?);
     } else {
-        match fs::symlink_metadata(dir.join("profiles-v1.json")){
-            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
-            Ok(_)=>return Err("Shared profiles require compatible backend configuration".into()),
-            Err(e)=>return Err(e.into()),
+        for name in ["profiles-v1.json","profiles-v1.seeded"]{
+            match fs::symlink_metadata(dir.join(name)){
+                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+                Ok(_)=>return Err("Shared profiles require compatible backend configuration".into()),
+                Err(e)=>return Err(e.into()),
+            }
         }
     }
     #[cfg(feature = "handoff-runtime")]
@@ -611,6 +624,15 @@ mod api_tests {
         client.shutdown(std::net::Shutdown::Write)?;
         serve(server, devices, &mut ipc_v1::Server::new()?)?;
         Ok(serde_json::from_reader(client)?)
+    }
+    #[test]
+    fn shared_profile_schema_explicit_invalid_marker_fails_closed(){
+        assert!(!shared_profile_mode(&json!({})).unwrap());
+        assert!(shared_profile_mode(&json!({"shared_profiles_schema":1})).unwrap());
+        for marker in [json!(0),json!(2),json!(-1),json!("1"),json!(1.0),json!(true),Value::Null,json!({})]{
+            assert!(shared_profile_mode(&json!({"shared_profiles_schema":marker})).is_err());
+        }
+        assert!(ipc_v1::parse(br#"{"shared_profiles_schema":2,"shared_profiles_schema":1}"#).is_err());
     }
     #[test]
     fn shared_startup_ignores_obsolete_behavior_but_preserves_valid_schedule()->Result<()>{

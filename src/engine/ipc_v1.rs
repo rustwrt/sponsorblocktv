@@ -249,6 +249,7 @@ impl Server {
             E::Registry(R::TvLimit)=>"TV_LIMIT",
             E::Registry(R::PolicySizeLimit)=>"POLICY_SIZE_LIMIT",
             E::Registry(R::RegistrySizeLimit)|E::Storage(S::TooLarge)=>"REGISTRY_SIZE_LIMIT",
+            E::Storage(S::MissingInitializedRegistry)=>"PROFILE_REGISTRY_MISSING",
             E::Registry(R::RevisionExhausted)|E::Projection(P::RevisionExhausted)=>"SETTINGS_REVISION_EXHAUSTED",
             E::Projection(P::Busy)=>"BUSY",
             E::LifecycleRequired=>"UNSUPPORTED",
@@ -558,7 +559,9 @@ impl Server {
             out.insert("segments".into(),Value::Array(a.iter().take(1024).map(|seg|{let mut row=json!({"start":seg["start"],"end":seg["end"]}); if seg["mode"]=="mark"{row["mode"]=json!("mark");} row}).collect()));
         }
         out.insert("command_id".into(),s["id"].as_str().and_then(|id|self.active.get(id)).map(|id|json!(id)).unwrap_or(Value::Null));
-        Value::Object(out)
+        let mut snapshot=Value::Object(out);
+        super::settings::redact_disabled_statistics(&mut snapshot);
+        snapshot
     }
 }
 // Keep a sorted allowlist for the v1 snapshot. Normalization uses the same
@@ -644,6 +647,45 @@ mod tests {
         (d,rx)
     }
     fn request(id:&str,method:&str,params:Value)->Value{json!({"v":1,"id":id,"method":method,"params":params})}
+    #[test]
+    fn consent_off_redacts_cached_statistics_immediately_without_worker_refresh(){
+        let(d,rx)=fixture();let devices=[d];let mut srv=Server::with_epoch("epoch".into());
+        {
+            let mut s=devices[0].state.lock().unwrap();
+            // Mimic the state immediately after a durable consent mutation,
+            // before any Player refresh (including rapid Off -> On).
+            s["policy_overrides"]["statistics"]=json!("0");
+            s["segment_stats"]=json!({"ad_mutes":3});
+            s["lifetime_stats"]=json!({"ad_mutes":7});
+            let row=json!({"start_day":20816,"end_day":20816,"partial":false,
+                "skips":1,"ad_skips":0,"ad_mutes":2,"seconds":1.0,"ad_seconds":0.0,"total_seconds":1.0});
+            s["period_stats"]=json!({"basis":"utc","day":row.clone(),"week":row.clone(),"month":row});
+        }
+        let before=devices[0].state.lock().unwrap().clone();
+        let status=srv.dispatch(&devices,request("off-status","status",json!({})));
+        let show=srv.dispatch(&devices,request("off-show","device.show",json!({"id":"dev"})));
+        let legacy=super::super::rpc(&devices,json!({"method":"status"}),&mut srv).unwrap();
+        let views=[&status["result"]["devices"][0],&show["result"]["device"],&legacy["devices"][0]];
+        for view in views{
+            assert_eq!(view["policy_overrides"]["statistics"],"0");
+            for key in ["segment_stats","lifetime_stats","period_stats"]{
+                assert_eq!(view.get(key),Some(&Value::Null),"{key}");
+            }
+        }
+        assert_eq!(*devices[0].state.lock().unwrap(),before);
+        assert!(rx.try_recv().is_err());
+        // No worker tick: re-enabling must still see retained counters.
+        devices[0].state.lock().unwrap()["policy_overrides"]["statistics"]=json!("1");
+        let status=srv.dispatch(&devices,request("on-status","status",json!({})));
+        let legacy=super::super::rpc(&devices,json!({"method":"status"}),&mut srv).unwrap();
+        for view in [&status["result"]["devices"][0],&legacy["devices"][0]]{
+            assert_eq!(view["segment_stats"]["ad_mutes"],3);
+            assert_eq!(view["lifetime_stats"]["ad_mutes"],7);
+            assert_eq!(view["period_stats"]["day"]["ad_mutes"],2);
+        }
+        assert_eq!(devices[0].state.lock().unwrap()["period_stats"],before["period_stats"]);
+        assert!(rx.try_recv().is_err());
+    }
     #[test]
     fn current_channel_is_local_read_only_and_generation_bound(){
         let(d,rx)=fixture();let devices=[d];let mut srv=Server::with_epoch("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into());

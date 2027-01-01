@@ -29,6 +29,7 @@ pub fn info(binary: &str, capabilities: &[&str]) -> Value {
         "handoff_api":if binary=="sponsorblocktv-engine" && cfg!(feature="handoff-runtime"){json!(1)}else{Value::Null},
         "protocol_api":PROTOCOL_API,
         "profiles_offline_schema":if binary=="sponsorblocktv-engine"{json!(1)}else{Value::Null},
+        "profiles_marker_schema":if binary=="sponsorblocktv-engine"{json!(1)}else{Value::Null},
         "supported_protocols":[0,1], // shared core contract baseline
         "ipc_protocols":if binary=="sponsorblocktv-cast-bridge"{json!([])}else if binary=="sponsorblocktvctl"{json!([1])}else{json!([0,1])},
         "capabilities":capabilities,

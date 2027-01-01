@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::{AtomicBool,Ordering};
 fn text(v: &Value) -> &str {
     v.as_str().unwrap_or("")
 }
@@ -624,6 +625,13 @@ fn receiver_display_name(d: &Value, screen: &str, private_ids: &[&str])
     (None,status,fields,info_status,info_fields)
 }
 
+// One exact autoplay POST owns this ticket. Dropping an unqueued ticket,
+// a canceled queued Post, or a terminal writer job releases its reservation.
+// The Player keeps only an independent observer after handing the ticket over.
+pub(super) struct AutoplayTicket(Arc<AtomicBool>);
+impl Drop for AutoplayTicket {
+    fn drop(&mut self){self.0.store(false,Ordering::Release);}
+}
 pub struct Player {
     debug: rustwrt_cast_core::survey_diag::Handle,
     state: State,
@@ -691,6 +699,8 @@ pub struct Player {
     pending: Option<(Value, Value, Value, Instant)>,
     command_measure_valid: bool,
     manual_deadline: Option<Instant>,
+    autoplay_active: Option<Arc<AtomicBool>>,
+    autoplay_ticket: Option<AutoplayTicket>,
     seek: Option<(f64, f64, Instant)>,
     seek_measure_at: Option<Instant>,
     undo: super::segment_undo::UndoWindow,
@@ -776,6 +786,8 @@ impl Player {
             pending: None,
             command_measure_valid: false,
             manual_deadline: None,
+            autoplay_active: None,
+            autoplay_ticket: None,
             seek: None,
             seek_measure_at: None,
             undo: Default::default(),
@@ -814,7 +826,7 @@ impl Player {
         s["connection"] == "disconnected" && s["muted"] != true
             && s["command_pending"] == false && s["ad_active"] != true
             && s["ad_skip_pending"] != true && s["auto_seek_pending"] != true
-            && !self.owned && self.owned_volume.is_none() && self.restore.is_none()
+            && !self.autoplay_pending() && !self.owned && self.owned_volume.is_none() && self.restore.is_none()
             && self.restore_until.is_none() && self.mute_sent.is_none()
             && self.unmute_sent.is_none() && self.mute_at.is_none()
             && self.ad.is_none() && self.ad_started.is_none()
@@ -836,7 +848,7 @@ impl Player {
             s["muted"]!=true &&
             s["command_pending"]==false && s["ad_active"]!=true && s["ad_skip_pending"]!=true &&
             s["auto_seek_pending"]!=true &&
-            !self.owned && self.owned_volume.is_none() && self.restore.is_none() &&
+            !self.autoplay_pending() && !self.owned && self.owned_volume.is_none() && self.restore.is_none() &&
             self.restore_until.is_none() && self.mute_sent.is_none() && self.unmute_sent.is_none() &&
             self.mute_at.is_none() && self.ad.is_none() && self.ad_started.is_none() &&
             self.pending.is_none() && self.pending_video.is_empty() && self.manual_deadline.is_none_or(|t|Instant::now()>=t) &&
@@ -1025,12 +1037,25 @@ impl Player {
         s["ad_mute_reason"] = json!("confirmed");
         self.record(s, "ad_mutes", 0.);
     }
+    fn autoplay_pending(&self)->bool{
+        self.autoplay_active.as_ref().is_some_and(|token|token.load(Ordering::Acquire))
+    }
+    fn reserve_autoplay(&mut self,s:&mut Value){
+        let active=Arc::new(AtomicBool::new(true));
+        self.autoplay_active=Some(active.clone());
+        self.autoplay_ticket=Some(AutoplayTicket(active));
+        self.publish_settings_audio_busy(s);
+    }
+    pub(super) fn take_autoplay_ticket(&mut self)->Option<AutoplayTicket>{
+        self.autoplay_ticket.take()
+    }
     // Publish only a private admission guard; never claim a receiver mute
     // from an outgoing request. Caller holds the same state mutex as settings
-    // commits. Worker acquisition sets it BEFORE returning a command.
+    // commits. Worker acquisition sets it BEFORE returning a command. Include
+    // an autoplay POST that can still act, but NOT the 60s retry cooldown.
     fn publish_settings_audio_busy(&self, s: &mut Value) {
         let busy = self.owned || self.mute_sent.is_some() || self.unmute_sent.is_some()
-            || self.restore.is_some() || self.restore_until.is_some();
+            || self.restore.is_some() || self.restore_until.is_some() || self.autoplay_pending();
         // Shared profile projection treats absent or malformed ownership as busy.
         // Publish an explicit false only when the worker knows it owns no audio action.
         if s[settings::AUDIO_BUSY_KEY].as_bool() != Some(busy) {
@@ -1209,6 +1234,10 @@ impl Player {
         self.ad = None;
         self.seek = None; self.seek_measure_at=None;
         self.manual_deadline = None;
+        // Reset can discard a command that was selected but never handed
+        // to a writer. The observer of an already queued/running POST must
+        // survive reset: the old writer's ticket is the only release proof.
+        drop(self.autoplay_ticket.take());
         self.pending_video.clear();
         self.nav = json!({});
         self.lookup_key.clear();
@@ -1272,6 +1301,9 @@ impl Player {
     pub(super) fn refresh_statistics(&mut self){
         self.flush_receiver_name();
         let state=self.state.clone();let mut s=state.lock().unwrap();
+        // Refresh private reservation even when statistics/visibility have
+        // not changed. An old canceled writer may finish while disconnected.
+        self.publish_settings_audio_busy(&mut s);
         let visible=s["policy_overrides"]["statistics"]=="1";
         let cal=statistics::Calendar::current();
         let day=self.stats.as_ref().and_then(|v|v.calendar_stamp(cal));
@@ -2016,7 +2048,10 @@ impl Player {
         let mut s = self.state.lock().unwrap();
         let t = text(&r["text"]);
         let playback = matches!(name, "nowPlaying" | "onStateChange") && self.ad.is_none();
-        let confirmed = match text(&r["action"]) {
+        // Reuse the same monotonic instant and exact return window for the
+        // positive test and for arming the segment bypass below.
+        let undo_now=super::segment_undo::now_ms();
+        let mut confirmed = match text(&r["action"]) {
             "next" | "previous" => {
                 playback && video(text(&d["videoId"])) && d["videoId"] != *before
             }
@@ -2031,7 +2066,8 @@ impl Player {
             }
             "undo_segment" => {
                 playback && d["videoId"]==*before && s["video_id"]==*before &&
-                    num(&d["currentTime"]).is_some_and(|v|(v-num(&args["newTime"]).unwrap_or(-100.)).abs()<=2.)
+                    num(&d["currentTime"]).is_some_and(|v|self.undo.return_matches(
+                        super::segment_undo::Epoch(self.lookup_generation),text(before),v,undo_now))
             }
             "seek" | "back10" | "forward10" | "skip_segment" => {
                 playback
@@ -2072,15 +2108,24 @@ impl Player {
         };
         if confirmed || at.elapsed().as_secs() >= 7 {
             let action=r["action"].as_str().and_then(rustwrt_cast_core::survey_diag::manual_action);
-            let elapsed=at.elapsed();let verified=confirmed&&self.command_measure_valid&&elapsed<Duration::from_secs(7);
+            let elapsed=at.elapsed();let mut verified=confirmed&&self.command_measure_valid&&elapsed<Duration::from_secs(7);
+            if r["action"]=="undo_segment"{
+                if verified{
+                    // `confirmed` above used return_matches with these exact
+                    // arguments and this same instant. Do not publish a
+                    // successful return if bypass landing cannot be armed.
+                    if !self.undo.confirm_return(super::segment_undo::Epoch(self.lookup_generation),text(before),num(&d["currentTime"]).unwrap_or(-1.),undo_now){
+                        confirmed=false;verified=false;
+                    }
+                }else{
+                    // A matching position after timeout/reader invalidation
+                    // cannot complete an Undo whose protection was discarded.
+                    self.undo.undo_transport_failed();confirmed=false;
+                }
+            }
             if verified{
                 let ms=elapsed.as_millis() as u64;s["command_confirm_ms"]=json!(ms);
                 if matches!(text(&r["action"]),"seek"|"back10"|"forward10"|"skip_segment"){s["seek_confirm_ms"]=json!(ms);}
-            }
-            if r["action"]=="undo_segment"{
-                if verified{
-                    let _=self.undo.confirm_return(super::segment_undo::Epoch(self.lookup_generation),text(before),num(&d["currentTime"]).unwrap_or(-1.),super::segment_undo::now_ms());
-                }else{self.undo.undo_transport_failed();}
             }
             self.command_measure_valid=false;
             s["command_status"] = json!(if confirmed { "sent" } else { "unconfirmed" });
@@ -2118,6 +2163,9 @@ impl Player {
         }
     }
     pub fn select_action(&mut self, urgent_only: bool) -> Option<(String, Value)> {
+        // A previous selection that was never handed out cannot execute.
+        // A handed-out ticket is not here and remains owned by its Post.
+        drop(self.autoplay_ticket.take());
         self.expire_restore();
         if self.pending.is_some() {
             self.confirm("", &Value::Null)
@@ -2646,7 +2694,7 @@ impl Player {
                     && pos < end - 0.3
                     && end <= num(&s["duration"]).unwrap_or(0.) + 0.5
                 {
-                    self.undo.begin_auto(super::segment_undo::Epoch(self.lookup_generation),&id,start,pos,end,super::segment_undo::now_ms());
+                    self.undo.begin_auto(super::segment_undo::Epoch(self.lookup_generation),&id,start,pos,end,self.offset,super::segment_undo::now_ms());
                     s["undo_segment_available"]=json!(false);if let Some(o)=s.as_object_mut(){o.remove("_undo_segment_target");}
                     self.seek = Some((pos, end, Instant::now()));
                     self.seek_measure_at=self.seek.map(|(_,_,t)|t);s["seek_confirm_ms"]=Value::Null;
@@ -2658,11 +2706,13 @@ impl Player {
         if enabled
             && !shared
             && s["autoplay"].is_string()
+            && !self.autoplay_pending()
             && self.manual_deadline.is_none_or(|t| Instant::now() >= t)
         {
             let mode = if autoplay { "ENABLED" } else { "DISABLED" };
             if s["autoplay"] != mode {
                 self.manual_deadline = Some(Instant::now() + Duration::from_secs(60));
+                self.reserve_autoplay(&mut s);
                 return Some(("setAutoplayMode".into(), json!({"autoplayMode":mode})));
             }
         }
@@ -3287,6 +3337,78 @@ mod tests {
         assert!(p.state.lock().unwrap()["seek_confirm_ms"].is_u64());
     }
     #[test]
+    fn undo_with_positive_offset_waits_for_exact_bypass_landing() {
+        let mut p=player();
+        // Use the real automatic decision on a preloaded fixture, avoiding
+        // metadata requests (player() already defers retry).
+        p.offset=2.;
+        p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1,"currentTime":8.,"duration":60}));
+        p.lookup_key="abcdefghijk:sponsor:1:\"1\"".into();
+        p.state.lock().unwrap()["segments"]=json!([{"start":9.5,"end":30}]);
+        assert_eq!(p.tick().unwrap().1["newTime"],30.);
+        p.auto_seek_transport(true);
+        p.event("onStateChange",&json!({"videoId":"abcdefghijk","state":1,"currentTime":30.}));
+        assert!(p.tick().is_none());
+        assert_eq!(p.state.lock().unwrap()["undo_segment_available"],true);
+        p.state.lock().unwrap()["command_pending"]=json!(true);
+        let (cmd,args)=p.manual(json!({"action":"undo_segment"})).unwrap();
+        assert_eq!(cmd,"seekTo");let target=num(&args["newTime"]).unwrap();
+        assert!((8. .. 9.).contains(&target));
+        // A successful transport does not confirm a return position. The
+        // old +/-2s predicate falsely accepted this position and discarded
+        // the bypass because it was earlier than target-0.5s.
+        p.undo_return_transport(true);p.delivered(true);
+        p.event("onStateChange",&json!({"videoId":"abcdefghijk","state":1,"currentTime":target-1.}));
+        assert_eq!(p.state.lock().unwrap()["command_pending"],true);
+        assert!(p.state.lock().unwrap()["command_confirm_ms"].is_null());
+        assert!(p.tick().is_none());
+        p.event("onStateChange",&json!({"videoId":"abcdefghijk","state":1,"currentTime":target}));
+        assert_eq!(p.state.lock().unwrap()["command_pending"],false);
+        assert_eq!(p.state.lock().unwrap()["command_status"],"sent");
+        assert!(p.state.lock().unwrap()["command_confirm_ms"].is_u64());
+        assert!(p.tick().is_none(),"the exact previously skipped segment must not be skipped again");
+        assert_eq!(p.state.lock().unwrap()["undo_segment_available"],false);
+    }
+    #[test]
+    fn undo_return_before_http_failure_keeps_verified_landing_but_error_first_does_not_confirm() {
+        for receiver_first in [true,false] {
+            let mut p=player();
+            p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1,"currentTime":12.,"duration":60}));
+            p.lookup_key="abcdefghijk:sponsor:1:\"1\"".into();
+            p.state.lock().unwrap()["segments"]=json!([{"start":10,"end":30}]);
+            assert_eq!(p.tick().unwrap().1["newTime"],30.);p.auto_seek_transport(true);
+            p.event("onStateChange",&json!({"videoId":"abcdefghijk","state":1,"currentTime":30.}));
+            assert!(p.tick().is_none());assert_eq!(p.state.lock().unwrap()["undo_segment_available"],true);
+            p.state.lock().unwrap()["command_pending"]=json!(true);
+            let (cmd,args)=p.manual(json!({"action":"undo_segment"})).unwrap();assert_eq!(cmd,"seekTo");
+            let target=num(&args["newTime"]).unwrap();
+            let return_event=json!({"videoId":"abcdefghijk","state":1,"currentTime":target});
+            if receiver_first {
+                p.event("onStateChange",&return_event);
+                assert_eq!(p.state.lock().unwrap()["command_status"],"sent");
+                assert_eq!(p.state.lock().unwrap()["command_pending"],false);
+                assert!(p.state.lock().unwrap()["command_confirm_ms"].is_u64());
+            }
+            // Same order as Lounge's Kind::ManualUndo result handling.
+            p.undo_return_transport(false);p.delivered(false);
+            if receiver_first {
+                assert_eq!(p.state.lock().unwrap()["command_status"],"sent");
+                assert!(p.state.lock().unwrap()["command_confirm_ms"].is_u64());
+                assert!(p.tick().is_none(),"lost response after real landing must not immediately re-skip");
+            }else{
+                assert_eq!(p.state.lock().unwrap()["command_status"],"failed");
+                assert!(p.state.lock().unwrap()["command_confirm_ms"].is_null());
+                // An error without prior positive evidence remains failed;
+                // a late position does not retroactively create a bypass.
+                p.event("onStateChange",&return_event);
+                assert_eq!(p.state.lock().unwrap()["command_status"],"failed");
+                assert!(p.state.lock().unwrap()["command_confirm_ms"].is_null());
+                assert!(!p.undo.bypasses(super::super::segment_undo::Epoch(p.lookup_generation),"abcdefghijk",target,10.,30.,super::super::segment_undo::now_ms()));
+            }
+            assert_eq!(p.state.lock().unwrap()["undo_segment_available"],false);
+        }
+    }
+    #[test]
     fn passive() {
         let mut p = player();
         p.state.lock().unwrap()["policy_overrides"]["controller_mode"] = json!("passive");
@@ -3481,6 +3603,86 @@ fn auto_mute_player() -> Player {
     p.reset();
     p.retry = Instant::now() + Duration::from_secs(300);
     p
+}
+#[cfg(test)]
+pub(super) fn autoplay_fixture()->Player {
+    let mut p=auto_mute_player();
+    set_mode(&mut p,"off");
+    // Real selector path, but seed the completed metadata key so this
+    // fixture never starts a network lookup.
+    let key={
+        let mut s=p.state.lock().unwrap();
+        s["connection"]=json!("connected");
+        s["video_id"]=json!("abcdefghijk");
+        s["autoplay"]=json!("DISABLED");
+        s["playback"]=json!(1);
+        s["mute_known"]=json!(true);s["muted"]=json!(false);s["volume"]=json!(42);
+        s["policy_overrides"]["controller_mode"]=json!("standard");
+        s["policy_overrides"]["auto_play"]=json!("1");
+        s["policy_overrides"]["skip_sponsorblock"]=json!("0");
+        let plan=segment_modes::Plan::from_policy(&s["policy_overrides"]);
+        let mut key=format!("abcdefghijk:{}:1:{}",plan.fetch_categories(),s["policy_overrides"]["skip_sponsorblock"]);
+        if s["policy_overrides"].get(segment_modes::KEY).is_some()||s.get("_segment_policy_epoch").is_some(){
+            key.push_str(&format!(":{}:{}",plan.encode(),s["_segment_policy_epoch"].as_u64().unwrap_or(0)));
+        }
+        key
+    };
+    p.lookup_key=key.clone();p.lookup_diag_key=key;
+    p.sample=Instant::now();
+    p
+}
+#[test]
+fn autoplay_reserves_before_dispatch_and_terminal_release_is_not_cooldown(){
+    let mut p=autoplay_fixture();
+    assert_eq!(p.tick(),Some(("setAutoplayMode".to_owned(),json!({"autoplayMode":"ENABLED"}))));
+    assert!(p.autoplay_pending());
+    assert_eq!(p.state.lock().unwrap()[settings::AUDIO_BUSY_KEY],true);
+    assert_eq!(p.state.lock().unwrap()["muted"],false);
+    let ticket=p.take_autoplay_ticket().unwrap();
+    assert!(p.take_autoplay_ticket().is_none());
+    // Terminal POST job releases the reservation, not the 60s throttle.
+    drop(ticket);p.refresh_statistics();
+    assert!(!p.autoplay_pending());
+    assert_eq!(p.state.lock().unwrap()[settings::AUDIO_BUSY_KEY],false);
+    assert!(p.manual_deadline.is_some_and(|t|t>Instant::now()));
+    assert!(p.tick().is_none());
+}
+#[test]
+fn autoplay_old_writer_ticket_survives_reset_until_job_drop(){
+    let mut p=autoplay_fixture();
+    assert_eq!(p.tick().unwrap().0,"setAutoplayMode");
+    let (tx,rx)=mpsc::sync_channel(1);
+    assert!(tx.try_send(p.take_autoplay_ticket().unwrap()).is_ok());
+    let in_flight=rx.recv().ok().unwrap();
+    // Session lost: the old writer still owns the exact job. Public
+    // disconnected and reset of the throttle must not release admission.
+    p.reset();
+    assert!(p.autoplay_pending());
+    assert_eq!(p.state.lock().unwrap()[settings::AUDIO_BUSY_KEY],true);
+    assert_eq!(p.state.lock().unwrap()["connection"],"disconnected");
+    assert!(!p.handoff_trial_clean());
+    drop(in_flight);p.refresh_statistics();
+    assert!(!p.autoplay_pending());
+    assert_eq!(p.state.lock().unwrap()[settings::AUDIO_BUSY_KEY],false);
+}
+#[test]
+fn autoplay_unqueued_and_canceled_queue_reservations_release(){
+    let mut p=autoplay_fixture();
+    assert_eq!(p.tick().unwrap().0,"setAutoplayMode");
+    p.reset(); // never handed off
+    assert!(!p.autoplay_pending());
+    assert!(p.take_autoplay_ticket().is_none());
+    assert_eq!(p.state.lock().unwrap()[settings::AUDIO_BUSY_KEY],false);
+    let mut p=autoplay_fixture();
+    assert_eq!(p.tick().unwrap().0,"setAutoplayMode");
+    let (tx,rx)=mpsc::sync_channel(1);
+    assert!(tx.try_send(p.take_autoplay_ticket().unwrap()).is_ok());
+    p.reset();
+    assert!(p.autoplay_pending());
+    drop(rx); // canceled writer queue drops the owned Post ticket
+    p.refresh_statistics();
+    assert!(!p.autoplay_pending());
+    assert_eq!(p.state.lock().unwrap()[settings::AUDIO_BUSY_KEY],false);
 }
 #[test]
 fn connection_is_strictly_two_state_with_separate_retry_fields() {

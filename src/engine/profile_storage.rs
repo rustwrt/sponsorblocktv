@@ -19,9 +19,14 @@ use std::{
 };
 
 const FILE_NAME:&[u8]=b"profiles-v1.json\0";
+const MARKER_NAME:&[u8]=b"profiles-v1.seeded\0";
+const MARKER_CONTENT:&[u8]=b"profiles-v1\n";
 const TEMP_ATTEMPTS:usize=32;
 static TEMP_SEQ:AtomicU32=AtomicU32::new(0);
 
+fn marker_name()->&'static CStr {
+    CStr::from_bytes_with_nul(MARKER_NAME).expect("fixed NUL-terminated name")
+}
 fn file_name()->&'static CStr {
     CStr::from_bytes_with_nul(FILE_NAME).expect("fixed NUL-terminated name")
 }
@@ -32,6 +37,9 @@ pub enum Error {
     // an unexpected user directory or continue with less restrictive perms.
     UnsafeDirectory,
     UnsafeFile,
+    // A durable initialization sentinel survives a missing registry. Never
+    // treat this state as a first migration from stale legacy sidecars.
+    MissingInitializedRegistry,
     TooLarge,
     Parse,
     InvalidRegistry(profile_registry::Error),
@@ -160,6 +168,65 @@ impl Store {
         if bytes.len() as u64!=after.size() {return Err(Error::Conflict)}
         Ok(Some(Snapshot{bytes}))
     }
+    fn marker_present(&self)->Result<bool,Error> {
+        self.check_directory()?;
+        let mut file=match self.open_at(marker_name(),libc::O_RDONLY|libc::O_NOFOLLOW|libc::O_CLOEXEC|libc::O_NONBLOCK,0){
+            Ok(f)=>f,
+            Err(e) if e.raw_os_error()==Some(libc::ENOENT)=>return Ok(false),
+            Err(e) if e.raw_os_error()==Some(libc::ELOOP)=>return Err(Error::UnsafeFile),
+            Err(e)=>return Err(io_error("open-profile-marker",e)),
+        };
+        let before=file.metadata().map_err(|e|io_error("stat-profile-marker",e))?;
+        self.check_file(&before)?;
+        if before.size()!=MARKER_CONTENT.len() as u64{return Err(Error::UnsafeFile)}
+        let mut bytes=Vec::with_capacity(MARKER_CONTENT.len()+1);
+        (&mut file).take(MARKER_CONTENT.len() as u64+1).read_to_end(&mut bytes)
+            .map_err(|e|io_error("read-profile-marker",e))?;
+        let after=file.metadata().map_err(|e|io_error("stat-profile-marker-after-read",e))?;
+        self.check_same_open_file(&before,&after)?;
+        if bytes.as_slice()!=MARKER_CONTENT{return Err(Error::UnsafeFile)}
+        Ok(true)
+    }
+    // Only after an exact, validated registry was durably published/loaded.
+    // Backfill old valid registries on startup, and repair a missing sentinel
+    // while the current exact registry still exists. Invalid marker content
+    // is never overwritten; it is an explicit fail-closed condition.
+    pub fn ensure_initialized(&self,snapshot:&Snapshot)->Result<(),Error>{
+        if self.marker_present()?{
+            // A previous marker rename may have returned an uncertain
+            // directory fsync. Require a durable sentinel before proceeding.
+            return self.dir.sync_all().map_err(|e|io_error("fsync-profile-marker-directory",e))
+        }
+        let already=self.read_snapshot()?.ok_or(Error::MissingInitializedRegistry)?;
+        if already.bytes!=snapshot.bytes{return Err(Error::Conflict)}
+        let (mut file,temp)=self.new_temp()?;
+        let mut renamed=false;
+        let result=(||{
+            file.set_permissions(Permissions::from_mode(0o600)).map_err(|e|io_error("chmod-profile-marker",e))?;
+            self.check_file(&file.metadata().map_err(|e|io_error("stat-profile-marker-temp",e))?)?;
+            file.write_all(MARKER_CONTENT).map_err(|e|io_error("write-profile-marker",e))?;
+            file.sync_all().map_err(|e|io_error("fsync-profile-marker",e))?;
+            let staged=file.metadata().map_err(|e|io_error("stat-synced-profile-marker",e))?;
+            self.check_file(&staged)?;
+            if staged.size()!=MARKER_CONTENT.len() as u64{return Err(Error::Conflict)}
+            let reopened=self.open_at(&temp,libc::O_RDONLY|libc::O_NOFOLLOW|libc::O_CLOEXEC|libc::O_NONBLOCK,0)
+                .map_err(|e|io_error("open-staged-profile-marker",e))?;
+            self.check_same_open_file(&staged,&reopened.metadata().map_err(|e|io_error("stat-staged-profile-marker",e))?)?;
+            // Same cooperating writer admission as registry CAS. Do not
+            // replace an existing unexpected marker or unrelated registry.
+            let current=self.read_snapshot()?.ok_or(Error::MissingInitializedRegistry)?;
+            if current.bytes!=snapshot.bytes{return Err(Error::Conflict)}
+            if self.marker_present()?{return self.dir.sync_all().map_err(|e|io_error("fsync-profile-marker-directory",e))}
+            let rc=unsafe{libc::renameat(self.dir.as_raw_fd(),temp.as_ptr(),self.dir.as_raw_fd(),marker_name().as_ptr())};
+            if rc!=0{return Err(io_error("rename-profile-marker",io::Error::last_os_error()))}
+            renamed=true;
+            // A failed fsync does not roll back the already published marker;
+            // startup/mutation stops and a later retry can validate it.
+            self.dir.sync_all().map_err(|e|io_error("fsync-profile-marker-directory",e))
+        })();
+        if !renamed{self.unlink_temp(&temp)}
+        result
+    }
     // Inject the real strict duplicate-key parser (ipc_v1::parse). It must
     // reject duplicate keys recursively; plain serde_json::from_slice isn't
     // an adequate production parser here. The parser sees at most 1MiB.
@@ -168,13 +235,19 @@ impl Store {
         parse:&impl Fn(&[u8])->Result<Value,E>,
         validate:&impl Fn(&Value)->Option<Value>,
     )->Result<Option<Loaded>,Error> {
-        let Some(snapshot)=self.read_snapshot()? else {return Ok(None)};
+        let initialized=self.marker_present()?;
+        let Some(snapshot)=self.read_snapshot()? else {
+            return if initialized{Err(Error::MissingInitializedRegistry)}else{Ok(None)}
+        };
         let value=parse(&snapshot.bytes).map_err(|_|Error::Parse)?;
         let registry=Registry::from_value(&value,validate).map_err(Error::InvalidRegistry)?;
         Ok(Some(Loaded{registry,snapshot}))
     }
     fn verify_expected(&self,expected:&Expected)->Result<(),Error> {
-        match (expected,self.read_snapshot()?) {
+        let initialized=self.marker_present()?;
+        let current=self.read_snapshot()?;
+        if initialized&&current.is_none(){return Err(Error::MissingInitializedRegistry)}
+        match (expected,current) {
             (Expected::Missing,None)=>Ok(()),
             (Expected::Present(old),Some(current)) if old.bytes==current.bytes=>Ok(()),
             _=>Err(Error::Conflict),
@@ -348,6 +421,40 @@ mod tests {
         assert!(matches!(store.stage(Expected::Present(s),&r),Err(Error::Conflict)));
         assert_eq!(new.bytes,fs::read(lab.canonical()).unwrap());
         assert_eq!(lab.temps(),0);
+    }
+
+    #[test]
+    fn initialized_marker_blocks_reseed_after_registry_loss_and_backfills_valid_legacy_registry(){
+        let lab=Lab::new();let store=lab.store();let r=fresh();let marker=lab.0.join("profiles-v1.seeded");
+        assert!(store.load(&parse,&validator).unwrap().is_none());
+        let old=initial(&store,&r);
+        assert!(!marker.exists()); // simulated previous release, before sentinel
+        store.ensure_initialized(&old).unwrap();
+        assert_eq!(fs::read(&marker).unwrap().as_slice(),MARKER_CONTENT);
+        assert_eq!(fs::metadata(&marker).unwrap().mode()&0o7777,0o600);
+        assert_eq!(store.load(&parse,&validator).unwrap().unwrap().registry,r);
+        // Existing exact registry permits idempotent recreation of a lost sentinel.
+        fs::remove_file(&marker).unwrap();store.ensure_initialized(&old).unwrap();
+        fs::remove_file(lab.canonical()).unwrap();
+        assert!(matches!(store.load(&parse,&validator),Err(Error::MissingInitializedRegistry)));
+        assert!(matches!(store.stage(Expected::Missing,&r),Err(Error::MissingInitializedRegistry)));
+        assert!(!lab.canonical().exists());
+        assert_eq!(fs::read(&marker).unwrap().as_slice(),MARKER_CONTENT);
+        assert_eq!(lab.temps(),0);
+    }
+    #[test]
+    fn malformed_or_symlink_marker_never_reseed_or_replace(){
+        let lab=Lab::new();let store=lab.store();let r=fresh();let marker=lab.0.join("profiles-v1.seeded");
+        write_private(&marker,b"bad");
+        assert!(matches!(store.load(&parse,&validator),Err(Error::UnsafeFile)));
+        assert!(matches!(store.stage(Expected::Missing,&r),Err(Error::UnsafeFile)));
+        assert_eq!(fs::read(&marker).unwrap().as_slice(),b"bad");
+        fs::remove_file(&marker).unwrap();
+        let other=lab.0.join("other");write_private(&other,MARKER_CONTENT);symlink(&other,&marker).unwrap();
+        assert!(matches!(store.load(&parse,&validator),Err(Error::UnsafeFile)));
+        assert!(matches!(store.stage(Expected::Missing,&r),Err(Error::UnsafeFile)));
+        assert!(!lab.canonical().exists());
+        assert_eq!(fs::read(&other).unwrap().as_slice(),MARKER_CONTENT);
     }
 
     #[test]

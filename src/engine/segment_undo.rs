@@ -11,7 +11,7 @@ struct Candidate { interval:Interval, sent_ms:u64, transport_ok:bool, receiver_o
 #[derive(Clone,Debug)]
 struct Confirmed {interval:Interval, expires_ms:u64}
 #[derive(Clone,Debug)]
-struct Bypass { interval:Interval, expires_ms:u64, landed:bool, transport_ok:bool }
+struct Bypass { interval:Interval, expires_ms:u64, landed:bool, transport_settled:bool }
 #[derive(Default,Debug)]
 pub(super) struct UndoWindow { pending:Option<Candidate>, confirmed:Option<Confirmed>, bypass:Option<Bypass> }
 use std::{sync::OnceLock,time::Instant};
@@ -25,9 +25,15 @@ fn valid_bounds(a:f64,b:f64)->bool{a.is_finite()&&b.is_finite()&&a>=0.&&b>a+0.3&
 fn same(i:&Interval,e:Epoch,v:&str)->bool{i.epoch==e&&i.video==v}
 impl UndoWindow {
     pub(super) fn invalidate(&mut self){*self=Self::default();}
-    pub(super) fn begin_auto(&mut self,e:Epoch,v:&str,start:f64,from:f64,to:f64,now:u64)->bool{
+    pub(super) fn begin_auto(&mut self,e:Epoch,v:&str,start:f64,from:f64,to:f64,offset:f64,now:u64)->bool{
         self.pending=None;self.confirmed=None;
-        if !valid_video(v)||!valid_bounds(start,to)||!valid_bounds(from,to)||from<start-0.5{return false}
+        // The automatic seek may start before the actual segment because
+        // this TV has a positive timing offset, in seconds. Preserve its
+        // real dispatch origin while bounding early eligibility by precisely
+        // the configured adjustment; the bypass still matches the original
+        // unmodified segment bounds. Negative offsets do not widen it.
+        if !offset.is_finite()||!valid_video(v)||!valid_bounds(start,to)||!valid_bounds(from,to)
+            ||from<(start-offset.max(0.)-0.5).max(0.){return false}
         self.pending=Some(Candidate{interval:Interval{epoch:e,video:v.into(),start,from,to},sent_ms:now,transport_ok:false,receiver_ok:false});
         true
     }
@@ -64,16 +70,35 @@ impl UndoWindow {
         let i=c.interval;
         if !lower.is_finite()||!upper.is_finite()||i.from<lower||i.to>upper{return None}
         let from=i.from;
-        self.bypass=Some(Bypass{interval:i,expires_ms:now.saturating_add(BYPASS_MAX_MS),landed:false,transport_ok:false});
+        self.bypass=Some(Bypass{interval:i,expires_ms:now.saturating_add(BYPASS_MAX_MS),landed:false,transport_settled:false});
         Some(from)
     }
     pub(super) fn undo_transport_failed(&mut self){self.bypass=None;}
-    pub(super) fn undo_transport(&mut self,ok:bool){if !ok{self.undo_transport_failed();}else if let Some(b)=self.bypass.as_mut(){b.transport_ok=true;}}
+    pub(super) fn undo_transport(&mut self,ok:bool){
+        if let Some(b)=self.bypass.as_mut(){
+            // The writer can report a lost HTTP response after the same-TV,
+            // same-video receiver has already positively confirmed the
+            // return. That verified landing must retain its exact-segment
+            // protection; otherwise we immediately auto-skip watched content
+            // again. This does NOT turn transport failure into success or
+            // confirm an unobserved landing. Failure before positive receiver
+            // evidence retains the previous fail-closed behavior.
+            if ok||b.landed{b.transport_settled=true;return}
+        }
+        if !ok{self.undo_transport_failed();}
+    }
     // Only positively acknowledged return seek activates protection. A
     // pending return is handled by the existing manual-command lock.
+    // The Player must use this same positive-evidence predicate before
+    // completing its manual command; a premature position sample must not
+    // claim success, clear the command lock, or discard the pending return.
+    pub(super) fn return_matches(&self,e:Epoch,v:&str,pos:f64,now:u64)->bool{
+        self.bypass.as_ref().is_some_and(|b|same(&b.interval,e,v)&&pos.is_finite()
+            &&now<b.expires_ms&&pos>=b.interval.from-0.5&&pos<=b.interval.from+2.0)
+    }
     pub(super) fn confirm_return(&mut self,e:Epoch,v:&str,pos:f64,now:u64)->bool{
+        if !self.return_matches(e,v,pos,now){self.bypass=None;return false}
         let Some(b)=self.bypass.as_mut()else{return false};
-        if !same(&b.interval,e,v)||!pos.is_finite()||now>=b.expires_ms||pos<b.interval.from-0.5||pos>b.interval.from+2.0{self.bypass=None;return false}
         b.landed=true;true
     }
     // Bypass only this interval, never overlapping distinct segments or
@@ -82,18 +107,18 @@ impl UndoWindow {
         let Some(b)=self.bypass.as_ref()else{return false};
         let i=&b.interval;
         if !same(i,e,v)||!pos.is_finite()||now>=b.expires_ms||pos>=i.to-0.3||pos<i.from-0.5{self.bypass=None;return false}
-        b.landed&&b.transport_ok&&(segment_start-i.start).abs()<0.01&&(segment_end-i.to).abs()<0.01
+        b.landed&&b.transport_settled&&(segment_start-i.start).abs()<0.01&&(segment_end-i.to).abs()<0.01
     }
 }
 #[cfg(test)]mod tests{
  use super::*;
  const V:&str="abc123def45";
  const W:&str="zzz123def45";
- fn confirmed()->UndoWindow{let mut u=UndoWindow::default();assert!(u.begin_auto(Epoch(1),V,9.5,10.,50.,100));u.auto_transport(Epoch(1),V,true,120);assert!(u.observe_auto(Epoch(1),V,50.,300,true));u}
+ fn confirmed()->UndoWindow{let mut u=UndoWindow::default();assert!(u.begin_auto(Epoch(1),V,9.5,10.,50.,0.,100));u.auto_transport(Epoch(1),V,true,120);assert!(u.observe_auto(Epoch(1),V,50.,300,true));u}
  #[test]fn requires_exact_transport_and_positive_position(){
-   let mut u=UndoWindow::default();u.begin_auto(Epoch(1),V,9.5,10.,50.,0);assert!(!u.observe_auto(Epoch(1),V,50.,10,true));u.auto_transport(Epoch(1),V,false,11);assert!(!u.observe_auto(Epoch(1),V,50.,12,true));assert!(!u.available(Epoch(1),V,50.,12,true));
+   let mut u=UndoWindow::default();u.begin_auto(Epoch(1),V,9.5,10.,50.,0.,0);assert!(!u.observe_auto(Epoch(1),V,50.,10,true));u.auto_transport(Epoch(1),V,false,11);assert!(!u.observe_auto(Epoch(1),V,50.,12,true));assert!(!u.available(Epoch(1),V,50.,12,true));
  }
- #[test]fn receiver_before_transport_is_not_lost_or_accepted_early(){let mut u=UndoWindow::default();u.begin_auto(Epoch(1),V,9.5,10.,50.,0);assert!(!u.observe_auto(Epoch(1),V,50.,100,true));assert!(!u.available(Epoch(1),V,50.,101,true));u.auto_transport(Epoch(1),V,true,150);assert!(u.available(Epoch(1),V,50.,151,true));}
+ #[test]fn receiver_before_transport_is_not_lost_or_accepted_early(){let mut u=UndoWindow::default();u.begin_auto(Epoch(1),V,9.5,10.,50.,0.,0);assert!(!u.observe_auto(Epoch(1),V,50.,100,true));assert!(!u.available(Epoch(1),V,50.,101,true));u.auto_transport(Epoch(1),V,true,150);assert!(u.available(Epoch(1),V,50.,151,true));}
  #[test]fn cannot_offer_on_other_epoch_video_ad_or_stale(){
    let mut u=confirmed();assert!(!u.available(Epoch(2),V,50.,400,true));assert!(!u.available(Epoch(1),W,50.,400,true));assert!(!u.available(Epoch(1),V,50.,400,false));assert!(!u.available(Epoch(1),V,50.,12300,true));u.invalidate();assert!(!u.available(Epoch(1),V,50.,400,true));
  }
@@ -103,7 +128,38 @@ impl UndoWindow {
  #[test]fn bounds_and_failed_return_fail_closed(){
    let mut u=confirmed();assert!(u.take(Epoch(1),V,51.,500,true,11.,100.).is_none());let mut u=confirmed();u.take(Epoch(1),V,51.,500,true,0.,100.);u.undo_transport_failed();assert!(!u.confirm_return(Epoch(1),V,10.,600));
  }
+ #[test]fn matching_return_before_lost_response_retains_only_the_exact_bypass(){
+   let e=Epoch(1);let mut u=confirmed();
+   assert_eq!(u.take(e,V,51.,500,true,0.,100.),Some(10.));
+   assert!(u.confirm_return(e,V,10.,520));
+   assert!(!u.bypasses(e,V,10.,9.5,50.,521)); // writer not settled yet
+   u.undo_transport(false);
+   assert!(u.bypasses(e,V,11.,9.5,50.,530));
+   assert!(!u.bypasses(e,V,11.,9.5,51.,530)); // cannot bypass another interval
+   u.invalidate();u.undo_transport(false);
+   assert!(!u.bypasses(e,V,11.,9.5,50.,540)); // no stale resurrection
+   let mut u=confirmed();assert_eq!(u.take(e,V,51.,500,true,0.,100.),Some(10.));
+   u.undo_transport(false); // no positive receiver evidence before failure
+   assert!(!u.return_matches(e,V,10.,520));assert!(!u.confirm_return(e,V,10.,520));
+   assert!(!u.bypasses(e,V,10.,9.5,50.,530));
+ }
+ #[test]fn configured_positive_offset_preserves_pre_segment_origin_and_exact_bypass(){
+   let mut u=UndoWindow::default();let e=Epoch(1);
+   assert!(!u.begin_auto(e,V,10.,8.,50.,0.,0));
+   assert!(!u.begin_auto(e,V,10.,8.,50.,-2.,0));
+   assert!(!u.begin_auto(e,V,10.,7.,50.,2.,0));
+   assert!(!u.begin_auto(e,V,10.,8.,50.,f64::NAN,0));
+   assert!(u.begin_auto(e,V,10.,8.,50.,2.,100));
+   u.auto_transport(e,V,true,120);assert!(u.observe_auto(e,V,50.,300,true));
+   assert_eq!(u.take(e,V,50.,500,true,0.,100.),Some(8.));
+   assert!(!u.return_matches(e,V,7.,510));
+   assert!(!u.return_matches(e,W,8.,510));
+   assert!(!u.bypasses(e,V,8.,10.,50.,510));
+   assert!(u.return_matches(e,V,8.,520));assert!(u.confirm_return(e,V,8.,520));
+   u.undo_transport(true);assert!(u.bypasses(e,V,8.,10.,50.,530));
+   assert!(!u.bypasses(e,V,8.,9.5,50.,530));
+ }
  #[test]fn natural_progress_or_ad_not_a_confirmation(){
-   let mut u=UndoWindow::default();u.begin_auto(Epoch(1),V,9.5,10.,11.,0);u.auto_transport(Epoch(1),V,true,10);assert!(!u.observe_auto(Epoch(1),V,11.,900,true));let mut u=UndoWindow::default();u.begin_auto(Epoch(1),V,9.5,10.,50.,0);u.auto_transport(Epoch(1),V,true,10);assert!(!u.observe_auto(Epoch(1),V,50.,100,false));
+   let mut u=UndoWindow::default();u.begin_auto(Epoch(1),V,9.5,10.,11.,0.,0);u.auto_transport(Epoch(1),V,true,10);assert!(!u.observe_auto(Epoch(1),V,11.,900,true));let mut u=UndoWindow::default();u.begin_auto(Epoch(1),V,9.5,10.,50.,0.,0);u.auto_transport(Epoch(1),V,true,10);assert!(!u.observe_auto(Epoch(1),V,50.,100,false));
  }
 }

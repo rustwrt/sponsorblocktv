@@ -251,6 +251,10 @@ struct Post {
     url: String,
     body: String,
     kind: Kind,
+    // Ownership follows the exact queued/writer job, even across session
+    // cancellation. Never use a dropped receiver or reset as proof of
+    // completed delivery. The ticket's Drop releases the private reservation.
+    autoplay_ticket: Option<player::AutoplayTicket>,
 }
 fn writer(events: mpsc::SyncSender<Input>) -> Result<mpsc::SyncSender<Post>> {
     let (send, recv) = mpsc::sync_channel::<Post>(1);
@@ -273,6 +277,9 @@ fn writer(events: mpsc::SyncSender<Input>) -> Result<mpsc::SyncSender<Post>> {
                 )
                 .err()
                 .map(|e| e.to_string());
+                // Request is terminal before reporting Done; release even
+                // if the session receiver has disappeared.
+                drop(job.autoplay_ticket);
                 if events.send(Input::Done(job.kind, result)).is_err() {
                     break;
                 }
@@ -304,6 +311,7 @@ fn writer_trial(events: mpsc::SyncSender<Input>, tasks: &Arc<super::teardown_tri
                     let _=cancel.send(&events,Input::ProbeWritten(Instant::now()));
                 }
             }).err().map(|e|e.to_string());
+            drop(job.autoplay_ticket);
             if cancel.send(&events,Input::Done(job.kind,result)).is_err() { break; }
         }
     })?;
@@ -481,7 +489,11 @@ fn session_inner(p:&mut Player,commands:&mpsc::Receiver<Value>,mut s:Session,
     let mut post = make_writer(tx.clone())?;
     let mut probe = make_writer(tx.clone())?;
     let mut gate = Gate::default();
-    let mut dispatch = |s: &mut Session, cmd: &str, args: &Value, kind: Kind| -> Result<()> {
+    let mut dispatch = |s: &mut Session, cmd: &str, args: &Value, kind: Kind,
+                        autoplay_ticket:Option<player::AutoplayTicket>| -> Result<()> {
+        // A stale or missing ticket cannot authorize an autoplay POST.
+        // Any preparation/queue failure drops this exact ticket.
+        if (cmd=="setAutoplayMode")!=autoplay_ticket.is_some(){return Err("autoplay admission".into());}
         let (url, body) = s.prepare(cmd, args)?;
         let out = if matches!(kind, Kind::Probe) {
             // Only schedule a new probe when both workers are idle. Keep
@@ -491,7 +503,7 @@ fn session_inner(p:&mut Player,commands:&mpsc::Receiver<Value>,mut s:Session,
         } else {
             &post
         };
-        out.try_send(Post { url, body, kind })
+        out.try_send(Post { url, body, kind, autoplay_ticket })
             .map_err(|_| "writer unavailable".into())
     };
     let mut epoch = 0;
@@ -674,6 +686,9 @@ fn session_inner(p:&mut Player,commands:&mpsc::Receiver<Value>,mut s:Session,
         let action=p.select_action(gate.probe);
         if trace_update||p.in_ad()||action.is_some(){p.debug_snapshot();}
         if let Some((cmd, args)) = action {
+            let autoplay_ticket=if cmd=="setAutoplayMode" {
+                Some(p.take_autoplay_ticket().ok_or("autoplay reservation unavailable")?)
+            }else{None};
             dispatch(
                 &mut s,
                 &cmd,
@@ -685,6 +700,7 @@ fn session_inner(p:&mut Player,commands:&mpsc::Receiver<Value>,mut s:Session,
                 } else {
                     Kind::Auto
                 },
+                autoplay_ticket,
             )?;
             p.observe_auto_queued(&cmd,args["muted"].as_bool());
             gate.control = true;
@@ -706,7 +722,7 @@ fn session_inner(p:&mut Player,commands:&mpsc::Receiver<Value>,mut s:Session,
         // manual work for one read-only probe; otherwise the mute
         // decision can starve behind unrelated commands.
         if p.in_ad() && p.awaiting_volume() && Instant::now() >= volume_retry {
-            dispatch(&mut s, "getVolume", &json!({}), Kind::Probe)?;
+            dispatch(&mut s, "getVolume", &json!({}), Kind::Probe,None)?;
             gate.probe = true;
             last_was_volume = true;
             volume = false;
@@ -716,7 +732,7 @@ fn session_inner(p:&mut Player,commands:&mpsc::Receiver<Value>,mut s:Session,
         if let Ok(req) = commands.try_recv() {
             let undo=req["action"]=="undo_segment";
             if let Some((name, args)) = p.manual(req) {
-                dispatch(&mut s, &name, &args, if undo{Kind::ManualUndo}else{Kind::Manual})?;
+                dispatch(&mut s, &name, &args, if undo{Kind::ManualUndo}else{Kind::Manual},None)?;
                 gate.control = true;
                 p.debug_command("command_queued","manual",Some(&name),args["muted"].as_bool(),None);
                 if name == "setVolume" {
@@ -737,7 +753,7 @@ fn session_inner(p:&mut Player,commands:&mpsc::Receiver<Value>,mut s:Session,
                 } else {
                     "getNowPlaying"
                 };
-                dispatch(&mut s, query, &json!({}), Kind::Probe)?;
+                dispatch(&mut s, query, &json!({}), Kind::Probe,None)?;
                 gate.probe = true;
                 if ask_volume {
                     volume_retry = Instant::now()
@@ -1302,6 +1318,40 @@ fn retry_plan_keeps_reason_counter_and_timer_separate() {
     // Unknown failures never leak their text into the reason.
     let plan = retry_plan("secret-token-fixture", false, false, &mut f, &mut r);
     assert_eq!(plan.reason, "network_error");
+}
+#[test]
+fn exact_autoplay_post_owns_reservation_through_old_writer_and_failed_queue(){
+    let make=|p:&mut Player|{
+        assert_eq!(p.tick().unwrap().0,"setAutoplayMode");
+        Post{url:String::new(),body:String::new(),kind:Kind::Auto,
+            autoplay_ticket:Some(p.take_autoplay_ticket().unwrap())}
+    };
+    let mut p=player::autoplay_fixture();
+    let (tx,rx)=mpsc::sync_channel::<Post>(1);
+    assert!(tx.try_send(make(&mut p)).is_ok());
+    let in_flight=rx.recv().ok().unwrap();
+    p.reset();
+    assert!(!p.handoff_trial_clean());
+    drop(in_flight);p.refresh_statistics();
+    assert!(p.handoff_trial_clean());
+
+    let mut p=player::autoplay_fixture();
+    let (tx,rx)=mpsc::sync_channel::<Post>(1);
+    assert!(tx.try_send(make(&mut p)).is_ok());
+    p.reset();
+    assert!(!p.handoff_trial_clean());
+    drop(rx);p.refresh_statistics(); // queued Post is discarded
+    assert!(p.handoff_trial_clean());
+
+    let mut p=player::autoplay_fixture();
+    let (tx,rx)=mpsc::sync_channel::<Post>(1);
+    drop(rx);
+    let failed=tx.try_send(make(&mut p));
+    assert!(failed.is_err());
+    // The error owns the unqueued Post; dropping it (dispatch map_err)
+    // releases the exact ticket, no transport was admitted.
+    drop(failed);p.reset();
+    assert!(p.handoff_trial_clean());
 }
 #[test]
 fn urgent_control_only_after_probe_written() {
