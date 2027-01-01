@@ -66,12 +66,23 @@ impl TaskGroup {
     pub(super) fn spawn(
         &self, name: &str, run: impl FnOnce(Cancel) + Send + 'static,
     ) -> io::Result<Cancel> {
+        self.spawn_bounded(name,0,run)
+    }
+    /// Optional display work must leave headroom for normal reader/writer
+    /// and urgent Lounge reconnect helpers. Check and reserve under the
+    /// same mutex, never a separate racy availability observation.
+    pub(super) fn spawn_optional(
+        &self,name:&str,headroom:usize,run:impl FnOnce(Cancel)+Send+'static,
+    )->io::Result<Cancel>{self.spawn_bounded(name,headroom,run)}
+    fn spawn_bounded(
+        &self,name:&str,headroom:usize,run:impl FnOnce(Cancel)+Send+'static,
+    )->io::Result<Cancel>{
         // Reserve before spawning so neither pending nor retained tasks can
         // exceed the per-worker cap. This trial refuses rather than detaches.
         let token=Cancel::default();
         {
             let mut s=self.state.lock().unwrap();
-            if s.poisoned || s.reserved.len()+s.joining+s.tasks.len()>=self.limit {
+            if s.poisoned || s.reserved.len()+s.joining+s.tasks.len()>=self.limit.saturating_sub(headroom) {
                 return Err(io::Error::new(io::ErrorKind::WouldBlock,"trial task capacity"));
             }
             s.reserved.push(token.clone());
@@ -224,5 +235,27 @@ mod tests {
         group.spawn("wait",move |stop| {until(||stop.stopped());ack.send(()).unwrap();}).unwrap();
         drop(guard);rx.recv_timeout(Duration::from_secs(1)).unwrap();
         until(|| {group.reap_finished();group.drained()});
+    }
+}
+
+#[cfg(test)]
+mod optional_capacity_tests{
+    use super::*;
+    #[test]
+    fn optional_title_preserves_two_normal_slots(){
+        let group=TaskGroup::new(4);
+        let (a,ra)=std::sync::mpsc::channel::<()>();
+        let (b,rb)=std::sync::mpsc::channel::<()>();
+        let (c,rc)=std::sync::mpsc::channel::<()>();
+        let (d,rd)=std::sync::mpsc::channel::<()>();
+        group.spawn("normal-a",move |_|{ra.recv().unwrap();}).unwrap();
+        group.spawn_optional("title",2,move |_|{rb.recv().unwrap();}).unwrap();
+        assert!(group.spawn_optional("title-over-limit",2, |_|panic!("must not be admitted")).is_err());
+        group.spawn("normal-c",move |_|{rc.recv().unwrap();}).unwrap();
+        group.spawn("normal-d",move |_|{rd.recv().unwrap();}).unwrap();
+        assert!(group.spawn("normal-over-limit", |_|panic!("must not be admitted")).is_err());
+        for tx in [a,b,c,d]{tx.send(()).unwrap();}
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(2);
+        while !group.drained(){group.reap_finished();assert!(std::time::Instant::now()<deadline);std::thread::yield_now();}
     }
 }

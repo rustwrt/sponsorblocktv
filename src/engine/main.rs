@@ -22,6 +22,7 @@ mod current_channel;
 mod observability;
 mod policy_preview;
 mod dry_run;
+mod title_metadata;
 #[path="../segment_modes.rs"]
 mod segment_modes;
 mod settings;

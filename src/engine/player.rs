@@ -366,12 +366,9 @@ fn restore_retry_delay(attempts: u8) -> Duration {
         _ => Duration::from_millis(2200),
     }
 }
-// Required segment result and optional display metadata are independent
-// messages from the same bounded worker. Keep its receiver until the
-// metadata message or channel closure, so handoff still waits for drain.
+// Required segment result only; optional title metadata has its own lane.
 enum LookupReply {
     Segments(u64,String,Value,&'static str,Option<u64>),
-    Metadata(u64,String,Value),
 }
 struct Ad {
     id: String,
@@ -797,7 +794,7 @@ pub struct Player {
     journal:super::observability::Journal,
     undo_policy_epoch:u64,
     lookup: Option<mpsc::Receiver<LookupReply>>,
-    lookup_segments_delivered: bool,
+    title:super::title_metadata::Lane,
     lookup_generation:u64,
     lookup_request_generation:u64,
     lookup_diag_key:String,
@@ -894,7 +891,7 @@ impl Player {
             journal,
             undo_policy_epoch:0,
             lookup: None,
-            lookup_segments_delivered: false,
+            title:super::title_metadata::Lane::new(),
             lookup_generation:0,
             lookup_request_generation:0,
             lookup_diag_key:String::new(),
@@ -916,7 +913,7 @@ impl Player {
     /// from the public 'disconnected' value or mutate pending ownership.
     #[cfg(any(test, feature = "handoff-runtime"))]
     pub(super) fn handoff_trial_clean(&self) -> bool {
-        if self.stats_dirty || self.debug.lock().map_or(true,|mut c|c.active()) {return false;}
+        if self.stats_dirty || self.title.busy() || self.debug.lock().map_or(true,|mut c|c.active()) {return false;}
         if self.trial_metadata_task.as_ref().is_some_and(|t|!t.joined()) {return false;}
         if self.trial_audio_unresolved {
             let proven=self.trial_unmuted_serial.is_some_and(|serial|
@@ -941,7 +938,7 @@ impl Player {
     /// hand over an unresolved mute, seek, manual command or debug capture.
     #[cfg(any(test, feature = "handoff-runtime"))]
     pub(super) fn handoff_online_candidate(&self)->bool{
-        if self.stats_dirty || self.audio_suppressed || self.audio_urgent() ||
+        if self.stats_dirty || self.title.busy() || self.audio_suppressed || self.audio_urgent() ||
             self.trial_metadata_task.as_ref().is_some_and(|t|!t.joined()) ||
             self.debug.lock().map_or(true,|mut c|c.active()){return false;}
         let Ok(s)=self.state.lock() else{return false;};
@@ -1361,7 +1358,6 @@ impl Player {
         self.pending_video.clear();
         self.nav = json!({});
         self.lookup_key.clear();
-        self.lookup_segments_delivered=false;
         #[cfg(any(test, feature = "handoff-runtime"))]
         if self.trial_metadata_group.is_some() {
             if let Some(task)=self.trial_metadata_task.as_ref() {task.stop();}
@@ -1374,6 +1370,7 @@ impl Player {
             self.unmute_sent = None;
         }
         let mut s = self.state.lock().unwrap();
+        self.title.invalidate("",&mut s);
         Self::clear_receiver_name(&mut s);
         super::current_channel::invalidate(&mut s);
         let reset_action=if s["command_pending"] == true {
@@ -1664,6 +1661,7 @@ impl Player {
                     s["video_id"] = json!(id);
                     s["title"] = json!("");
                     s["author"] = json!("");
+                    self.title.invalidate(id,&mut s);
                     s["segments"] = json!([]);
                     s["position_known"] = json!(false);
                     s["duration"] = json!(0);
@@ -2297,6 +2295,12 @@ impl Player {
             Self::ad_snapshot(&mut self.state.lock().unwrap(), a);
         }
     }
+    fn refresh_display_title(&mut self,id:&str,s:&mut Value){
+        if self.pending_video.is_empty(){
+            self.title.tick(id,s,
+                #[cfg(any(test,feature="handoff-runtime"))] self.trial_metadata_group.as_ref());
+        }
+    }
     pub fn select_action(&mut self, urgent_only: bool) -> Option<(String, Value)> {
         // A previous selection that was never handed out cannot execute.
         // A handed-out ticket is not here and remains owned by its Post.
@@ -2730,7 +2734,6 @@ impl Player {
 
             let (tx, rx) = mpsc::channel();
             self.lookup = Some(rx);
-            self.lookup_segments_delivered=false;
             self.lookup_key = key.clone();
             let api_url=text(&self.cfg["sponsorblock_api_url"]).to_owned();
             let channel_whitelist=self.whitelists.channels.clone();
@@ -2763,16 +2766,7 @@ impl Player {
                 }
                 #[cfg(any(test, feature = "handoff-runtime"))]
                 if stop.as_ref().is_some_and(|t|t.stopped()){return;}
-                // A slow title/author lookup must never hide usable, gated
-                // SponsorBlock segments. Do not start optional work if the
-                // receiver has already gone away.
-                if tx.send(LookupReply::Segments(generation,key.clone(),data,status,ms)).is_err(){return;}
-                #[cfg(any(test, feature = "handoff-runtime"))]
-                if stop.as_ref().is_some_and(|t|t.stopped()){return;}
-                let meta=net::json(&format!("https://www.youtube.com/oembed?url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3D{id}&format=json"),None).unwrap_or_default();
-                #[cfg(any(test, feature = "handoff-runtime"))]
-                if stop.as_ref().is_some_and(|t|t.stopped()){return;}
-                let _=tx.send(LookupReply::Metadata(generation,key,meta));
+                let _=tx.send(LookupReply::Segments(generation,key,data,status,ms));
             };
             #[cfg(not(any(test, feature = "handoff-runtime")))]
             let _=thread::Builder::new().name("metadata".into()).spawn(lookup);
@@ -2793,7 +2787,7 @@ impl Player {
         if let Some(rx) = &self.lookup {
             match rx.try_recv() {
                 Ok(LookupReply::Segments(g,k,list,status,ms)) => {
-                    self.lookup_segments_delivered=true;
+                    self.lookup=None;
                     if g==self.lookup_generation && k == key {
                         s["segment_fetch_status"]=json!(status);s["segment_fetch_ms"]=json!(ms);
                         if list.is_array() {
@@ -2807,26 +2801,13 @@ impl Player {
                         self.lookup_key.clear();
                     }
                 }
-                Ok(LookupReply::Metadata(g,k,meta)) => {
-                    self.lookup = None;
-                    self.lookup_segments_delivered=false;
-                    if g==self.lookup_generation && k == key {
-                        s["title"] = meta["title"].clone();
-                        s["author"] = meta["author_name"].clone();
-                    }
-                }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.lookup = None;
-                    // Optional metadata failure/cancellation cannot revoke
-                    // a valid required-segment result or its retry decision.
-                    if !self.lookup_segments_delivered {
-                        if self.lookup_key==key&&self.lookup_request_generation==self.lookup_generation&&fetch&&cats!="none"{
-                            s["segment_fetch_status"]=json!("failed");s["segment_fetch_ms"]=Value::Null;
-                        }
-                        self.lookup_key.clear();
-                        self.retry = Instant::now() + Duration::from_secs(30)
+                    if self.lookup_key==key&&self.lookup_request_generation==self.lookup_generation&&fetch&&cats!="none"{
+                        s["segment_fetch_status"]=json!("failed");s["segment_fetch_ms"]=Value::Null;
                     }
-                    self.lookup_segments_delivered=false;
+                    self.lookup_key.clear();
+                    self.retry = Instant::now() + Duration::from_secs(30);
                 }
                 _ => {}
             }
@@ -2855,7 +2836,9 @@ impl Player {
                     && pos < end - 0.3
                     && end <= num(&s["duration"]).unwrap_or(0.) + 0.5
                 {
-                    if super::dry_run::would_send(&mut s,"skip_segment"){return None;}
+                    if super::dry_run::would_send(&mut s,"skip_segment"){
+                        self.refresh_display_title(&id,&mut s);return None;
+                    }
                     self.undo.begin_auto(super::segment_undo::Epoch(self.lookup_generation),&id,start,pos,end,self.offset,super::segment_undo::now_ms());
                     s["undo_segment_available"]=json!(false);if let Some(o)=s.as_object_mut(){o.remove("_undo_segment_target");}
                     self.seek = Some((pos, end, Instant::now()));
@@ -2874,13 +2857,18 @@ impl Player {
         {
             let mode = if autoplay { "ENABLED" } else { "DISABLED" };
             if s["autoplay"] != mode {
-                if super::dry_run::would_send(&mut s,"autoplay"){return None;}
+                if super::dry_run::would_send(&mut s,"autoplay"){
+                    self.refresh_display_title(&id,&mut s);return None;
+                }
                 self.manual_deadline = Some(Instant::now() + Duration::from_secs(60));
                 self.reserve_autoplay(&mut s);
                 self.control_write_ticket=Some(self.control_writes.reserve(&mut s));
                 return Some(("setAutoplayMode".into(), json!({"autoplayMode":mode})));
             }
         }
+        // Optional display work follows playback/audio and segment action
+        // priority and is independent of segment retry and policy epoch.
+        self.refresh_display_title(&id,&mut s);
         None
     }
 }
@@ -2951,6 +2939,19 @@ mod tests {
         install_segment_fixture(&mut p,"abcdefghijk");p.lookup_diag_key=p.lookup_key.clone();assert!(p.tick().is_none());assert!(dry_action(&p,"skip_segment"));assert!(p.seek.is_none());assert!(!p.seek_write_pending());assert!(p.take_control_write_ticket().is_none());assert_eq!(p.state.lock().unwrap()["auto_seek_pending"],false);
         let mut p=autoplay_fixture();dry_start(&mut p);assert!(p.tick().is_none());assert!(dry_action(&p,"autoplay"));assert!(!p.autoplay_pending());assert!(p.manual_deadline.is_none());assert!(p.take_control_write_ticket().is_none());
         p.reset();assert_eq!(p.state.lock().unwrap()["dry_run_active"],true);assert!(p.tick().is_none());
+    }
+    #[test]
+    fn dry_run_suppressed_segment_and_autoplay_do_not_starve_display_title(){
+        let mut p=player();dry_ready(&mut p);dry_start(&mut p);
+        install_segment_fixture(&mut p,"abcdefghijk");p.lookup_diag_key=p.lookup_key.clone();
+        let title=p.title.test_pending();assert!(title.send(super::super::title_metadata::Reply(json!({"title":"Segment preview"}),3)).is_ok());
+        assert!(p.tick().is_none());assert!(dry_action(&p,"skip_segment"));
+        assert_eq!(p.state.lock().unwrap()["title"],"Segment preview");assert!(!p.seek_write_pending()&&p.take_control_write_ticket().is_none());
+        let mut p=autoplay_fixture();dry_start(&mut p);
+        {let mut s=p.state.lock().unwrap();p.title.invalidate("abcdefghijk",&mut s);}
+        let title=p.title.test_pending();assert!(title.send(super::super::title_metadata::Reply(json!({"title":"Autoplay preview"}),3)).is_ok());
+        assert!(p.tick().is_none());assert!(dry_action(&p,"autoplay"));
+        assert_eq!(p.state.lock().unwrap()["title"],"Autoplay preview");assert!(!p.autoplay_pending()&&p.take_control_write_ticket().is_none());
     }
     #[test]
     fn dry_run_waits_for_old_skip_writer_across_reset(){
@@ -3270,7 +3271,6 @@ mod tests {
             wait.recv().unwrap();
             assert!(stop.stopped());
             assert!(tx.send(LookupReply::Segments(0,"stale".into(),json!([]),"empty",Some(0))).is_err());
-            assert!(tx.send(LookupReply::Metadata(0,"stale".into(),json!({}))).is_err());
         }).unwrap();
         p.trial_metadata_task=Some(token.clone());
         seen.recv_timeout(Duration::from_secs(1)).unwrap();
@@ -3650,15 +3650,16 @@ mod tests {
             let(tx,rx)=mpsc::channel();
             p.lookup=Some(rx);p.lookup_key=key.clone();
             tx.send(LookupReply::Segments(generation,key.clone(),json!([{"start":10,"end":30}]),"ready",Some(13))).unwrap();
+            let title=p.title.test_pending();
             // The optional metadata has not even been delivered yet.
             let (cmd,args)=p.tick().unwrap();
             assert_eq!(cmd,"seekTo");assert_eq!(args["newTime"],30.);
-            assert!(p.lookup.is_some());
+            assert!(p.lookup.is_none());
             assert_eq!(p.state.lock().unwrap()["segment_fetch_status"],"ready");
             if metadata_succeeds {
-                tx.send(LookupReply::Metadata(generation,key.clone(),json!({"title":"fixture title","author_name":"fixture channel"}))).unwrap();
+                assert!(title.send(super::super::title_metadata::Reply(json!({"title":"fixture title","author_name":"fixture channel"}),5)).is_ok());
             }
-            drop(tx);p.tick();
+            drop(title);drop(tx);p.tick();
             assert!(p.lookup.is_none());
             let s=p.state.lock().unwrap();
             assert_eq!(s["segment_fetch_status"],"ready");
@@ -3667,15 +3668,36 @@ mod tests {
         }
     }
     #[test]
+    fn title_is_usable_while_segment_lookup_waits_or_retries(){
+        let mut p=player(); // test fixture prevents any segment network work
+        p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1,"currentTime":12,"duration":60}));
+        p.tick();let key=p.lookup_diag_key.clone();let generation=p.lookup_generation;
+        let(tx,rx)=mpsc::channel();p.lookup=Some(rx);p.lookup_key=key.clone();
+        let title=p.title.test_pending();
+        assert!(title.send(super::super::title_metadata::Reply(json!({"title":"First"}),5)).is_ok());
+        assert!(p.tick().is_none());
+        assert_eq!(p.state.lock().unwrap()["title"],"First");
+        assert!(p.lookup.is_some(),"segment worker still pending");
+        tx.send(LookupReply::Segments(generation,key,Value::Null,"failed",Some(13))).unwrap();
+        assert!(p.tick().is_none());assert!(p.retry>Instant::now());
+        assert_eq!(p.state.lock().unwrap()["segment_fetch_status"],"failed");
+        p.event("nowPlaying",&json!({"videoId":"01234567890","state":1,"currentTime":12,"duration":60}));
+        let next=p.title.test_pending();
+        assert!(next.send(super::super::title_metadata::Reply(json!({"title":"Second"}),4)).is_ok());
+        assert!(p.tick().is_none());assert!(p.retry>Instant::now()&&p.lookup.is_none());
+        let s=p.state.lock().unwrap();assert_eq!(s["title"],"Second");assert_eq!(s["title_fetch_status"],"ready");
+    }
+    #[test]
     fn stale_optional_metadata_never_overwrites_new_video_or_segment_state() {
         let mut p=player();
         p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1,"currentTime":12,"duration":60}));
         p.tick();let key=p.lookup_diag_key.clone();let generation=p.lookup_generation;
         let(tx,rx)=mpsc::channel();p.lookup=Some(rx);p.lookup_key=key.clone();
         tx.send(LookupReply::Segments(generation,key.clone(),json!([]),"empty",Some(13))).unwrap();
-        p.tick();assert!(p.lookup.is_some());
+        p.tick();assert!(p.lookup.is_none());
+        let title=p.title.test_pending();
         p.event("nowPlaying",&json!({"videoId":"01234567890","state":1,"currentTime":12,"duration":60}));
-        tx.send(LookupReply::Metadata(generation,key,json!({"title":"old title","author_name":"old channel"}))).unwrap();
+        assert!(title.send(super::super::title_metadata::Reply(json!({"title":"old title","author_name":"old channel"}),5)).is_err());
         p.tick();assert!(p.lookup.is_none());
         let s=p.state.lock().unwrap();
         assert_eq!(s["video_id"],"01234567890");assert_ne!(s["title"],"old title");
@@ -3689,8 +3711,9 @@ mod tests {
         p.tick();let key=p.lookup_diag_key.clone();let generation=p.lookup_generation;
         let(tx,rx)=mpsc::channel();p.lookup=Some(rx);p.lookup_key=key.clone();
         tx.send(LookupReply::Segments(generation,key.clone(),json!([]),"empty",Some(13))).unwrap();
-        p.tick();assert!(p.lookup.is_some());assert!(!p.handoff_online_candidate());
-        tx.send(LookupReply::Metadata(generation,key,json!({}))).unwrap();
+        let title=p.title.test_pending();
+        p.tick();assert!(p.lookup.is_none());assert!(!p.handoff_online_candidate());
+        assert!(title.send(super::super::title_metadata::Reply(json!({}),5)).is_ok());
         p.tick();assert!(p.lookup.is_none());assert!(p.handoff_online_candidate());
     }
     #[test] fn diagnostic_segment_status_generation_and_backoff(){
