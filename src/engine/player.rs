@@ -779,6 +779,15 @@ pub struct Player {
     volume_seq: u64,
     last_mute_at: Option<Instant>,
     restore_until: Option<Instant>,
+    // Only an admitted automatic mute with a matching full actual-TV
+    // confirmation can qualify for the narrow reconnect grace. The
+    // original recovery deadline is never moved, including on reset.
+    recovery_mute_admitted: bool,
+    recovery_mute_confirmed: bool,
+    recovery_roster_exact: bool,
+    recovery_volume_matching: bool,
+    recovery_grace_used: bool,
+    recovery_grace_until: Option<Instant>,
     mute_at: Option<Instant>,
     sample: Instant,
     pos: f64,
@@ -878,6 +887,12 @@ impl Player {
             volume_seq: 0,
             last_mute_at: None,
             restore_until: None,
+            recovery_mute_admitted: false,
+            recovery_mute_confirmed: false,
+            recovery_roster_exact: false,
+            recovery_volume_matching: false,
+            recovery_grace_used: false,
+            recovery_grace_until: None,
             mute_at: None,
             sample: now,
             pos: 0.,
@@ -1205,13 +1220,53 @@ impl Player {
         self.restore = None;
         self.restore_attempts_total = 0;
         self.restore_until = None;
+        self.recovery_volume_matching = false;
+        self.recovery_mute_admitted = false;
+        self.recovery_mute_confirmed = false;
+        self.recovery_grace_used = false;
+        self.recovery_grace_until = None;
+    }
+    fn reconnect_grace_policy_safe(&self, s:&mut Value) -> bool {
+        self.control_writes.publish(s);
+        auto_mute_mode(&s["policy_overrides"]) == "aggressive"
+            && s["policy_overrides"]["controller_mode"] == "cooperative"
+            && s["command_pending"] == false
+            && s["ad_skip_pending"] == false
+            && s["auto_seek_pending"] == false
+            && s[super::dry_run::WRITE_BUSY] == false
+            && !self.autoplay_pending() && !self.seek_write_pending()
+            && self.pending.is_none() && self.pending_video.is_empty()
+            && self.mute_sent.is_none()
+    }
+    fn maybe_arm_reconnect_grace(&mut self,s:&mut Value,controller:Option<&str>) {
+        let now=Instant::now();
+        let Some(original)=self.restore_until else{return;};
+        // Only a real per-device receiver event from the newly bound
+        // session near the original deadline; no grace on late rebind,
+        // retries alone, ambiguous prior mute, or an outstanding restore.
+        // The absolute cap is single-use for this ownership episode.
+        if !self.owned || !self.recovery_mute_confirmed || self.recovery_grace_used
+            || now >= original || original.duration_since(now)>Duration::from_secs(15)
+            || !controller.is_some_and(|id| !id.is_empty() && id.len()<=128)
+            || self.roster_seen && !self.recovery_roster_exact
+            || self.unmute_sent.is_some() || self.restore.is_some()
+            || self.audio_suppressed || !self.reconnect_grace_policy_safe(s)
+        {return;}
+        self.recovery_grace_used=true;
+        self.recovery_grace_until=original.checked_add(Duration::from_secs(15));
+    }
+    fn grace_after_original(&self)->bool {
+        self.recovery_grace_until.is_some()
+            && self.restore_until.is_some_and(|until| Instant::now()>=until)
     }
     fn expire_restore(&mut self) {
-        if self
-            .restore_until
-            .is_some_and(|until| Instant::now() >= until)
+        if self.restore_until.is_some_and(|until| Instant::now()>=until)
+            && self.recovery_grace_until.is_none_or(|until| Instant::now()>=until)
         {
             self.clear_owned();
+            // Ownership timed out without proof of restored audio. This
+            // is NOT a claim that the TV is still muted or manually muted.
+            self.state.lock().unwrap()["audio_recovery_status"]=json!("unresolved_after_reconnect");
         }
     }
     pub fn audio_urgent(&self) -> bool {
@@ -1286,6 +1341,9 @@ impl Player {
         s["undo_segment_available"]=json!(false);if let Some(o)=s.as_object_mut(){o.remove("_undo_segment_target");}
     }
     pub fn disconnect(&mut self, reason: &str) {
+        self.recovery_volume_matching=false;
+        self.recovery_grace_until=None;
+        self.recovery_roster_exact=false;
         self.idle_unmute_rearm_volume = None;
         self.debug_phase("receiver_disconnected",Some(reason),None,None);
         self.invalidate_mute_credit();
@@ -1302,6 +1360,9 @@ impl Player {
     /// consecutive attempts since the last proven connection and the
     /// scheduled delay before the next attempt.
     pub fn set_retry(&mut self, count: u32, wait_ms: u64, reason: &str) {
+        self.recovery_volume_matching=false;
+        self.recovery_grace_until=None;
+        self.recovery_roster_exact=false;
         self.idle_unmute_rearm_volume = None;
         self.debug_phase("retry_scheduled",Some(reason),Some(count),Some(wait_ms));
         self.invalidate_mute_credit();
@@ -1321,6 +1382,22 @@ impl Player {
     /// can explain the disconnect; `retry_in_ms` 0 means an attempt
     /// is due now. Auto Mute ownership handling is unchanged.
     pub fn reset(&mut self) {
+        // A command outstanding at session replacement may have reached
+        // the screen. Never erase that uncertainty by subsequently clearing
+        // the public pending flags, then admitting a reconnect extension.
+        if self.recovery_mute_confirmed {
+            let state=self.state.clone();let mut s=state.lock().unwrap();
+            self.control_writes.publish(&mut s);
+            if s["command_pending"]!=false || s["ad_skip_pending"]!=false
+                || s["auto_seek_pending"]!=false || s[super::dry_run::WRITE_BUSY]!=false
+                || self.pending.is_some() || !self.pending_video.is_empty()
+                || self.unmute_sent.is_some()
+                || self.autoplay_pending() || self.seek_write_pending()
+            {self.recovery_mute_confirmed=false;}
+        }
+        self.recovery_volume_matching=false;
+        self.recovery_grace_until=None;
+        self.recovery_roster_exact=false;
         self.selected_reason=None;
         if self.journal.reset(){self.journal.publish(&mut self.state.lock().unwrap());}
         self.receiver_name = None;
@@ -1488,6 +1565,7 @@ impl Player {
         if receiver_evidence(name, d) {
             self.last = Instant::now();
             if s["connection"] != "connected" {
+                self.maybe_arm_reconnect_grace(&mut s,controller);
                 Self::publish_receiver_name(&self.receiver_name, &mut s);
                 self.remember_receiver_name(&mut s);
             }
@@ -1795,6 +1873,8 @@ impl Player {
                     s["volume"] = json!(vol as i64)
                 }
                 let muted = flag(&d["muted"]);
+                self.recovery_volume_matching=self.owned && muted==Some(true)
+                    && volume.is_some_and(|v|v.fract()==0. && Some(v as i64)==self.owned_volume);
                 if let Some(previous) = self.idle_unmute_rearm_volume {
                     if muted == Some(true)
                         || volume.is_some_and(|v| v != previous as f64)
@@ -1865,6 +1945,19 @@ impl Player {
                     }
                     if m && self.owned {
                         if let Some(sent)=self.mute_sent.take(){
+                            // A complete response matching our admitted
+                            // automatic mute, not transport acceptance or a
+                            // muted-only sample, qualifies for reconnect grace.
+                            self.recovery_mute_confirmed=self.recovery_mute_admitted
+                                && self.restore_until.is_none()
+                                && matching_full && volume.is_some_and(|v|v.fract()==0.)
+                                && sent.elapsed()<Duration::from_secs(5)
+                                && self.recovery_roster_exact
+                                && controller.is_some_and(|id|!id.is_empty()&&id.len()<=128)
+                                && auto_mute_mode(&s["policy_overrides"])=="aggressive"
+                                && s["policy_overrides"]["controller_mode"]=="cooperative"
+                                && self.unmute_sent.is_none() && self.restore.is_none()
+                                && s["command_pending"]==false;
                             // Attribute only a matching ad episode. A delayed report
                             // or a non-ad Aggressive mute must not overwrite its timing.
                             let origin=self.mute_sent_ad_started.take();
@@ -1956,6 +2049,9 @@ impl Player {
                     }
                     s["muted"] = json!(m);
                     s["mute_known"] = json!(true);
+                    if !m && volume.is_some() && !self.owned {
+                        if let Some(o)=s.as_object_mut(){o.remove("audio_recovery_status");}
+                    }
                     // Ownership may have been cleared by intervention above.
                     if !m {
                         if !self.owned || self.mute_credit_confirmed || our_unmute {
@@ -1995,7 +2091,12 @@ impl Player {
             "loungeStatus" => {
                 let roster = serde_json::from_str::<Value>(text(&d["devices"]))
                     .unwrap_or_else(|_| d["devices"].clone());
-                let Some(roster) = roster.as_array() else { return; };
+                let Some(roster) = roster.as_array() else {
+                    self.recovery_roster_exact=false;
+                    self.recovery_mute_confirmed=false;
+                    self.recovery_grace_until=None;
+                    return;
+                };
                 let present = roster.iter().any(|x| x["type"] == "LOUNGE_SCREEN");
                 // A malformed/unknown roster is not proof that a
                 // previously present screen left. Accept an empty full
@@ -2003,6 +2104,9 @@ impl Player {
                 if roster.iter().any(|x| x["type"].as_str().is_none_or(str::is_empty))
                     || (!present && roster.iter().any(|x| x["type"] != "REMOTE_CONTROL"))
                 {
+                    self.recovery_roster_exact=false;
+                    self.recovery_mute_confirmed=false;
+                    self.recovery_grace_until=None;
                     return;
                 }
                 self.roster_seen = true;
@@ -2014,6 +2118,13 @@ impl Player {
                     let n=x["name"].as_str().filter(|n|!n.is_empty()&&n.len()<=128&&!n.chars().any(char::is_control)&&own!=Some(*n)&&x["id"].as_str()!=Some(*n));
                     json!({"name":n,"self":is_self})
                 }).collect::<Vec<_>>();
+                self.recovery_roster_exact=roster.iter().filter(|x|x["type"]=="LOUNGE_SCREEN").count()==1
+                    && roster.iter().all(|x|matches!(x["type"].as_str(),Some("LOUNGE_SCREEN"|"REMOTE_CONTROL")))
+                    && controllers.len()==1 && matches==1;
+                if !self.recovery_roster_exact {
+                    self.recovery_mute_confirmed=false;
+                    self.recovery_grace_until=None;
+                }
                 if !present || controllers.len() != 1 {
                     self.idle_unmute_rearm_volume = None;
                 }
@@ -2085,7 +2196,12 @@ impl Player {
         }
         s["ad_mute_reason"] = json!(reason);
     }
-    pub(super) fn observe_auto_queued(&mut self,cmd:&str,muted:Option<bool>){if self.journal.queued(cmd,muted,self.selected_reason.take()){self.journal.publish(&mut self.state.lock().unwrap());}}
+    pub(super) fn observe_auto_queued(&mut self,cmd:&str,muted:Option<bool>){
+        if cmd=="setVolume" && muted==Some(true) && self.owned && self.mute_sent.is_some(){
+            self.recovery_mute_admitted=true;
+        }
+        if self.journal.queued(cmd,muted,self.selected_reason.take()){self.journal.publish(&mut self.state.lock().unwrap());}
+    }
     pub(super) fn observe_auto_transport(&mut self,volume:bool,ok:bool){if self.journal.transport(volume,ok){self.journal.publish(&mut self.state.lock().unwrap());}}
     pub fn auto_seek_transport(&mut self,ok:bool){
         let state=self.state.clone();let s=state.lock().unwrap();
@@ -2103,6 +2219,9 @@ impl Player {
         if cmd != "setVolume" {
             return;
         }
+        self.recovery_mute_admitted=false;
+        self.recovery_mute_confirmed=false;
+        self.recovery_grace_until=None;
         self.mute_sent = None;self.mute_sent_ad_started=None;
         self.invalidate_mute_credit();
         self.last_mute_at = None;
@@ -2350,6 +2469,30 @@ impl Player {
         let state = self.state.clone();
         let mut s = state.lock().unwrap();
         self.publish_settings_audio_busy(&mut s);
+        // With grace armed, any conflicting local command, policy change,
+        // or known ambiguous roster cancels it without renewing ownership.
+        // Before the original deadline existing behavior is unchanged.
+        // A restore already admitted in grace uses its ordinary bounded
+        // retry machinery (its in-flight writer is not a NEW command).
+        if self.recovery_grace_until.is_some() {
+            let existing_grace_restore=self.restore.as_ref().is_some_and(|r|r.attempts>0);
+            let otherwise_safe=auto_mute_mode(&s["policy_overrides"])=="aggressive"
+                && s["policy_overrides"]["controller_mode"]=="cooperative"
+                && s["command_pending"]==false && s["ad_skip_pending"]==false
+                && s["auto_seek_pending"]==false
+                && self.pending.is_none() && self.pending_video.is_empty()
+                && !self.autoplay_pending() && !self.seek_write_pending()
+                && (!self.roster_seen || self.recovery_roster_exact);
+            if !otherwise_safe || (!existing_grace_restore && !self.reconnect_grace_policy_safe(&mut s)) {
+                self.recovery_grace_until=None;
+                if self.restore_until.is_some_and(|until|Instant::now()>=until){
+                    self.clear_owned();
+                    s["audio_recovery_status"]=json!("unresolved_after_reconnect");
+                    self.publish_settings_audio_busy(&mut s);
+                }
+            }
+        }
+        let grace_only=self.grace_after_original();
         let snoozed=crate::snooze::active(&mut s)||crate::settings::schedule_paused(&s);
         let policy_epoch=s["_segment_policy_epoch"].as_u64().unwrap_or(0);
         if self.undo_policy_epoch!=policy_epoch{self.undo.invalidate();self.undo_policy_epoch=policy_epoch;s["undo_segment_available"]=json!(false);if let Some(o)=s.as_object_mut(){o.remove("_undo_segment_target");}}
@@ -2420,7 +2563,7 @@ impl Player {
                     text(&s["command_action"]),
                     "previous" | "next" | "play_video"
                 ));
-        let can_mute = !snoozed && audio_allowed
+        let can_mute = !grace_only && !snoozed && audio_allowed
             && !shared
             && s["mute_known"] == true
             && num(&s["volume"]).is_some_and(|v| (0. ..=100.).contains(&v))
@@ -2589,6 +2732,12 @@ impl Player {
                 self.restore = None;
                 self.restore_attempts_total = 0;
                 self.restore_until = None;
+                self.recovery_volume_matching=false;
+                self.recovery_mute_admitted=false;
+                self.recovery_mute_confirmed=false;
+                self.recovery_grace_used=false;
+                self.recovery_grace_until=None;
+                if let Some(o)=s.as_object_mut(){o.remove("audio_recovery_status");}
                 self.mute_at = Some(Instant::now());
                 self.last_mute_at = Some(Instant::now());
                 self.publish_settings_audio_busy(&mut s);
@@ -2629,6 +2778,12 @@ impl Player {
             self.restore = None;
             self.restore_attempts_total = 0;
             self.restore_until = None;
+            self.recovery_volume_matching=false;
+            self.recovery_mute_admitted=false;
+            self.recovery_mute_confirmed=false;
+            self.recovery_grace_used=false;
+            self.recovery_grace_until=None;
+            if let Some(o)=s.as_object_mut(){o.remove("audio_recovery_status");}
             self.mute_at = Some(Instant::now());
             self.last_mute_at = Some(Instant::now());
             self.publish_settings_audio_busy(&mut s);
@@ -2664,6 +2819,16 @@ impl Player {
             // require a new complete, recent sample before unmuting.
             && (self.restore_until.is_none()
                 || self.volume_at.is_some_and(|t| t.elapsed() < Duration::from_secs(5)))
+            // Past the original deadline, never use the weaker early
+            // restore gate or acquire new ownership. Only fresh full
+            // matching audio + confirmed main + exact current roster.
+            && (!grace_only || (self.recovery_mute_confirmed && self.recovery_roster_exact
+                && self.recovery_volume_matching
+                && self.recovery_grace_until.is_some_and(|until|Instant::now()<until)
+                && mode=="aggressive" && main && s["ad_active"]==false && self.pending_video.is_empty()
+                && fresh_evidence(self.main_at) && !snoozed
+                && s["command_pending"]==false && !self.audio_suppressed
+                && num(&s["volume"]).map(|v|v as i64)==self.owned_volume))
             && match mode {
                 "aggressive" => {
                     // After a confirmed preroll, a delayed previous-video
@@ -5620,4 +5785,161 @@ fn controller_self_requires_exact_unique_session_id(){
  p.event_from_session("loungeStatus",&json!({"devices":[{"type":"LOUNGE_SCREEN"},{"type":"REMOTE_CONTROL","id":own,"name":own},{"type":"REMOTE_CONTROL","id":own,"name":"Other"}]}),Some(own));
  assert!(p.state.lock().unwrap()["controllers"].as_array().unwrap().iter().all(|x|x["self"]==false));
  p.event("loungeStatus",&d);assert!(p.state.lock().unwrap()["controllers"].as_array().unwrap().iter().all(|x|x["self"]==false));
+}
+
+// Reconnect grace regression: first successful receiver evidence at the
+// tail of the original 120s window, then complete proof after its expiry.
+// No network or wall-clock sleep; shift both absolute deadlines together.
+#[cfg(test)]
+fn reconnect_grace_roster(p:&mut Player, kind:&str){
+    let roster=match kind{
+        "exact"=>json!([{"type":"LOUNGE_SCREEN"},{"type":"REMOTE_CONTROL","id":"controller"}]),
+        "multi"=>json!([{"type":"LOUNGE_SCREEN"},{"type":"REMOTE_CONTROL","id":"controller"},{"type":"REMOTE_CONTROL","id":"other"}]),
+        "ambiguous"=>json!([{"type":"LOUNGE_SCREEN"},{"type":"REMOTE_CONTROL","id":"other"}]),
+        _=>json!([{"type":"LOUNGE_SCREEN"}]),
+    };
+    p.event_from_session("loungeStatus",&json!({"devices":roster}),Some("controller"));
+}
+#[cfg(test)]
+fn reconnect_grace_owned(ack:&str)->Player{
+    let mut p=auto_mute_player();set_mode(&mut p,"aggressive");
+    {
+        let mut s=p.state.lock().unwrap();
+        s["policy_overrides"]["early_audio_restore"]=json!("1");
+        s["policy_overrides"]["skip_sponsorblock"]=json!("0");
+        s["policy_overrides"]["auto_play"]=json!("0");
+    }
+    reconnect_grace_roster(&mut p,"exact");
+    p.event_from_session("onVolumeChanged",&json!({"volume":42,"muted":false}),Some("controller"));
+    p.event_from_session("nowPlaying",&json!({"state":-1,"videoId":""}),Some("controller"));
+    let (cmd,args)=p.tick().unwrap();
+    assert_eq!(cmd,"setVolume");assert_eq!(args,json!({"volume":42,"muted":true}));
+    let ticket=p.take_control_write_ticket().unwrap();
+    if ack!="selected_only"{p.observe_auto_queued(&cmd,Some(true));}
+    drop(ticket);if ack!="selected_only"{p.observe_auto_transport(true,true);}
+    match ack{
+        "confirmed"|"selected_only"=>p.event_from_session("onVolumeChanged",&json!({"volume":42,"muted":true}),Some("controller")),
+        "partial"=>p.event_from_session("onVolumeChanged",&json!({"muted":true}),Some("controller")),
+        _=>(),
+    }
+    assert_eq!(p.recovery_mute_confirmed,ack=="confirmed");
+    p.disconnect("network_error");p.reset();
+    assert!(p.restore_until.is_some()&&p.owned);
+    p
+}
+#[cfg(test)]
+fn reconnect_grace_near(p:&mut Player){
+    let original=Instant::now()+Duration::from_secs(1);
+    p.restore_until=Some(original); // remaining ~1s at t=119s
+    p.event_from_session("onVolumeChanged",&json!({"muted":true}),Some("controller"));
+    assert_eq!(p.restore_until,Some(original));
+}
+#[cfg(test)]
+fn reconnect_grace_past(p:&mut Player){
+    // Model proof arriving 20ms after the old deadline. Preserve the
+    // exact 15s cap relation only if the actual admission created it.
+    let original=Instant::now()-Duration::from_millis(20);
+    if let Some(cap)=p.recovery_grace_until{
+        assert_eq!(cap,p.restore_until.unwrap()+Duration::from_secs(15));
+        p.recovery_grace_until=Some(original+Duration::from_secs(15));
+    }
+    p.restore_until=Some(original);
+}
+#[cfg(test)]
+fn reconnect_grace_main(p:&mut Player,volume:i64){
+    p.event_from_session("onVolumeChanged",&json!({"volume":volume,"muted":true}),Some("controller"));
+    p.event_from_session("nowPlaying",&json!({"state":1,"videoId":"abcdefghijk","currentTime":3}),Some("controller"));
+}
+#[test]
+fn reconnect_grace_at_119s_waits_for_exact_full_main_and_no_early_restore(){
+    let mut p=reconnect_grace_owned("confirmed");
+    reconnect_grace_near(&mut p);assert!(p.recovery_grace_until.is_some());assert!(p.recovery_grace_used);
+    reconnect_grace_past(&mut p);
+    reconnect_grace_roster(&mut p,"exact");
+    p.event_from_session("onVolumeChanged",&json!({"volume":42,"muted":true}),Some("controller"));
+    p.event_from_session("nowPlaying",&json!({"state":3,"videoId":"abcdefghijk","currentTime":0}),Some("controller"));
+    assert!(p.tick().is_none(),"early restore must never use grace");
+    p.event_from_session("onVolumeChanged",&json!({"volume":42}),Some("controller"));
+    p.event_from_session("nowPlaying",&json!({"state":1,"videoId":"abcdefghijk","currentTime":1}),Some("controller"));
+    assert!(p.tick().is_none(),"partial update invalidates full proof");
+    p.event_from_session("onVolumeChanged",&json!({"volume":42.5,"muted":true}),Some("controller"));
+    assert!(p.tick().is_none(),"fractional volume is NOT an exact match");
+    p.event_from_session("onVolumeChanged",&json!({"volume":42,"muted":true}),Some("controller"));
+    let (cmd,args)=p.tick().expect("fresh matching main may restore within the one-shot cap");
+    assert_eq!(cmd,"setVolume");assert_eq!(args,json!({"volume":42,"muted":false}));
+    let ticket=p.take_control_write_ticket().unwrap();p.observe_auto_queued(&cmd,Some(false));drop(ticket);
+    p.observe_auto_transport(true,true);
+    assert!(p.tick().is_none(),"do not dispatch duplicate without fresh post-send proof");
+    p.event_from_session("onVolumeChanged",&json!({"volume":42,"muted":false}),Some("controller"));
+    assert!(!p.owned);assert!(p.recovery_grace_until.is_none());assert!(p.tick().is_none());
+}
+#[test]
+fn reconnect_grace_late_or_ambiguous_mute_never_extends(){
+    for ack in ["transport_only","partial","selected_only"]{
+        let mut p=reconnect_grace_owned(ack);
+        reconnect_grace_near(&mut p);assert!(p.recovery_grace_until.is_none());
+        reconnect_grace_past(&mut p);reconnect_grace_roster(&mut p,"exact");reconnect_grace_main(&mut p,42);
+        assert!(p.tick().is_none());assert!(!p.owned);
+    }
+    let mut p=reconnect_grace_owned("confirmed");
+    p.restore_until=Some(Instant::now()-Duration::from_secs(1));
+    reconnect_grace_roster(&mut p,"exact");reconnect_grace_main(&mut p,42);
+    assert!(p.recovery_grace_until.is_none());assert!(p.tick().is_none());assert!(!p.owned);
+    assert_eq!(p.state.lock().unwrap()["audio_recovery_status"],"unresolved_after_reconnect");
+    p.event_from_session("onVolumeChanged",&json!({"muted":false}),Some("controller"));
+    assert_eq!(p.state.lock().unwrap()["audio_recovery_status"],"unresolved_after_reconnect");
+    p.event_from_session("onVolumeChanged",&json!({"volume":42,"muted":false}),Some("controller"));
+    assert!(p.state.lock().unwrap().get("audio_recovery_status").is_none());
+}
+#[test]
+fn reconnect_grace_ambiguous_or_external_control_never_unmutes(){
+    for kind in ["multi","ambiguous","no_controller"]{
+        let mut p=reconnect_grace_owned("confirmed");reconnect_grace_near(&mut p);reconnect_grace_past(&mut p);
+        reconnect_grace_roster(&mut p,kind);reconnect_grace_main(&mut p,42);
+        assert!(p.tick().is_none(),"ambiguous roster {kind}");assert!(!p.owned);
+        reconnect_grace_roster(&mut p,"exact");assert!(p.tick().is_none());
+    }
+    let mut p=reconnect_grace_owned("confirmed");reconnect_grace_near(&mut p);reconnect_grace_past(&mut p);
+    reconnect_grace_main(&mut p,42);assert!(p.tick().is_none(),"no confirmed roster yet");
+    reconnect_grace_roster(&mut p,"exact");reconnect_grace_main(&mut p,30);
+    assert!(p.tick().is_none(),"a new volume revokes the episode");assert!(!p.owned);
+    let mut p=reconnect_grace_owned("confirmed");reconnect_grace_near(&mut p);reconnect_grace_past(&mut p);
+    reconnect_grace_roster(&mut p,"exact");
+    p.event_from_session("onVolumeChanged",&json!({"volume":42,"muted":false}),Some("controller"));
+    reconnect_grace_main(&mut p,42);assert!(p.tick().is_none(),"external unmute then mute is not our ownership");
+}
+#[test]
+fn reconnect_grace_pending_policy_reset_and_cap_are_fail_closed(){
+    let mut p=reconnect_grace_owned("confirmed");
+    p.state.lock().unwrap()["command_pending"]=json!(true);
+    reconnect_grace_near(&mut p);assert!(p.recovery_grace_until.is_none());
+    let mut p=reconnect_grace_owned("confirmed");
+    p.state.lock().unwrap()["command_pending"]=json!(true);
+    p.reset();assert!(!p.recovery_mute_confirmed);
+    reconnect_grace_near(&mut p);assert!(p.recovery_grace_until.is_none());
+    let mut p=reconnect_grace_owned("confirmed");
+    let state=p.state.clone();let ticket=p.control_writes.reserve(&mut state.lock().unwrap());
+    p.reset();assert!(!p.recovery_mute_confirmed);drop(ticket);
+    reconnect_grace_near(&mut p);assert!(p.recovery_grace_until.is_none());
+    let mut p=reconnect_grace_owned("confirmed");
+    p.restore_until=Some(Instant::now()+Duration::from_secs(1));
+    p.event("onVolumeChanged",&json!({"muted":true})); // no bound session identity
+    assert!(p.recovery_grace_until.is_none());
+    let mut p=reconnect_grace_owned("confirmed");
+    reconnect_grace_near(&mut p);reconnect_grace_past(&mut p);reconnect_grace_roster(&mut p,"exact");
+    set_mode(&mut p,"normal");reconnect_grace_main(&mut p,42);assert!(p.tick().is_none());assert!(!p.owned);
+    let mut p=reconnect_grace_owned("confirmed");
+    reconnect_grace_near(&mut p);let original=p.restore_until;
+    assert!(p.recovery_grace_used);p.disconnect("network_error");p.reset();
+    assert_eq!(p.restore_until,original);assert!(p.recovery_grace_until.is_none());assert!(p.recovery_grace_used);
+    p.event_from_session("onVolumeChanged",&json!({"muted":true}),Some("controller"));
+    assert_eq!(p.restore_until,original);assert!(p.recovery_grace_until.is_none());
+    reconnect_grace_past(&mut p);reconnect_grace_roster(&mut p,"exact");reconnect_grace_main(&mut p,42);
+    assert!(p.tick().is_none());assert!(!p.owned);
+    let mut p=reconnect_grace_owned("confirmed");reconnect_grace_near(&mut p);
+    // Beyond the cap itself, even valid complete proof must never restore.
+    let cap=Instant::now()-Duration::from_millis(1);
+    p.restore_until=Some(cap-Duration::from_secs(15));p.recovery_grace_until=Some(cap);
+    reconnect_grace_roster(&mut p,"exact");reconnect_grace_main(&mut p,42);
+    assert!(p.tick().is_none());assert!(!p.owned);
 }

@@ -620,7 +620,7 @@ const PUBLIC_SNAPSHOT_FIELDS:&[&str]=&[
     "ad_active","ad_can_skip","ad_dispatch_ms","ad_duration","ad_first_event","ad_mute_attempts",
     "ad_mute_blocked_count","ad_mute_eligible_ms","ad_mute_ms","ad_mute_reason","ad_playback_age_ms","ad_position",
     "ad_restore_ms","ad_skip_at","ad_skip_confirm_ms","ad_skip_dispatch_ms","ad_skip_estimated","ad_skip_in",
-    "ad_skip_pending","ad_skippable","ad_volume_age_ms","author","auto_mute_confirm_ms","auto_mute_confirm_scope",
+    "ad_skip_pending","ad_skippable","ad_volume_age_ms","audio_recovery_status","author","auto_mute_confirm_ms","auto_mute_confirm_scope",
     "auto_seek_pending","autoplay","command_action","command_confirm_ms","command_pending","command_status",
     "config_section","connection","connection_reason","controller_count","debug_capture_offline_supported","dry_run_active","duration",
     "has_next","has_previous","id","last_reported_name","last_reported_name_source","mute_known","muted","name",
@@ -854,6 +854,16 @@ mod tests {
             state["segments"]=Value::Array((0..1025).map(|n|json!({"start":n,"end":n+1,"secret":"not public"})).collect());
         }
         state
+    }
+    #[test]
+    fn unresolved_audio_recovery_is_optional_public_diagnostic(){
+        let srv=Server::with_epoch("epoch".into());
+        let mut state=snapshot_fixture("connected",false);
+        assert!(srv.snapshot(&state).get("audio_recovery_status").is_none());
+        state["audio_recovery_status"]=json!("unresolved_after_reconnect");
+        let snapshot=srv.snapshot(&state);
+        assert_eq!(snapshot["audio_recovery_status"],"unresolved_after_reconnect");
+        assert!(snapshot.get("private_internal").is_none());
     }
     #[test]
     fn filtered_snapshot_is_equivalent_to_legacy_projection(){
