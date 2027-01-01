@@ -1331,7 +1331,8 @@ fn exact_autoplay_post_owns_reservation_through_old_writer_and_failed_queue(){
     let make=|p:&mut Player|{
         assert_eq!(p.tick().unwrap().0,"setAutoplayMode");
         Post{url:String::new(),body:String::new(),kind:Kind::Auto,
-            automatic_ticket:Some(p.take_autoplay_ticket().unwrap())}
+            automatic_ticket:Some(p.take_autoplay_ticket().unwrap()),
+            control_ticket:Some(p.take_control_write_ticket().unwrap())}
     };
     let mut p=player::autoplay_fixture();
     let (tx,rx)=mpsc::sync_channel::<Post>(1);
