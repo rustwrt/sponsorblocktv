@@ -87,7 +87,7 @@ pub(super) fn validate_handoff_owner(path:&Path,listener:&UnixListener,lock:&Fil
 }
 // Duplicate exclusively for the handoff transaction. Ordinary service ownership
 // remains unchanged if a candidate cannot start.
-#[cfg(feature = "handoff-runtime")]
+#[cfg(all(test,feature="handoff-runtime"))]
 pub(super) fn duplicate_handoff_owner(path:&Path,listener:&UnixListener,lock:&File)->Result<(UnixListener,File)> {
     use std::os::fd::FromRawFd;
     validate_handoff_owner(path,listener,lock)?;
