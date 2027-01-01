@@ -85,6 +85,12 @@ class RefreshStableTests(unittest.TestCase):
         new["source_sha"] = "0" * 40
         self.assert_rejected(lambda: refresh_stable.validate_pair(old, new, NOW))
 
+    def test_compatibility_api_change_rejected(self):
+        old = manifest()
+        new = renewed(old)
+        new["protocol_api"] = 2
+        self.assert_rejected(lambda: refresh_stable.validate_pair(old, new, NOW))
+
     def test_target_digest_change_rejected(self):
         old = manifest()
         new = renewed(old)

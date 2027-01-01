@@ -7,8 +7,9 @@ mod quiesce_trial;
 #[cfg(any(test, feature = "handoff-runtime"))]
 mod teardown_trial;
 mod ipc_v1;
+#[cfg(test)]
 mod signed_candidate;
-#[cfg(feature = "handoff-runtime")]
+#[cfg(all(test,feature="handoff-runtime"))]
 mod handoff_runtime;
 mod ipc_socket;
 mod lounge;
@@ -24,10 +25,14 @@ mod policy_preview;
 mod segment_modes;
 mod settings;
 mod profile_registry;
+#[cfg(test)]
 mod profile_storage;
 mod profile_projection;
 mod profile_policy;
+#[cfg(test)]
 mod profile_runtime;
+mod runtime_snapshot;
+mod managed_runtime;
 mod profile_offline;
 use net::Result;
 use serde_json::{json, Value};
@@ -168,6 +173,7 @@ fn resolve_policy(cfg:&Value,d:&Value,saved:&Value)->Result<Value>{
 }
 /// Keep the legacy boolean and the enum consistent on every write,
 /// whichever key the backend used.
+#[cfg(test)]
 fn synchronize_audio_policy(p: &mut Value, key: &str, value: &str) {
     if key == "auto_mute_mode" {
         p["mute_ads"] = json!(if value == "normal" { "1" } else { "0" });
@@ -178,6 +184,7 @@ fn synchronize_audio_policy(p: &mut Value, key: &str, value: &str) {
 }
 type State = Arc<Mutex<Value>>;
 /// Atomic policy representation, preserving the downgrade-safe legacy mirror.
+#[cfg(test)]
 fn synchronize_segment_policy(p:&mut Value,key:&str,value:&str) {
     if key==segment_modes::KEY {
         if let Some(plan)=segment_modes::Plan::parse(value){plan.write(p);}
@@ -199,6 +206,7 @@ fn invalidate_segment_policy(s:&mut Value,key:&str){
 struct Device {
     state: State,
     tx: mpsc::SyncSender<Value>,
+    #[cfg(test)]
     policy: PathBuf,
 }
 /// Strict two-state normalization for every public snapshot, legacy
@@ -241,6 +249,7 @@ pub fn normalize_connection(s: &mut Value) {
     }
 }
 
+#[cfg(test)]
 fn read_shared_policy_sidecar(path:&Path)->Result<Value>{
     let saved=match fs::symlink_metadata(path){
         Ok(meta) if meta.file_type().is_file()&&meta.len()<=4096=>ipc_v1::parse(&fs::read(path)?)?,
@@ -251,6 +260,7 @@ fn read_shared_policy_sidecar(path:&Path)->Result<Value>{
     if !saved.is_object(){return Err("invalid legacy policy".into())}
     Ok(saved)
 }
+#[cfg(test)]
 fn shared_local_policy(cfg:&Value,d:&Value,path:&Path)->Result<Value>{
     // Once canonical behavior exists, stale legacy copies must not affect
     // it. The sidecar still owns schedule; never silently discard a bad one.
@@ -264,6 +274,7 @@ fn shared_local_policy(cfg:&Value,d:&Value,path:&Path)->Result<Value>{
 }
 // A missing marker is the older backend's legacy contract. An explicitly
 // present unknown/malformed marker must not silently select that contract.
+#[cfg(test)]
 fn shared_profile_mode(cfg:&Value)->Result<bool>{
     match cfg.get("shared_profiles_schema"){
         None=>Ok(false),
@@ -271,6 +282,7 @@ fn shared_profile_mode(cfg:&Value)->Result<bool>{
         Some(_)=>Err("Unsupported shared profile configuration".into()),
     }
 }
+#[cfg(test)]
 fn open_profile_runtime(dir:&Path,cfg:&Value,configured:&[Value])->Result<profile_runtime::Runtime>{
     use profile_registry::{LegacyProfile,LegacyTv};
     // Read canonical IDs first. Runtime will load and CAS the same store
@@ -316,17 +328,21 @@ fn rpc(devices: &[Device], mut req: Value, server: &mut ipc_v1::Server) -> Resul
         server.trial_mutation().map_err(|_| "upgrade preparation in progress")?
     } else { None };
     if req["method"] == "status" {
-        let snapshots=devices.iter().map(|d|{let mut snapshot=d.state.lock().unwrap().clone();if let Some(o)=snapshot.as_object_mut(){o.remove("_command_ticket");o.remove("_undo_segment_target");o.remove("_segment_policy_epoch");o.remove("_observability_history");}snooze::sanitize_snapshot(&mut snapshot);current_channel::sanitize_snapshot(&mut snapshot);settings::sanitize_legacy(&mut snapshot);server.add_profile_metadata(&mut snapshot);if snapshot["policy_ready"]==true{snapshot["category_edit_epoch"]=json!(server.category_epoch());}normalize_connection(&mut snapshot);snapshot}).collect::<Vec<_>>();
+        let snapshots=devices.iter().map(|d|{let guard=d.state.lock().unwrap();let mut snapshot=Value::Object(guard.as_object().unwrap().iter().filter(|(k,_)| ![managed_runtime::CHANNEL,managed_runtime::VIDEO,"_runtime_segment_seek_busy","_command_ticket","_undo_segment_target","_segment_policy_epoch","_observability_history"].contains(&k.as_str())).map(|(k,v)|(k.clone(),v.clone())).collect());drop(guard);snooze::sanitize_snapshot(&mut snapshot);current_channel::sanitize_snapshot(&mut snapshot);settings::sanitize_legacy(&mut snapshot);server.add_profile_metadata(&mut snapshot);if snapshot["policy_ready"]==true{snapshot["category_edit_epoch"]=json!(server.category_epoch());}normalize_connection(&mut snapshot);snapshot}).collect::<Vec<_>>();
         let mut result=json!({"resources":server.resource_snapshot()});
         result["devices"]=Value::Array(snapshots);
+        if let Some(proof)=server.applied_runtime(){result["runtime_config"]=proof;}
         return Ok(result);
     }
+    if req["method"]=="policy" && !server.config_writes(){return Ok(json!({"saved":false,"error_code":"BACKEND_MANAGED"}))}
+    #[cfg(test)]
     if req["method"]=="policy" && server.profiles_active(){return server.legacy_shared_policy(devices,&req).ok_or_else(||"invalid shared policy request".into())}
     for d in devices {
         let mut s = d.state.lock().unwrap();
         if s["id"] != req["id"] {
             continue;
         }
+        #[cfg(test)]
         if req["method"] == "policy" {
             let key = req["key"].as_str().ok_or("key")?;
             let val = req["value"].as_str().ok_or("value")?;
@@ -506,22 +522,14 @@ fn run() -> Result<()> {
     }
     let dir = PathBuf::from(args.get(1).ok_or("data directory")?);
     let cfg_bytes=fs::read(dir.join("config.json"))?;
-    #[cfg(feature = "handoff-runtime")]
-    let (listener,_daemon_lock)={
-        let inherited=ipc_socket::take_handoff_owner(&socket)?;
-        handoff_runtime::check_inherited_config(&dir,inherited.is_some(),&cfg_bytes)?;
-        env::remove_var("SBTV_HANDOFF_OWNER");
-        env::remove_var("SBTV_HANDOFF_CONFIG");
-        match inherited { Some(owner)=>owner,None=>ipc_socket::bind(&socket)? }
-    };
-    #[cfg(not(feature = "handoff-runtime"))]
+    if env::var_os("SBTV_HANDOFF_OWNER").is_some()||env::var_os("SBTV_HANDOFF_CONFIG").is_some(){return Err("Backend-managed restart required".into())}
     let (listener,_daemon_lock)=ipc_socket::bind(&socket)?;
     let mut server=ipc_v1::Server::new()?;
     // The generated config must have a single unambiguous schema marker.
-    let cfg:Value=ipc_v1::parse(&cfg_bytes)?;
-    let shared_profiles=shared_profile_mode(&cfg)?;
-    #[cfg(feature = "handoff-runtime")]
-    let config_digest=handoff_runtime::config_digest(&cfg_bytes);
+    let mut cfg:Value=ipc_v1::parse(&cfg_bytes)?;
+    let managed=managed_runtime::Managed::open(&dir,&mut cfg).map_err(|_|"Backend runtime configuration unavailable")?;
+    server.disable_config_writes();
+    if let Some(m)=managed{server.attach_managed(m);}
     let seedpath = dir.join("controller-id");
     if !seedpath.exists() {
         let mut random = [0; 16];
@@ -541,17 +549,6 @@ fn run() -> Result<()> {
     }
     let configured = cfg["devices"].as_array().ok_or("devices")?;
     if configured.len() > 64 { return Err("too many devices".into()); }
-    if shared_profiles {
-        server.attach_profiles(open_profile_runtime(&dir,&cfg,configured)?);
-    } else {
-        for name in ["profiles-v1.json","profiles-v1.seeded"]{
-            match fs::symlink_metadata(dir.join(name)){
-                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
-                Ok(_)=>return Err("Shared profiles require compatible backend configuration".into()),
-                Err(e)=>return Err(e.into()),
-            }
-        }
-    }
     #[cfg(feature = "handoff-runtime")]
     let gate = quiesce_trial::Coordinator::new(0..configured.len() as u32);
     #[cfg(feature = "handoff-runtime")]
@@ -562,17 +559,18 @@ fn run() -> Result<()> {
         let id = md5(&screen);
         let controller = md5(&format!("rustwrt-sponsorblocktv:{seed}:{screen}"));
         let path = dir.join(format!("tv-policy-{id}.json"));
-        let mut p = if server.profiles_active(){shared_local_policy(&cfg,d,&path)?}else{policy(&cfg,d,&path)?};
-        server.apply_profile_startup(&id,&mut p)?;
-        let baseline=resolve_policy(&cfg,d,&json!({}))?;
+        let p=match server.managed_policy(&id)?{Some(p)=>p,None=>policy(&cfg,d,&path)?};
+        let baseline=p.clone();
         let stats = dir.join(format!("tv-stats-{id}.json"));
         let state = Arc::new(Mutex::new(
             json!({"id":id,"name":d["name"],"config_section":d["config_section"],"connection":"disconnected","debug_capture_offline_supported":true,"connection_reason":null,"retry_count":0,"retry_in_ms":0,"policy_overrides":p,"_settings_baseline":baseline,"_settings_audio_busy":false,"policy_ready":true,"command_pending":false,"segments":[],"queue_requests":[],"controllers":[],"controller_changes":[],"volume":-1,"playback":-2}),
         ));
+        server.initialize_managed_state(&mut *state.lock().unwrap());
         let (tx, rx) = mpsc::sync_channel(1);
         devices.push(Device {
             state: state.clone(),
             tx,
+            #[cfg(test)]
             policy: path,
         });
         let mut player = player::Player::new(
@@ -596,15 +594,8 @@ fn run() -> Result<()> {
     }
     // Expire debug captures even if nobody reads them again.
     rustwrt_cast_core::survey_diag::janitor(server.debug_weak_handles())?;
-    #[cfg(feature = "handoff-runtime")]
-    let upgrade=handoff_runtime::Runtime{dir:&dir,path:&socket,listener:&listener,lock:&_daemon_lock,gate:&gate,config:&config_digest};
-    #[cfg(feature = "handoff-runtime")]
-    let handler=|req:&Value|upgrade.handle(req);
     for stream in listener.incoming().flatten() {
-        #[cfg(feature = "handoff-runtime")]
-        let _ = serve_inner(stream, &devices, &mut server,Some(&handler));
-        #[cfg(not(feature = "handoff-runtime"))]
-        let _ = serve(stream, &devices, &mut server);
+        let _=serve_inner(stream,&devices,&mut server,None);
     }
     Ok(())
 }

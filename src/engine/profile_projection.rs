@@ -55,7 +55,7 @@ fn counter(state: &Map<String, Value>, key: &str) -> Result<u64, ProjectionError
 /// disconnected TV may lack a fresh volume sample, but still must not be
 /// publicly muted or have outstanding ownership/restore indicated by the
 /// private marker. Malformed busy flags are not silently treated as false.
-fn busy(s: &Map<String, Value>) -> bool {
+pub(super) fn busy(s: &Map<String, Value>) -> bool {
     if s.get("_settings_audio_busy").and_then(Value::as_bool) != Some(false) {
         return true;
     }

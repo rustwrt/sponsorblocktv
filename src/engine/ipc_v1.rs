@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Additive, one-request local API. Legacy RPC retains its existing shape.
-use super::{valid, synchronize_audio_policy, synchronize_segment_policy, normalize_connection, player, Device};
+use super::{valid, normalize_connection, player, Device};
+#[cfg(test)]
+use super::{synchronize_audio_policy,synchronize_segment_policy};
 use rustwrt_cast_core::identity;
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{json, Map, Value};
@@ -24,6 +26,7 @@ impl ApiError {
     fn limit() -> Self { Self::new("RESOURCE_LIMIT","Bounded command history is full",true) }
     // Permanent request/data limits are not a full transient replay or
     // command-history window. Keep the code and retryability distinct.
+    #[cfg(test)]
     fn settings(e:super::settings::Error) -> Self {
         use super::settings::Error;
         match e {
@@ -129,11 +132,22 @@ pub struct Server {
     replay:VecDeque<Replay>,
     debug:HashMap<String,rustwrt_cast_core::survey_diag::Handle>,
     resources:ProcessResources,
+    #[cfg(test)]
     profiles:Option<super::profile_runtime::Runtime>,
+    managed:Option<super::managed_runtime::Managed>,
+    #[cfg(test)]
+    config_writes:bool,
     #[cfg(any(test, feature = "handoff-runtime"))]
     trial_gate: Option<std::sync::Arc<super::quiesce_trial::Coordinator>>,
 }
 impl Server {
+    pub(super) fn disable_config_writes(&mut self){#[cfg(test)] {self.config_writes=false;}}
+    pub(super) fn config_writes(&self)->bool{#[cfg(test)] {self.config_writes} #[cfg(not(test))] {false}}
+    pub(super) fn attach_managed(&mut self,m:super::managed_runtime::Managed){self.managed=Some(m);}
+    pub(super) fn managed_policy(&self,id:&str)->super::Result<Option<Value>>{match &self.managed{Some(m)=>m.policy(id).map(Some).map_err(|_|"Invalid runtime policy".into()),None=>Ok(None)}}
+    pub(super) fn initialize_managed_state(&self,s:&mut Value){if let Some(m)=&self.managed{m.initialize_state(s)}}
+    pub(super) fn applied_runtime(&self)->Option<Value>{self.managed.as_ref().map(|m|m.status())}
+    fn managed_error(e:super::managed_runtime::Error)->ApiError{use super::managed_runtime::Error as E;let code=match e{E::Invalid=>"INVALID_ARGUMENT",E::Unavailable=>"UNAVAILABLE",E::Conflict=>"CONFLICT",E::Busy=>"BUSY",E::Restart=>"RESTART_REQUIRED",E::Exhausted=>"SETTINGS_REVISION_EXHAUSTED"};ApiError::new(code,"Effective runtime configuration not applied",false)}
     pub(super) fn resource_snapshot(&mut self)->Value{self.resources.snapshot()}
     pub(super) fn category_epoch(&self)->&str{&self.epoch}
     pub fn new()->super::Result<Self> {
@@ -141,7 +155,7 @@ impl Server {
         Ok(Self::with_epoch(bytes.iter().map(|b|format!("{b:02x}")).collect()))
     }
     fn with_epoch(epoch:String)->Self {
-        Self{epoch,sequence:0,active:HashMap::new(),commands:VecDeque::new(),replay:VecDeque::new(),debug:HashMap::new(),resources:Default::default(),profiles:None,
+        Self{epoch,sequence:0,active:HashMap::new(),commands:VecDeque::new(),replay:VecDeque::new(),debug:HashMap::new(),resources:Default::default(),#[cfg(test)] profiles:None,managed:None,#[cfg(test)] config_writes:true,
             #[cfg(any(test, feature = "handoff-runtime"))] trial_gate: None,
         }
     }
@@ -188,13 +202,18 @@ impl Server {
         Some(format!("{}:{}",self.epoch,self.sequence))
     }
 
+    #[cfg(test)]
     pub(super) fn attach_profiles(&mut self,runtime:super::profile_runtime::Runtime){self.profiles=Some(runtime);}
+    #[cfg(test)]
     pub(super) fn profiles_active(&self)->bool{self.profiles.is_some()}
+    #[cfg(test)]
     pub(super) fn apply_profile_startup(&self,id:&str,policy:&mut Value)->super::Result<()>{
         if let Some(r)=&self.profiles{r.apply_startup(id,policy).map_err(|_|"invalid shared profile startup")?;}
         Ok(())
     }
     pub(super) fn add_profile_metadata(&self,value:&mut Value){
+        #[cfg(not(test))] let _=value;
+        #[cfg(test)]
         if let Some(rt)=&self.profiles {
             if let Some(id)=value["id"].as_str() {
                 if let Ok(sel)=rt.public_selection(&self.epoch,id){
@@ -207,12 +226,15 @@ impl Server {
 
     fn shared_settings_state(&self,s:&Value)->Value{
         let mut value=super::settings::state(s,&self.epoch);
+        #[cfg(not(test))] {if let Some(o)=value.as_object_mut(){o.remove("presets");o.insert("profiles".into(),json!([]));}value["undo_available"]=json!(false);}
+        #[cfg(test)]
         if let Some(rt)=&self.profiles{
             if let Some(o)=value.as_object_mut(){o.remove("presets");o.insert("profiles".into(),json!([]));}
             value["undo_available"]=json!(s["id"].as_str().is_some_and(|id|rt.custom_undo_available(id,s)));
         }
         value
     }
+    #[cfg(test)]
     fn shared_custom_action(&mut self,devices:&[Device],id:&str,p:&Map<String,Value>)->ApiResult{
         use super::profile_runtime::Outcome;
         keys(p,&["id","revision","action"])?;
@@ -236,6 +258,7 @@ impl Server {
         Err(ApiError::new("UNCONFIRMED","TV settings unavailable; refresh",false))
     }
 
+    #[cfg(test)]
     fn profile_error(error:super::profile_runtime::Error)->ApiError{
         use super::{profile_runtime::Error as E,profile_registry::Error as R,profile_storage::Error as S,profile_projection::ProjectionError as P};
         let code=match error {
@@ -257,6 +280,7 @@ impl Server {
         };
         ApiError::new(code,"Shared profile operation not confirmed",false)
     }
+    #[cfg(test)]
     fn profile_revision(&self,token:&Value)->Result<u64,ApiError>{
         let raw=token.as_str().ok_or_else(ApiError::invalid)?;
         let (epoch,rev)=raw.split_once(':').ok_or_else(ApiError::invalid)?;
@@ -265,6 +289,7 @@ impl Server {
         if epoch!=self.epoch{return Err(ApiError::new("CONFLICT","Profiles changed",false))}
         Ok(n)
     }
+    #[cfg(test)]
     fn current_public_policy(devices:&[Device],id:&str)->ApiResult{
         for d in devices{
             let s=d.state.lock().map_err(|_|ApiError::internal())?;
@@ -272,6 +297,7 @@ impl Server {
         }
         Err(ApiError::not_found())
     }
+    #[cfg(test)]
     fn profiles_call(&mut self,devices:&[Device],method:&str,p:&Map<String,Value>)->ApiResult{
         use super::{profile_registry::Operation,profile_runtime::Outcome};
         if self.profiles.is_none(){return Err(ApiError::new("UNSUPPORTED","Shared profiles unavailable",false))}
@@ -313,6 +339,7 @@ impl Server {
     }
     // Shared registry is the only authority for profile-owned behavior and
     // per-TV statistics consent; legacy policy sidecar APIs cannot bypass it.
+    #[cfg(test)]
     fn shared_policy_value(&mut self,devices:&[Device],id:&str,key:&str,value:&str)->ApiResult{
         use super::{profile_registry::Operation,profile_runtime::Outcome,profile_policy,profile_projection::BEHAVIOR_KEYS,segment_modes::{self,Mode,Plan}};
         let rt=self.profiles.as_mut().ok_or_else(ApiError::internal)?;
@@ -350,6 +377,7 @@ impl Server {
         let policies=Self::current_public_policy(devices,id).map_err(|_|ApiError::new("UNCONFIRMED","Profile state unavailable; refresh",false))?;
         Ok(json!({"saved":true,"changed":changed,"policies":policies}))
     }
+    #[cfg(test)]
     pub(super) fn legacy_shared_policy(&mut self,devices:&[Device],req:&Value)->Option<Value>{
         self.profiles.as_ref()?;
         let id=req["id"].as_str()?;
@@ -383,6 +411,7 @@ impl Server {
         let Some(method)=req["method"].as_str() else{return reply(&id,Err(ApiError::invalid()))};
         let Some(params)=req["params"].as_object() else{return reply(&id,Err(ApiError::invalid()))};
         if !self.enabled(method){return reply(&id,Err(ApiError::new("UNSUPPORTED","Method not implemented",false)))}
+        if !self.config_writes()&&(method.starts_with("profiles.")||matches!(method,"policy.set"|"settings.mutate"|"handoff.apply")){return reply(&id,Err(ApiError::new("BACKEND_MANAGED","Configuration managed by Backend",false)))}
         // Only mutating requests need replay retention. Never evict live
         // mutation records to make room; reject new ones when the window is full.
         // Read-only requests use unique IDs but need not cache changing state.
@@ -390,7 +419,7 @@ impl Server {
             return if old.method==method && old.params==req["params"] {old.response.clone()}
                 else {reply(&id,Err(ApiError::new("CONFLICT","Request id already used",false)))};
         }
-        let mutation=matches!(method,"policy.set"|"playback.control"|"debug.events.start"|"debug.events.stop"|"snooze.set"|"settings.mutate"|"profiles.create"|"profiles.update"|"profiles.delete"|"profiles.assign");
+        let mutation=matches!(method,"policy.set"|"playback.control"|"debug.events.start"|"debug.events.stop"|"snooze.set"|"settings.mutate"|"profiles.create"|"profiles.update"|"profiles.delete"|"profiles.assign"|"runtime.config.apply");
         if method=="playback.control"{self.debug_manual_admission(params,"requested",None);}
         if mutation && self.replay.len()>=MAX_HISTORY {
             if method=="playback.control"{self.debug_manual_admission(params,"rejected",Some("RESOURCE_LIMIT"));}
@@ -417,6 +446,15 @@ impl Server {
         response
     }
     fn call(&mut self,devices:&[Device],method:&str,p:&Map<String,Value>)->ApiResult {
+        if matches!(method,"runtime.config.status"|"runtime.config.apply"){
+            let m=self.managed.as_mut().ok_or_else(||ApiError::new("UNSUPPORTED","Managed runtime unavailable",false))?;
+            if method=="runtime.config.status"{keys(p,&[])?;return Ok(m.status())}
+            keys(p,&["expected_revision","expected_digest","revision","digest"])?;
+            let get=|k:&str|p.get(k).and_then(Value::as_str).ok_or_else(ApiError::invalid);
+            return m.apply(devices,get("expected_revision")?,get("expected_digest")?,get("revision")?,get("digest")?).map_err(Self::managed_error)
+        }
+        if !self.config_writes()&&(method.starts_with("profiles.")||matches!(method,"policy.set"|"settings.mutate"|"handoff.apply")){return Err(ApiError::new("BACKEND_MANAGED","Configuration managed by Backend",false))}
+        #[cfg(test)]
         if method.starts_with("profiles."){return self.profiles_call(devices,method,p)}
         if matches!(method,"health"|"status"|"device.list") {
             if !p.is_empty(){return Err(ApiError::invalid())}
@@ -431,7 +469,7 @@ impl Server {
             } else {
             let mut snapshots=Vec::with_capacity(devices.len());
             for d in devices {let s=d.state.lock().map_err(|_|ApiError::internal())?;self.observe(&s);snapshots.push(self.snapshot(&s));}
-            let mut result=json!({"resources":self.resource_snapshot()});result["devices"]=Value::Array(snapshots);
+            let mut result=json!({"resources":self.resource_snapshot()});result["devices"]=Value::Array(snapshots);if let Some(proof)=self.applied_runtime(){result["runtime_config"]=proof;}
             return Ok(result);
             }
         }
@@ -449,11 +487,13 @@ impl Server {
                 _=>Ok(c.stop()),
             };
         }
+        #[cfg(test)]
         if method=="policy.set"&&self.profiles_active(){
             keys(p,&["id","key","value"])?;let key=p.get("key").and_then(Value::as_str).ok_or_else(ApiError::invalid)?;
             let val=policy_value(key,p.get("value").ok_or_else(ApiError::invalid)?)?;
             return self.shared_policy_value(devices,device,key,&val);
         }
+        #[cfg(test)]
         if method=="settings.mutate"&&self.profiles_active() && p.get("action").and_then(Value::as_str)!=Some("schedule"){return self.shared_custom_action(devices,device,p)}
         let mut found=None;
         for d in devices {
@@ -472,6 +512,7 @@ impl Server {
                     .ok_or_else(||ApiError::new("CONFLICT","Confirmed current video unavailable",false))
             }
             "policy.get"=>{keys(p,&["id"])?;Ok(json!({"policies":policies(&s)}))}
+            #[cfg(test)]
             "policy.set"=>{
                 keys(p,&["id","key","value"])?;
                 let key=p.get("key").and_then(Value::as_str).ok_or_else(ApiError::invalid)?;
@@ -485,6 +526,7 @@ impl Server {
                 Ok(json!({"saved":true,"policies":policies(&s)}))
             }
             "settings.get"=>{keys(p,&["id"])?;Ok(self.shared_settings_state(&s))}
+            #[cfg(test)]
             "settings.mutate"=>{
                 let changed=if self.profiles_active(){super::settings::mutate_shared_schedule(&mut s,&d.policy,&self.epoch,p)}else{super::settings::mutate(&mut s,&d.policy,&self.epoch,p)}.map_err(ApiError::settings)?;
                 Ok(json!({"changed":changed,"settings":self.shared_settings_state(&s),"policies":policies(&s)}))
@@ -535,6 +577,7 @@ impl Server {
     fn snapshot(&self,s:&Value)->Value {
         let mut out=public_snapshot_fields(s);
         out.insert("policy_overrides".into(),policies(s));
+        #[cfg(test)]
         if let Some(rt)=&self.profiles{if let Some(id)=s["id"].as_str(){if let Ok(sel)=rt.public_selection(&self.epoch,id){out.insert("profile_id".into(),sel["profile_id"].clone());out.insert("profile_revision".into(),sel["revision"].clone());}}}
         out.insert("snooze".into(),super::snooze::status(s));
         out.insert("current_channel_ready".into(),json!(super::current_channel::ready(s)));
@@ -623,6 +666,7 @@ fn policies(s:&Value)->Value {
     if let Some(p)=s["policy_overrides"].as_object(){for (k,v) in p {if let Some(t)=v.as_str(){if valid(k,t){out.insert(k.clone(),v.clone());}}}}
     Value::Object(out)
 }
+#[cfg(test)]
 fn policy_value(k:&str,v:&Value)->Result<String,ApiError>{
     let value=match k{
         "statistics"|"auto_play"|"mute_ads"|"skip_ads"|"skip_sponsorblock"|"early_audio_restore"=>v.as_bool().map(|b|if b{"1".into()}else{"0".into()}),
@@ -773,7 +817,7 @@ mod tests {
         assert_eq!(srv.dispatch(&devices,json!({"v":2,"id":"c","method":"health","params":{}}))["error"]["code"],"VERSION");
         assert_eq!(srv.dispatch(&devices,request("bad id","health",json!({})))["error"]["code"],"INVALID_ARGUMENT");
         assert_eq!(srv.dispatch(&devices,request("d","device.show",json!({"id":"unknown"})))["error"]["code"],"NOT_FOUND");
-        let h=srv.dispatch(&devices,request("h","health",json!({})));assert_eq!(h["result"]["core"]["protocol_api"],1);
+        let h=srv.dispatch(&devices,request("h","health",json!({})));assert_eq!(h["result"]["core"]["protocol_api"],identity::PROTOCOL_API);
         assert_eq!(h["result"]["core"]["connection_states"],json!(["connected","disconnected"]));
         assert_eq!(h["result"]["core"]["connection_reasons"],json!([null,"offline","auth_error","network_error"]));
         assert_eq!(h["result"]["core"]["connection_retry_fields"],json!(["connection_reason","retry_count","retry_in_ms"]));

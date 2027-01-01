@@ -2,12 +2,14 @@
 //! Per-TV profiles, weekly automation quiet-hours, atomic settings/undo.
 //! Only explicitly validated policy fields are saved. No scheduled commands.
 use serde_json::{json,Value,Map};
+#[cfg(test)]
 use std::path::Path;
 const PROFILE_KEYS:&[&str]=&["controller_mode","minimum_skip_length","skip_categories","segment_category_modes","auto_play","skip_ads","skip_sponsorblock","auto_mute_mode","early_audio_restore"];
 const MAX_PROFILES:usize=8;
 const PRESETS:[&str;3]=["balanced","aggressive","monitor"];
 const MAX_WINDOWS:usize=16;
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
+#[cfg(test)]
 pub(super) enum Error { Invalid, Conflict, Busy, NotFound, PolicySize, ProfileLimit, RevisionExhausted, Storage }
 fn profile_name(s:&str)->bool { !s.is_empty() && s.len()<=64 && s.trim_matches(|c:char|c.is_ascii_whitespace())==s && !s.chars().any(char::is_control) }
 fn only_keys(o:&Map<String,Value>,keys:&[&str])->bool{o.len()==keys.len()&&keys.iter().all(|k|o.contains_key(*k))}
@@ -22,6 +24,7 @@ fn valid_profile_policy(p:&Value)->bool{
         })
     }))
 }
+#[cfg(test)]
 fn profile_snapshot(p:&Value)->Option<Value>{
     let mut out=Map::new();
     for k in PROFILE_KEYS {out.insert((*k).into(),p.get(*k)?.clone());}
@@ -49,6 +52,7 @@ pub(super) fn valid_schedule(v:&Value)->bool{
 /// automatic actions until explicitly corrected, but manual control is kept.
 pub(super) fn load_extras(p:&mut Value,saved:&Value){
     if let Some(v)=saved.get("automation_schedule"){p["automation_schedule"]=if valid_schedule(v){v.clone()}else{json!({"enabled":true,"windows":[]})};}
+    #[cfg(test)]
     if let Some(v)=saved.get("tv_profiles"){if valid_profiles(v){p["tv_profiles"]=v.clone();}}
 }
 fn paused_at(schedule:&Value,local:Option<(u8,u16)>)->bool{
@@ -77,6 +81,7 @@ pub(super) fn schedule_status(s:&Value)->Value{
 fn revision(s:&Value)->u64{s["_settings_revision"].as_u64().unwrap_or(0)}
 pub(super) fn revision_token(s:&Value,epoch:&str)->String{format!("{epoch}:{}",revision(s))}
 pub(super) const AUDIO_BUSY_KEY:&str="_settings_audio_busy";
+#[cfg(test)]
 fn busy(s:&Value)->bool {["command_pending","auto_seek_pending","ad_skip_pending","ad_active"].iter().any(|k|s[*k]==true)}
 pub(super) fn state(s:&Value,epoch:&str)->Value{
     let p=&s["policy_overrides"];
@@ -100,12 +105,13 @@ pub(super) fn sanitize_legacy(s:&mut Value){
     // New real device states advertise the small schedule capability; legacy
     // fixtures or states without a resolved baseline remain unchanged.
     if s.get("_settings_baseline").is_some(){s["schedule"]=schedule_status(s);}
-    if let Some(o)=s.as_object_mut(){for k in ["_settings_revision","_settings_undo","_settings_baseline",AUDIO_BUSY_KEY,super::profile_runtime::CUSTOM_UNDO_KEY]{o.remove(k);}}
+    if let Some(o)=s.as_object_mut(){for k in ["_settings_revision","_settings_undo","_settings_baseline",AUDIO_BUSY_KEY,"_profile_custom_undo"]{o.remove(k);}}
     if let Some(p)=s.get_mut("policy_overrides"){public_policy(p);}
     redact_disabled_statistics(s);
 }
 /// Save on disk first, then publish policy and one-level Undo atomically
 /// under the existing per-device state mutex. No-op does not write flash.
+#[cfg(test)]
 pub(super) fn commit(s:&mut Value,path:&Path,next:Value,remember:bool)->Result<bool,Error>{
     let old=s["policy_overrides"].clone();
     if !old.is_object()||!next.is_object(){return Err(Error::Invalid)}
@@ -125,6 +131,7 @@ pub(super) fn commit(s:&mut Value,path:&Path,next:Value,remember:bool)->Result<b
 }
 // Compare only the explicitly edited category, not an entire stale dialog.
 // The existing live policy RPC holds the device mutex and runtime lease.
+#[cfg(test)]
 pub(super) fn set_category_delta(s:&mut Value,path:&Path,epoch:&str,raw:&str)->Result<bool,Error>{
     use super::segment_modes::{self,Mode,Plan};
     if raw.len()>96 || s["policy_ready"]!=true {return Err(Error::Invalid)}
@@ -147,6 +154,7 @@ pub(super) fn set_category_delta(s:&mut Value,path:&Path,epoch:&str,raw:&str)->R
 // Shared profile mode keeps the legacy sidecar only for independent local
 // schedule settings. Do not rewrite effective profile/Custom behavior into
 // it, and never write stats consent or names through this route.
+#[cfg(test)]
 pub(super) fn mutate_shared_schedule(s:&mut Value,path:&Path,epoch:&str,params:&Map<String,Value>)->Result<bool,Error>{
     if params.get("revision").and_then(Value::as_str)!=Some(revision_token(s,epoch).as_str()){return Err(Error::Conflict)}
     if !only_keys(params,&["id","revision","action","schedule"])||params["action"]!="schedule"{return Err(Error::Invalid)}
@@ -170,6 +178,7 @@ pub(super) fn mutate_shared_schedule(s:&mut Value,path:&Path,epoch:&str,params:&
     Ok(true)
 }
 
+#[cfg(test)]
 pub(super) fn mutate(s:&mut Value,path:&Path,epoch:&str,params:&Map<String,Value>)->Result<bool,Error>{
     if params.get("revision").and_then(Value::as_str)!=Some(revision_token(s,epoch).as_str()){return Err(Error::Conflict)}
     let action=params.get("action").and_then(Value::as_str).ok_or(Error::Invalid)?;

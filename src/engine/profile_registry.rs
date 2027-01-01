@@ -69,17 +69,20 @@ pub struct Registry {
 // canonical plan, and excludes device identity, statistics, credentials, etc.
 // Returns a normalized object or None; registry does not interpret semantics.
 // Adapter must supply complete policies for legacy records and templates.
+#[cfg(test)]
 pub struct Templates {
     pub balanced: Value,
     pub aggressive: Value,
     pub monitor_only: Value,
 }
+#[cfg(test)]
 pub struct LegacyProfile {
     // Adapter supplies fresh, opaque IDs; never expose old TV IDs as profile IDs.
     pub id: String,
     pub name: String,
     pub policy: Value,
 }
+#[cfg(test)]
 pub struct LegacyTv {
     pub id: String,
     pub custom: Value,
@@ -90,6 +93,7 @@ pub struct LegacyTv {
 // All operations require registry-wide CAS. Adapter adds process epoch to the
 // token, creates IDs internally (not client-controlled), and manages replay.
 #[derive(Clone, Debug)]
+#[cfg(test)]
 pub enum Operation {
     Create { id: String, name: String, policy: Value },
     Update { id: String, name: String, policy: Value },
@@ -102,6 +106,7 @@ pub enum Operation {
     RemoveTv { id: String },
 }
 #[derive(Clone, Debug, PartialEq)]
+#[cfg(test)]
 pub struct Change {
     // Caller must persist next atomically and then publish under worker locks.
     pub next: Registry,
@@ -155,6 +160,7 @@ fn exact_keys(v: &Value, keys: &[&str]) -> bool {
 fn str_field<'a>(v: &'a Value, key: &str) -> Result<&'a str, Error> {
     v[key].as_str().ok_or(Error::InvalidData)
 }
+#[cfg(test)]
 fn check_size(registry: &Registry) -> Result<(), Error> {
     if serde_json::to_vec(&registry.to_value()).map_err(|_| Error::InvalidData)?.len() > MAX_REGISTRY_BYTES {
         Err(Error::RegistrySizeLimit)
@@ -197,6 +203,7 @@ impl Registry {
     // Migration is all-or-error: no truncation, skipping invalid records,
     // silent reassignment, or partial result. Adapter sorts/loads sidecars from
     // registered TVs only, normalizing missing legacy fields before this call.
+    #[cfg(test)]
     pub fn bootstrap(
         templates: Templates,
         mut legacy: Vec<LegacyTv>,
@@ -247,6 +254,7 @@ impl Registry {
         Ok(r)
     }
 
+    #[cfg(test)]
     fn migration_name(&self, original: &str) -> Result<String, Error> {
         // Exact original-name duplicates were considered by bootstrap;
         // choose a distinct display name for every remaining profile.
@@ -267,6 +275,7 @@ impl Registry {
     /// Retain absent records (inactive) until an explicit confirmed removal.
     /// All genuinely new TVs and their unmigrated legacy profiles are
     /// added together with a single revision, or nothing is returned.
+    #[cfg(test)]
     pub fn reconcile_configured(
         &self,
         configured: &[LegacyTv],
@@ -367,6 +376,7 @@ impl Registry {
     // Pure plan for a private stopped-service restore. The transaction
     // adapter must first verify exact paired-TV identity for matched IDs and
     // hold its lifecycle/config writer guard. No files or workers are touched.
+    #[cfg(test)]
     pub fn plan_restore(
         &self, expected_revision:u64, saved:&Registry, matched:&BTreeSet<String>,
         include_unassigned_profiles:bool, validate:&impl Fn(&Value)->Option<Value>,
@@ -397,6 +407,7 @@ impl Registry {
     // target identity, absence of policy/statistics/local-history sidecars,
     // and derive the genesis Custom default from trusted config, not input.
     // Source registry row is retained; counters are a separate transaction.
+    #[cfg(test)]
     pub fn plan_repair_copy(
         &self, expected_revision:u64, source:&str,target:&str,
         genesis_custom:&Value,genesis_statistics:bool,
@@ -420,6 +431,7 @@ impl Registry {
         self.finish_offline(next,validate)
     }
 
+    #[cfg(test)]
     fn finish_offline(&self,mut next:Registry,validate:&impl Fn(&Value)->Option<Value>)->Result<Change,Error>{
         if next==*self{return Ok(Change{next,changed:false,changed_tvs:BTreeSet::new(),behavior_changed:BTreeSet::new()});}
         next.revision=self.revision.checked_add(1).ok_or(Error::RevisionExhausted)?;
@@ -435,6 +447,7 @@ impl Registry {
         Ok(Change{next,changed:true,changed_tvs,behavior_changed})
     }
 
+    #[cfg(test)]
     pub fn plan(
         &self,
         expected_revision: u64,

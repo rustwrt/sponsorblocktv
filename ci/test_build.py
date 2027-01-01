@@ -6,6 +6,7 @@ import json
 import struct
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -188,7 +189,7 @@ class MatrixTest(unittest.TestCase):
                  "release_tag", "build_revision", "protocol_api",
                  "arch_count", "binary_count")},
                 {"schema": 2, "channel": "stable", "sequence": 1,
-                 "release_tag": tag, "protocol_api": 1,
+                 "release_tag": tag, "protocol_api": build_arch.PROTOCOL_API,
                  "build_revision": build_arch.release_config()["revision"],
                  "arch_count": 35, "binary_count": 105})
             self.assertEqual(manifest["unsupported_arches"], [])
@@ -232,13 +233,21 @@ class MatrixTest(unittest.TestCase):
             m=json.loads((out/"manifest.json").read_text())
             for arch in build_arch.LEGACY_ARM_ARCHES:
                 (out/m["targets"].pop(arch)["archive"]["name"]).unlink()
-            m.update(arch_count=33,binary_count=99,unsupported_arches=sorted(build_arch.LEGACY_ARM_ARCHES))
+            m.update(arch_count=33,binary_count=99,protocol_api=1,unsupported_arches=sorted(build_arch.LEGACY_ARM_ARCHES))
             (out/"manifest.json").write_text(json.dumps(m))
             sums=(out/"SHA256SUMS").read_text().splitlines()
             (out/"SHA256SUMS").write_text("\n".join(line for line in sums if not any(f"  {arch}/" in line for arch in build_arch.LEGACY_ARM_ARCHES))+"\n")
             with self.assertRaises(SystemExit):
                 build_arch.check_release(out,"stable",1,now=1800000001)
-            new=build_arch.refresh_manifest(out,renewed,2,issued_at=1800000001)
+            with mock.patch.object(build_arch.subprocess,"run",side_effect=OSError("missing original proof")):
+                with self.assertRaises(SystemExit):
+                    build_arch.refresh_manifest(out,renewed,2,issued_at=1800000001)
+            with mock.patch.object(build_arch,"verify_legacy_refresh_signature") as verified:
+                new=build_arch.refresh_manifest(out,renewed,2,issued_at=1800000001)
+                verified.assert_called_once_with(out)
+            self.assertEqual(new["protocol_api"],1)
+            with self.assertRaises(SystemExit):
+                build_arch.check_release(renewed,"stable",2,now=1800000001)
             self.assertEqual(new["arch_count"],33)
             self.assertEqual(new["targets"],m["targets"])
 

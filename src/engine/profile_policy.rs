@@ -2,7 +2,9 @@
 //! Canonical shared profile behavior adapter. It deliberately excludes
 //! identity, statistics consent/counters, per-TV schedule and runtime state.
 use serde_json::{json,Value};
-use super::{profile_registry::Templates,profile_projection::BEHAVIOR_KEYS,segment_modes::{self,Plan}};
+use super::{profile_projection::BEHAVIOR_KEYS,segment_modes::{self,Plan}};
+#[cfg(test)]
+use super::profile_registry::Templates;
 
 pub(super) fn normalize(policy:&Value)->Option<Value>{
     let o=policy.as_object()?;
@@ -20,6 +22,7 @@ pub(super) fn normalize(policy:&Value)->Option<Value>{
     Some(canonical)
 }
 
+#[cfg(test)]
 pub(super) fn from_effective(policy:&Value)->Option<Value>{
     let mut out=serde_json::Map::new();
     for k in BEHAVIOR_KEYS {out.insert(k.to_owned(),policy.get(k)?.clone());}
@@ -27,6 +30,7 @@ pub(super) fn from_effective(policy:&Value)->Option<Value>{
 }
 
 /// Exact 8 canonical keys plus backward-compatible derived mirrors.
+#[cfg(test)]
 pub(super) fn with_mirrors(behavior:&Value)->Option<Value>{
     let mut p=normalize(behavior)?;
     let normal=p["auto_mute_mode"]=="normal";
@@ -36,6 +40,7 @@ pub(super) fn with_mirrors(behavior:&Value)->Option<Value>{
     Some(p)
 }
 
+#[cfg(test)]
 pub(super) fn templates()->Templates{
     let mut balanced=json!({"controller_mode":"cooperative","minimum_skip_length":"1",
         "skip_ads":"1","auto_mute_mode":"normal","early_audio_restore":"0",

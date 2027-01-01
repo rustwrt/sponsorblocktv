@@ -254,7 +254,7 @@ struct Post {
     // Ownership follows the exact queued/writer job, even across session
     // cancellation. Never use a dropped receiver or reset as proof of
     // completed delivery. The ticket's Drop releases the private reservation.
-    autoplay_ticket: Option<player::AutoplayTicket>,
+    automatic_ticket: Option<player::AutomaticWriteTicket>,
 }
 fn writer(events: mpsc::SyncSender<Input>) -> Result<mpsc::SyncSender<Post>> {
     let (send, recv) = mpsc::sync_channel::<Post>(1);
@@ -279,7 +279,7 @@ fn writer(events: mpsc::SyncSender<Input>) -> Result<mpsc::SyncSender<Post>> {
                 .map(|e| e.to_string());
                 // Request is terminal before reporting Done; release even
                 // if the session receiver has disappeared.
-                drop(job.autoplay_ticket);
+                drop(job.automatic_ticket);
                 if events.send(Input::Done(job.kind, result)).is_err() {
                     break;
                 }
@@ -311,7 +311,7 @@ fn writer_trial(events: mpsc::SyncSender<Input>, tasks: &Arc<super::teardown_tri
                     let _=cancel.send(&events,Input::ProbeWritten(Instant::now()));
                 }
             }).err().map(|e|e.to_string());
-            drop(job.autoplay_ticket);
+            drop(job.automatic_ticket);
             if cancel.send(&events,Input::Done(job.kind,result)).is_err() { break; }
         }
     })?;
@@ -490,10 +490,12 @@ fn session_inner(p:&mut Player,commands:&mpsc::Receiver<Value>,mut s:Session,
     let mut probe = make_writer(tx.clone())?;
     let mut gate = Gate::default();
     let mut dispatch = |s: &mut Session, cmd: &str, args: &Value, kind: Kind,
-                        autoplay_ticket:Option<player::AutoplayTicket>| -> Result<()> {
-        // A stale or missing ticket cannot authorize an autoplay POST.
-        // Any preparation/queue failure drops this exact ticket.
-        if (cmd=="setAutoplayMode")!=autoplay_ticket.is_some(){return Err("autoplay admission".into());}
+                        automatic_ticket:Option<player::AutomaticWriteTicket>| -> Result<()> {
+        // A stale/missing ticket cannot authorize an autoplay or automatic
+        // seek POST. Manual seeks use no automatic reservation. Any
+        // preparation/queue failure drops this exact ticket.
+        if (cmd=="setAutoplayMode"||matches!(kind,Kind::AutoSeek))!=automatic_ticket.is_some()
+            ||(matches!(kind,Kind::AutoSeek)&&cmd!="seekTo"){return Err("automatic write admission".into());}
         let (url, body) = s.prepare(cmd, args)?;
         let out = if matches!(kind, Kind::Probe) {
             // Only schedule a new probe when both workers are idle. Keep
@@ -503,7 +505,7 @@ fn session_inner(p:&mut Player,commands:&mpsc::Receiver<Value>,mut s:Session,
         } else {
             &post
         };
-        out.try_send(Post { url, body, kind, autoplay_ticket })
+        out.try_send(Post { url, body, kind, automatic_ticket })
             .map_err(|_| "writer unavailable".into())
     };
     let mut epoch = 0;
@@ -686,8 +688,10 @@ fn session_inner(p:&mut Player,commands:&mpsc::Receiver<Value>,mut s:Session,
         let action=p.select_action(gate.probe);
         if trace_update||p.in_ad()||action.is_some(){p.debug_snapshot();}
         if let Some((cmd, args)) = action {
-            let autoplay_ticket=if cmd=="setAutoplayMode" {
+            let automatic_ticket=if cmd=="setAutoplayMode" {
                 Some(p.take_autoplay_ticket().ok_or("autoplay reservation unavailable")?)
+            }else if cmd=="seekTo"{
+                Some(p.take_seek_write_ticket().ok_or("seek reservation unavailable")?)
             }else{None};
             dispatch(
                 &mut s,
@@ -700,7 +704,7 @@ fn session_inner(p:&mut Player,commands:&mpsc::Receiver<Value>,mut s:Session,
                 } else {
                     Kind::Auto
                 },
-                autoplay_ticket,
+                automatic_ticket,
             )?;
             p.observe_auto_queued(&cmd,args["muted"].as_bool());
             gate.control = true;
@@ -1324,7 +1328,7 @@ fn exact_autoplay_post_owns_reservation_through_old_writer_and_failed_queue(){
     let make=|p:&mut Player|{
         assert_eq!(p.tick().unwrap().0,"setAutoplayMode");
         Post{url:String::new(),body:String::new(),kind:Kind::Auto,
-            autoplay_ticket:Some(p.take_autoplay_ticket().unwrap())}
+            automatic_ticket:Some(p.take_autoplay_ticket().unwrap())}
     };
     let mut p=player::autoplay_fixture();
     let (tx,rx)=mpsc::sync_channel::<Post>(1);

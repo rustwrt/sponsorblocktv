@@ -88,6 +88,92 @@ fn video(id: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
+// Immutable Core-side membership, parsed once at worker construction.
+// Compact fixed-width IDs keep comparisons case-sensitive and allocation-free
+// on the playback path. Legacy backend config has {id,name} rows; the
+// portable effective snapshot can carry the canonical ID-only array.
+#[derive(Default)]
+struct VideoWhitelist {
+    ids: Vec<[u8; 11]>,
+}
+impl VideoWhitelist {
+    const MAX: usize = 1024;
+    fn from_config(cfg: &Value) -> Result<Self> {
+        let Some(value)=cfg.get("video_whitelist") else{return Ok(Self::default());};
+        let id_only=value.as_array().and_then(|a|a.first()).is_some_and(Value::is_string);
+        Self::parse(value,id_only,false)
+    }
+    fn from_wire(value:&Value)->Result<Self>{Self::parse(value,true,true)}
+    fn parse(value:&Value,id_only:bool,canonical:bool)->Result<Self>{
+        let list=value.as_array().filter(|a|a.len()<=Self::MAX).ok_or("invalid video whitelist")?;
+        let mut ids=Vec::with_capacity(list.len());
+        for row in list {
+            let id=if id_only {row.as_str()} else {
+                // The display name belongs to the backend/UI. Core needs
+                // only ID and never uses a name to identify a video.
+                row.as_object().and_then(|m|m.get("id")).and_then(Value::as_str)
+            }.filter(|id|video(id)).ok_or("invalid video whitelist ID")?;
+            let bytes: [u8;11]=id.as_bytes().try_into().map_err(|_|"invalid video whitelist ID")?;
+            ids.push(bytes);
+        }
+        if !canonical{ids.sort_unstable();}
+        if ids.windows(2).any(|w|w[0]>=w[1]){return Err("unsorted or duplicate video whitelist ID".into());}
+        Ok(Self{ids})
+    }
+    fn is_empty(&self)->bool {self.ids.is_empty()}
+    fn contains(&self,id:&str)->bool {
+        let Ok(bytes)=<&[u8;11]>::try_from(id.as_bytes()) else{return false;};
+        self.ids.binary_search(bytes).is_ok()
+    }
+}
+const RUNTIME_CHANNEL_WHITELIST:&str="_runtime_channel_whitelist";
+const RUNTIME_VIDEO_WHITELIST:&str="_runtime_video_whitelist";
+const RUNTIME_SEEK_BUSY:&str="_runtime_segment_seek_busy";
+// The backend publishes paired canonical arrays and bumps the segment
+// policy epoch under the same worker state mutex. Cache only on startup or
+// a new epoch; metadata workers capture the immutable channel list alongside
+// their existing lookup generation. No RPC or file load on player ticks.
+struct WhitelistCache {
+    epoch:u64,
+    managed:bool,
+    valid:bool,
+    videos:VideoWhitelist,
+    channels:Arc<Vec<Value>>,
+}
+impl WhitelistCache {
+    fn channel_wire(v:&Value)->Result<Arc<Vec<Value>>>{
+        let rows=v.as_array().filter(|v|v.len()<=VideoWhitelist::MAX).ok_or("invalid runtime channel whitelist")?;
+        let mut previous:Option<&str>=None;
+        for row in rows{
+            let id=row.as_str().filter(|id|id.len()==24&&id.starts_with("UC")&&id.bytes().all(|b|b.is_ascii_alphanumeric()||b"-_".contains(&b))).ok_or("invalid runtime channel whitelist ID")?;
+            if previous.is_some_and(|old|old>=id){return Err("unsorted or duplicate runtime channel whitelist".into());}
+            previous=Some(id);
+        }
+        Ok(Arc::new(rows.clone()))
+    }
+    fn new(cfg:&Value,s:&Value)->Result<Self>{
+        let mut cache=Self{epoch:s["_segment_policy_epoch"].as_u64().unwrap_or(0),managed:false,valid:true,
+            videos:VideoWhitelist::from_config(cfg)?,channels:Arc::new(cfg["channel_whitelist"].as_array().cloned().unwrap_or_default())};
+        if s.get(RUNTIME_CHANNEL_WHITELIST).is_some()||s.get(RUNTIME_VIDEO_WHITELIST).is_some(){cache.read_wire(s)?;}
+        Ok(cache)
+    }
+    fn read_wire(&mut self,s:&Value)->Result<()>{
+        // Never silently fall back to an old legacy list if a managed
+        // snapshot is incomplete or malformed. Validate both before replacing.
+        self.managed=true;
+        let videos=VideoWhitelist::from_wire(&s[RUNTIME_VIDEO_WHITELIST])?;
+        let channels=Self::channel_wire(&s[RUNTIME_CHANNEL_WHITELIST])?;
+        self.videos=videos;self.channels=channels;self.valid=true;Ok(())
+    }
+    fn refresh(&mut self,s:&Value){
+        let epoch=s["_segment_policy_epoch"].as_u64().unwrap_or(0);
+        if self.epoch==epoch{return;}
+        self.epoch=epoch;
+        if self.managed||s.get(RUNTIME_CHANNEL_WHITELIST).is_some()||s.get(RUNTIME_VIDEO_WHITELIST).is_some(){
+            if self.read_wire(s).is_err(){self.valid=false;}
+        }
+    }
+}
 // One bounded parser for incoming frames and cached queue snapshots.
 // Keep repeated IDs for display; individual mutations require unambiguous
 // targets, and confirmation compares the actual current frame.
@@ -217,8 +303,8 @@ fn segment_items<'a>(data:&'a Value,id:&str)->Result<Option<&'a Vec<Value>>>{
         None=>Ok(None)
     }
 }
-fn segments(cfg: &Value, id: &str, cats: &str, plan:&segment_modes::Plan, minimum: f64) -> Result<Value> {
-    let base = text(&cfg["sponsorblock_api_url"]).trim_end_matches('/');
+fn segments(api_url: &str, id: &str, cats: &str, plan:&segment_modes::Plan, minimum: f64) -> Result<Value> {
+    let base = api_url.trim_end_matches('/');
     let hash = openssl::sha::sha256(id.as_bytes())
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -253,7 +339,7 @@ fn channel_gate(data: Value, status: &'static str, whitelist: &[Value], channel:
     if !data.is_array() || status=="failed" || channel.is_empty() {
         return (Value::Null,"failed");
     }
-    if whitelist.iter().any(|c|c["id"]==channel) {
+    if whitelist.iter().any(|c|c.as_str()==Some(channel)||c["id"]==channel) {
         (json!([]),"disabled")
     } else { (data,status) }
 }
@@ -625,11 +711,11 @@ fn receiver_display_name(d: &Value, screen: &str, private_ids: &[&str])
     (None,status,fields,info_status,info_fields)
 }
 
-// One exact autoplay POST owns this ticket. Dropping an unqueued ticket,
-// a canceled queued Post, or a terminal writer job releases its reservation.
-// The Player keeps only an independent observer after handing the ticket over.
-pub(super) struct AutoplayTicket(Arc<AtomicBool>);
-impl Drop for AutoplayTicket {
+// One exact autoplay or automatic seek POST owns this ticket. Dropping
+// an unqueued ticket, canceled queued Post, or terminal writer job releases
+// its reservation. Player keeps an independent observer across session reset.
+pub(super) struct AutomaticWriteTicket(Arc<AtomicBool>);
+impl Drop for AutomaticWriteTicket {
     fn drop(&mut self){self.0.store(false,Ordering::Release);}
 }
 pub struct Player {
@@ -700,7 +786,9 @@ pub struct Player {
     command_measure_valid: bool,
     manual_deadline: Option<Instant>,
     autoplay_active: Option<Arc<AtomicBool>>,
-    autoplay_ticket: Option<AutoplayTicket>,
+    autoplay_ticket: Option<AutomaticWriteTicket>,
+    seek_write_active: Option<Arc<AtomicBool>>,
+    seek_write_ticket: Option<AutomaticWriteTicket>,
     seek: Option<(f64, f64, Instant)>,
     seek_measure_at: Option<Instant>,
     undo: super::segment_undo::UndoWindow,
@@ -721,9 +809,13 @@ pub struct Player {
     trial_unmuted_serial: Option<u64>,
     lookup_key: String,
     retry: Instant,
+    whitelists: WhitelistCache,
 }
 impl Player {
     pub fn new(state: State, path: PathBuf, cfg: Value, offset: f64) -> Result<Self> {
+        // Fail closed on malformed configured IDs before running a worker;
+        // no policy load or parsing occurs on the receiver event path.
+        let whitelists={let s=state.lock().map_err(|_|"invalid whitelist state")?;WhitelistCache::new(&cfg,&s)?};
         let stats=statistics::Store::read(&path).map_err(|_|eprintln!("Unable to read statistics; preserving file")).ok();
         let now = Instant::now();
         let journal=super::observability::Journal::default();
@@ -732,6 +824,7 @@ impl Player {
             // Fresh worker starts with no owned or queued audio action. Keep
             // any prior marker conservative rather than clearing it here.
             if s.get(settings::AUDIO_BUSY_KEY).is_none(){s[settings::AUDIO_BUSY_KEY]=json!(false);}
+            if s.get(RUNTIME_SEEK_BUSY).is_none(){s[RUNTIME_SEEK_BUSY]=json!(false);}
         }
         Ok(Self {
             debug: Default::default(),
@@ -788,6 +881,8 @@ impl Player {
             manual_deadline: None,
             autoplay_active: None,
             autoplay_ticket: None,
+            seek_write_active: None,
+            seek_write_ticket: None,
             seek: None,
             seek_measure_at: None,
             undo: Default::default(),
@@ -804,6 +899,7 @@ impl Player {
             #[cfg(any(test, feature = "handoff-runtime"))] trial_unmuted_serial: None,
             lookup_key: String::new(),
             retry: now,
+            whitelists,
         })
     }
     #[cfg(any(test, feature = "handoff-runtime"))]
@@ -826,7 +922,7 @@ impl Player {
         s["connection"] == "disconnected" && s["muted"] != true
             && s["command_pending"] == false && s["ad_active"] != true
             && s["ad_skip_pending"] != true && s["auto_seek_pending"] != true
-            && !self.autoplay_pending() && !self.owned && self.owned_volume.is_none() && self.restore.is_none()
+            && !self.autoplay_pending() && !self.seek_write_pending() && !self.owned && self.owned_volume.is_none() && self.restore.is_none()
             && self.restore_until.is_none() && self.mute_sent.is_none()
             && self.unmute_sent.is_none() && self.mute_at.is_none()
             && self.ad.is_none() && self.ad_started.is_none()
@@ -1043,17 +1139,34 @@ impl Player {
     fn reserve_autoplay(&mut self,s:&mut Value){
         let active=Arc::new(AtomicBool::new(true));
         self.autoplay_active=Some(active.clone());
-        self.autoplay_ticket=Some(AutoplayTicket(active));
+        self.autoplay_ticket=Some(AutomaticWriteTicket(active));
         self.publish_settings_audio_busy(s);
     }
-    pub(super) fn take_autoplay_ticket(&mut self)->Option<AutoplayTicket>{
+    pub(super) fn take_autoplay_ticket(&mut self)->Option<AutomaticWriteTicket>{
         self.autoplay_ticket.take()
+    }
+    fn seek_write_pending(&self)->bool{
+        self.seek_write_active.as_ref().is_some_and(|active|active.load(Ordering::Acquire))
+    }
+    fn reserve_seek_write(&mut self,s:&mut Value){
+        let active=Arc::new(AtomicBool::new(true));
+        self.seek_write_active=Some(active.clone());
+        self.seek_write_ticket=Some(AutomaticWriteTicket(active));
+        self.publish_seek_busy(s);
+    }
+    pub(super) fn take_seek_write_ticket(&mut self)->Option<AutomaticWriteTicket>{self.seek_write_ticket.take()}
+    fn publish_seek_busy(&self,s:&mut Value){
+        let write=self.seek_write_pending();
+        if s[RUNTIME_SEEK_BUSY].as_bool()!=Some(write){s[RUNTIME_SEEK_BUSY]=json!(write);}
+        let pending=write||self.seek.is_some();
+        if s["auto_seek_pending"].as_bool()!=Some(pending){s["auto_seek_pending"]=json!(pending);}
     }
     // Publish only a private admission guard; never claim a receiver mute
     // from an outgoing request. Caller holds the same state mutex as settings
     // commits. Worker acquisition sets it BEFORE returning a command. Include
     // an autoplay POST that can still act, but NOT the 60s retry cooldown.
     fn publish_settings_audio_busy(&self, s: &mut Value) {
+        self.publish_seek_busy(s);
         let busy = self.owned || self.mute_sent.is_some() || self.unmute_sent.is_some()
             || self.restore.is_some() || self.restore_until.is_some() || self.autoplay_pending();
         // Shared profile projection treats absent or malformed ownership as busy.
@@ -1237,7 +1350,7 @@ impl Player {
         // Reset can discard a command that was selected but never handed
         // to a writer. The observer of an already queued/running POST must
         // survive reset: the old writer's ticket is the only release proof.
-        drop(self.autoplay_ticket.take());
+        drop(self.autoplay_ticket.take());drop(self.seek_write_ticket.take());
         self.pending_video.clear();
         self.nav = json!({});
         self.lookup_key.clear();
@@ -1588,7 +1701,9 @@ impl Player {
                 // Current-channel proof must be tied to an explicit, positive
                 // non-ad receiver frame, not title/author or position alone.
                 if matches!(code,1|2)&&receiver_evidence(name,d)&&video(id)&&s["video_id"]==id&&
-                    num(&d["currentTime"]).is_some_and(|v|v.is_finite()&&v>=0.)&&s["ad_active"]==false {
+                    num(&d["currentTime"]).is_some_and(|v|v.is_finite()&&v>=0.)&&s["ad_active"]==false&&self.pending_video.is_empty() {
+                    // A delayed report of the previously playing video
+                    // cannot renew either quick-add proof during navigation.
                     super::current_channel::confirm(&mut s);
                 }
                 // Only an explicit same-frame main video identity, valid
@@ -1874,6 +1989,12 @@ impl Player {
                     self.pending_video.clear();
                     self.nav = json!({});
                 } else {
+                    if video(id)&&self.pending_video!=id{
+                        // A different pending video invalidates the old
+                        // channel/video quick-add context immediately, not
+                        // only once the new playback frame arrives.
+                        super::current_channel::invalidate(&mut s);
+                    }
                     self.pending_video = id.into();
                     self.nav = d.clone();
                 }
@@ -1886,6 +2007,7 @@ impl Player {
             && video(id)
             && s["video_id"] != id
         {
+            if self.pending_video!=id{super::current_channel::invalidate(&mut s);}
             self.pending_video = id.into();
             self.nav = d.clone();
         }
@@ -2165,7 +2287,7 @@ impl Player {
     pub fn select_action(&mut self, urgent_only: bool) -> Option<(String, Value)> {
         // A previous selection that was never handed out cannot execute.
         // A handed-out ticket is not here and remains owned by its Post.
-        drop(self.autoplay_ticket.take());
+        drop(self.autoplay_ticket.take());drop(self.seek_write_ticket.take());
         self.expire_restore();
         if self.pending.is_some() {
             self.confirm("", &Value::Null)
@@ -2236,7 +2358,7 @@ impl Player {
         {
             self.seek = None; self.seek_measure_at=None;
         }
-        s["auto_seek_pending"] = json!(self.seek.is_some());
+        self.publish_seek_busy(&mut s);
         // A navigation acknowledgement may arrive after a short pre-roll.
         // Never compete with manual volume or mute actions.
         let audio_allowed = p_audio
@@ -2540,17 +2662,30 @@ impl Player {
             return None;
         }
         let autoplay = p["auto_play"] == "1";
-        let fetch = p["skip_sponsorblock"] == "1";
         let id = text(&s["video_id"]).to_owned();
         if !video(&id) {
             self.lookup_diag_key.clear();
             s["segment_fetch_status"]=Value::Null;s["segment_fetch_ms"]=Value::Null;
             return None;
         }
+        // Exclude a listed candidate from even fetching segments/channel
+        // metadata. For unlisted candidates keep the original asynchronous
+        // prefetch (no additional delay); actual automatic seek additionally
+        // requires the already-existing, current authenticated main-video
+        // proof when the whitelist is nonempty. An uncertain identity or
+        // known navigation in progress cannot authorize an automatic skip.
+        // This is intentionally below all native-ad and audio decisions.
+        self.whitelists.refresh(&s);
+        let video_excluded=self.whitelists.videos.contains(&id);
+        let video_gate_ready=self.whitelists.valid&&(self.whitelists.videos.is_empty()||
+            (super::current_channel::ready(&s)&&self.pending_video.is_empty()));
+        let fetch=p["skip_sponsorblock"]=="1"&&!video_excluded&&self.whitelists.valid;
         let plan=segment_modes::Plan::from_policy(p);
         let cats = plan.fetch_categories();
         let minimum = num(&p["minimum_skip_length"]).unwrap_or(1.);
         let mut key = format!("{id}:{cats}:{minimum}:{}", p["skip_sponsorblock"]);
+        if video_excluded{key.push_str(":video-whitelist");}
+        if !self.whitelists.valid{key.push_str(":whitelist-invalid");}
         if p.get(segment_modes::KEY).is_some() || s.get("_segment_policy_epoch").is_some(){
             key.push_str(&format!(":{}:{}",plan.encode(),s["_segment_policy_epoch"].as_u64().unwrap_or(0)));
         }
@@ -2576,7 +2711,8 @@ impl Player {
             self.lookup = Some(rx);
             self.lookup_segments_delivered=false;
             self.lookup_key = key.clone();
-            let cfg = self.cfg.clone();
+            let api_url=text(&self.cfg["sponsorblock_api_url"]).to_owned();
+            let channel_whitelist=self.whitelists.channels.clone();
             let fetch = fetch && cats != "none";
             let generation=self.lookup_generation;
             self.lookup_request_generation=generation;
@@ -2587,7 +2723,7 @@ impl Player {
                 #[cfg(any(test, feature = "handoff-runtime"))]
                 if stop.as_ref().is_some_and(|t|t.stopped()){return;}
                 let (mut data,mut status,ms)=if fetch{
-                    let at=Instant::now();let result=segments(&cfg,&id,&cats,&plan,minimum);
+                    let at=Instant::now();let result=segments(&api_url,&id,&cats,&plan,minimum);
                     let ms=Some(at.elapsed().as_millis() as u64);
                     match result{
                         Ok(v)=>{let status=if v.as_array().is_some_and(|a|a.is_empty()){"empty"}else if v.is_array(){"ready"}else{"failed"};(v,status,ms)},
@@ -2599,9 +2735,9 @@ impl Player {
                 // If segment retrieval already failed, preserve Null and
                 // retry; no channel lookup could convert it to success.
                 if fetch && data.is_array() {
-                    if let Some(list)=cfg["channel_whitelist"].as_array().filter(|v|!v.is_empty()){
+                    if !channel_whitelist.is_empty(){
                         let chan=channel(&id);
-                        (data,status)=channel_gate(data,status,list,&chan);
+                        (data,status)=channel_gate(data,status,channel_whitelist.as_slice(),&chan);
                     }
                 }
                 #[cfg(any(test, feature = "handoff-runtime"))]
@@ -2680,7 +2816,8 @@ impl Player {
         }
         if enabled
             && fetch
-            && self.seek.is_none()
+            && video_gate_ready
+            && self.seek.is_none() && !self.seek_write_pending()
             && fresh
             && s["position_known"] == true
             && s["playback"] == 1
@@ -2698,7 +2835,7 @@ impl Player {
                     s["undo_segment_available"]=json!(false);if let Some(o)=s.as_object_mut(){o.remove("_undo_segment_target");}
                     self.seek = Some((pos, end, Instant::now()));
                     self.seek_measure_at=self.seek.map(|(_,_,t)|t);s["seek_confirm_ms"]=Value::Null;
-                    s["auto_seek_pending"] = json!(true);
+                    self.reserve_seek_write(&mut s);
                     return Some(("seekTo".into(), json!({"newTime":end})));
                 }
             }
@@ -2756,6 +2893,202 @@ mod tests {
         p.reset();
         p.retry = Instant::now() + Duration::from_secs(300);
         p
+    }
+    fn whitelist_player(list:Value)->Player {
+        let state=Arc::new(Mutex::new(json!({"policy_overrides":{
+            "controller_mode":"cooperative","skip_ads":"1","mute_ads":"1",
+            "skip_sponsorblock":"1","skip_categories":"sponsor","minimum_skip_length":"1"}})));
+        let mut p=Player::new(state,PathBuf::from("/nonexistent/sbtv-test-stats"),
+            json!({"video_whitelist":list}),0.).unwrap();
+        p.reset();p.retry=Instant::now()+Duration::from_secs(300);p
+    }
+    fn install_segment_fixture(p:&mut Player,id:&str) {
+        p.lookup_key=format!("{id}:sponsor:1:\"1\"");
+        p.state.lock().unwrap()["segments"]=json!([{"start":10,"end":30}]);
+    }
+    #[test]
+    fn video_whitelist_strict_typed_bounded_case_sensitive_ids() {
+        let legacy=VideoWhitelist::from_config(&json!({"video_whitelist":[
+            {"id":"abcdefghijk","name":"Label"},{"id":"ABCDEFghi_j","name":"Different"}]})).unwrap();
+        assert!(legacy.contains("abcdefghijk")&&legacy.contains("ABCDEFghi_j"));
+        assert!(!legacy.contains("Abcdefghijk")&&!legacy.contains("UCabcdefghijklmnopqrstuv"));
+        let portable=VideoWhitelist::from_config(&json!({"video_whitelist":["01234567890","abcdefghijk"]})).unwrap();
+        assert!(portable.contains("abcdefghijk")&&portable.contains("01234567890"));
+        assert!(VideoWhitelist::from_config(&json!({})).unwrap().is_empty());
+        assert!(VideoWhitelist::from_config(&json!({"video_whitelist":[]})).unwrap().is_empty());
+        for invalid in [json!(null),json!("abcdefghijk"),json!(["short"]),
+            json!(["UCabcdefghijklmnopqrstuv"]),json!(["abcdef/ghij"]),
+            json!(["abcdefghijk","abcdefghijk"]),json!([{"id":"abcdefghijk"},{"id":"abcdefghijk"}]),
+            json!(["abcdefghijk",{"id":"01234567890"}]),json!([{"id":1}]),json!([{"name":"Missing"}])] {
+            assert!(VideoWhitelist::from_config(&json!({"video_whitelist":invalid})).is_err());
+        }
+        let max=(0..VideoWhitelist::MAX).map(|n|format!("{n:011}")).collect::<Vec<_>>();
+        assert!(VideoWhitelist::from_config(&json!({"video_whitelist":max})).is_ok());
+        let over=(0..=VideoWhitelist::MAX).map(|n|format!("{n:011}")).collect::<Vec<_>>();
+        assert!(VideoWhitelist::from_config(&json!({"video_whitelist":over})).is_err());
+    }
+    #[test]
+    fn video_whitelist_excludes_loaded_segments_but_not_first_tick_on_other_verified_video() {
+        let mut p=whitelist_player(json!(["abcdefghijk"]));
+        p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1,"currentTime":12,"duration":60}));
+        // Stale segment data from a non-excluded lookup key cannot dispatch.
+        install_segment_fixture(&mut p,"abcdefghijk");
+        assert!(p.tick().is_none());
+        {let s=p.state.lock().unwrap();assert_eq!(s["segments"],json!([]));assert_eq!(s["segment_fetch_status"],"disabled");}
+        assert!(p.lookup.is_none());
+        // Exact case matters. Switching to another confirmed video permits
+        // the ORIGINAL first eligible tick, not an additional timer or RPC.
+        p.event("nowPlaying",&json!({"videoId":"Abcdefghijk","state":1,"currentTime":12,"duration":60}));
+        install_segment_fixture(&mut p,"Abcdefghijk");
+        assert_eq!(p.tick().unwrap(),("seekTo".to_owned(),json!({"newTime":30.})));
+    }
+    #[test]
+    fn video_whitelist_unknown_or_navigating_identity_cannot_authorize_seek_until_verified() {
+        let mut p=whitelist_player(json!(["abcdefghijk"]));
+        // Cached identity and position are not a same-frame authenticated
+        // main-video proof; prefetch may still have completed.
+        p.event("nowPlaying",&json!({"state":1}));
+        p.event("nowPlaying",&json!({"videoId":"01234567890","currentTime":12,"duration":60}));
+        install_segment_fixture(&mut p,"01234567890");
+        assert!(!super::super::current_channel::ready(&p.state.lock().unwrap()));
+        assert!(p.tick().is_none());
+        p.event("nowPlaying",&json!({"videoId":"01234567890","state":1,"currentTime":12,"duration":60}));
+        assert!(super::super::current_channel::ready(&p.state.lock().unwrap()));
+        // Known navigation toward a different candidate temporarily blocks
+        // an old-video seek even if the old positive frame remains cached.
+        p.event("hasPreviousNextChanged",&json!({"videoId":"abcdefghijk","hasNext":true}));
+        assert!(!p.pending_video.is_empty());assert!(p.tick().is_none());
+        p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1,"currentTime":12,"duration":60}));
+        install_segment_fixture(&mut p,"abcdefghijk");assert!(p.tick().is_none());
+        p.reset(); // stale proof must not survive connection generation
+        p.event("nowPlaying",&json!({"state":1}));
+        p.event("nowPlaying",&json!({"videoId":"01234567890","currentTime":12,"duration":60}));
+        p.retry=Instant::now()+Duration::from_secs(300);
+        install_segment_fixture(&mut p,"01234567890");assert!(p.tick().is_none());
+        p.event("nowPlaying",&json!({"videoId":"01234567890","state":1,"currentTime":12,"duration":60}));
+        assert_eq!(p.tick().unwrap().0,"seekTo");
+    }
+    #[test]
+    fn current_quick_add_proof_is_invalidated_during_external_navigation() {
+        const EPOCH:&str="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let source=|p:&Player|super::super::current_channel::source(&p.state.lock().unwrap(),EPOCH);
+        for event in ["playlistModified","onPlaylistModified","nowPlayingPlaylist",
+            "hasPreviousNextChanged","onHasPreviousNextChanged"] {
+            let mut p=player();
+            p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1,"currentTime":12,"duration":60}));
+            let old=source(&p).unwrap();assert_eq!(old["video_id"],"abcdefghijk");
+            // A same-video playlist/next refresh is not navigation and
+            // does not evict an already confirmed context.
+            p.event(event,&json!({"videoId":"abcdefghijk","hasNext":true}));
+            assert_eq!(source(&p),Some(old.clone()),"{event}");
+            p.event(event,&json!({"videoId":"01234567890","hasNext":true}));
+            assert!(source(&p).is_none(),"{event}");
+            // A repeated old positive frame during the known transition
+            // must not mint a new quick-add context for the outgoing video.
+            p.event("onStateChange",&json!({"videoId":"abcdefghijk","state":1,"currentTime":13,"duration":60}));
+            assert!(source(&p).is_none(),"{event}");
+            // Even the new ID + position without explicit main state is
+            // insufficient; only the complete receiver playback proof wins.
+            p.event("nowPlaying",&json!({"videoId":"01234567890","currentTime":1,"duration":60}));
+            assert!(source(&p).is_none(),"{event}");
+            p.event("nowPlaying",&json!({"videoId":"01234567890","state":1,"currentTime":1,"duration":60}));
+            let new=source(&p).unwrap();assert_eq!(new["video_id"],"01234567890");
+            assert_ne!(new["context"],old["context"],"{event}");
+        }
+    }
+    fn publish_whitelist_fixture(p:&mut Player,channels:Value,videos:Value) {
+        let mut s=p.state.lock().unwrap();
+        s[RUNTIME_CHANNEL_WHITELIST]=channels;s[RUNTIME_VIDEO_WHITELIST]=videos;
+        super::super::invalidate_segment_policy(&mut s,segment_modes::KEY);
+    }
+    fn current_segment_key(p:&Player,id:&str)->String {
+        let s=p.state.lock().unwrap();let policy=&s["policy_overrides"];
+        let plan=segment_modes::Plan::from_policy(policy);
+        let mut key=format!("{id}:{}:1:{}",plan.fetch_categories(),policy["skip_sponsorblock"]);
+        if policy.get(segment_modes::KEY).is_some()||s.get("_segment_policy_epoch").is_some(){
+            key.push_str(&format!(":{}:{}",plan.encode(),s["_segment_policy_epoch"].as_u64().unwrap_or(0)));
+        }
+        key
+    }
+    #[test]
+    fn runtime_whitelist_snapshot_replaces_both_lists_and_rejects_stale_lookup_generation() {
+        let mut p=whitelist_player(json!([]));
+        p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1,"currentTime":12,"duration":60}));
+        p.tick(); // deferred retry: establish the pre-update generation/key without network
+        let old_key=p.lookup_diag_key.clone();let old_gen=p.lookup_generation;
+        p.lookup_key=old_key.clone();
+        let(tx,rx)=mpsc::channel();p.lookup=Some(rx);
+        tx.send(LookupReply::Segments(old_gen,old_key,json!([{"start":10,"end":30}]),"ready",Some(1))).unwrap();
+        // The transaction publishes paired lists and one epoch under state lock.
+        publish_whitelist_fixture(&mut p,json!(["UCabcdefghijklmnopqrstuv"]),json!(["abcdefghijk"]));
+        assert!(p.tick().is_none());
+        assert_ne!(p.lookup_generation,old_gen);
+        assert!(p.whitelists.valid&&p.whitelists.videos.contains("abcdefghijk"));
+        assert_eq!(p.whitelists.channels.as_slice(),&[json!("UCabcdefghijklmnopqrstuv")]);
+        assert_eq!(p.state.lock().unwrap()["segments"],json!([]));
+        assert_eq!(channel_gate(json!([{"start":10,"end":30}]),"ready",&p.whitelists.channels,"UCabcdefghijklmnopqrstuv").1,"disabled");
+        // A later, valid commit can remove both exclusions. Current video
+        // becomes eligible on the first tick with fresh current metadata;
+        // no old generation result can be reused.
+        p.lookup=None;drop(tx);
+        publish_whitelist_fixture(&mut p,json!([]),json!([]));
+        p.lookup_key=current_segment_key(&p,"abcdefghijk");
+        p.state.lock().unwrap()["segments"]=json!([{"start":10,"end":30}]);
+        assert_eq!(p.tick().unwrap().0,"seekTo");
+        assert!(p.whitelists.valid&&p.whitelists.videos.is_empty()&&p.whitelists.channels.is_empty());
+    }
+    #[test]
+    fn runtime_whitelist_malformed_managed_pair_fails_closed_without_falling_back() {
+        let mut p=whitelist_player(json!([]));
+        p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1,"currentTime":12,"duration":60}));
+        // The adapter should reject this before commit; defend against a
+        // missing/malformed paired list rather than silently allowing seeks.
+        publish_whitelist_fixture(&mut p,json!([]),json!(["invalid"]));
+        p.lookup_key=current_segment_key(&p,"abcdefghijk");
+        p.state.lock().unwrap()["segments"]=json!([{"start":10,"end":30}]);
+        assert!(p.tick().is_none());assert!(!p.whitelists.valid);
+        // Native ad control is unaffected even on this invalid snapshot.
+        p.event("adPlaying",&json!({"adVideoId":"01234567890","adState":1,"isSkipEnabled":true}));
+        assert_eq!(p.tick().unwrap().0,"skipAd");
+    }
+    #[test]
+    fn whitelist_live_admission_has_exact_auto_seek_reservation_across_reset() {
+        let mut p=whitelist_player(json!([]));
+        p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1,"currentTime":12,"duration":60}));
+        install_segment_fixture(&mut p,"abcdefghijk");assert_eq!(p.tick().unwrap().0,"seekTo");
+        assert_eq!(p.state.lock().unwrap()[RUNTIME_SEEK_BUSY],true);
+        assert_eq!(p.state.lock().unwrap()["auto_seek_pending"],true);
+        let post_ticket=p.take_seek_write_ticket().unwrap();
+        p.reset(); // old writer still owns exactly this queued/in-flight seek
+        assert_eq!(p.state.lock().unwrap()[RUNTIME_SEEK_BUSY],true);
+        assert_eq!(p.state.lock().unwrap()["auto_seek_pending"],true);
+        assert!(!p.handoff_trial_clean());
+        // Even a new receiver session must not select a second auto-seek
+        // until the old writer has retired. No sleeps or actual I/O.
+        p.event("nowPlaying",&json!({"videoId":"01234567890","state":1,"currentTime":12,"duration":60}));
+        p.retry=Instant::now()+Duration::from_secs(300);
+        install_segment_fixture(&mut p,"01234567890");assert!(p.tick().is_none());
+        drop(post_ticket);p.refresh_statistics();
+        assert_eq!(p.state.lock().unwrap()[RUNTIME_SEEK_BUSY],false);
+        assert_eq!(p.state.lock().unwrap()["auto_seek_pending"],false);
+        assert_eq!(p.tick().unwrap().0,"seekTo");
+    }
+    #[test]
+    fn video_whitelist_does_not_change_native_ad_skip_mute_or_audio_restore() {
+        let mut p=whitelist_player(json!([{"id":"abcdefghijk","name":"Label"}]));
+        p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1,"currentTime":12,"duration":60}));
+        p.event("onVolumeChanged",&json!({"volume":42,"muted":false}));
+        p.event("adPlaying",&json!({"adVideoId":"01234567890","adState":1,"isSkipEnabled":true}));
+        assert_eq!(p.tick().unwrap().0,"skipAd");assert!(!p.owned);
+        p.event("onAdStateChange",&json!({"adState":1082}));
+        p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1,"currentTime":13,"duration":60}));
+        p.event("adPlaying",&json!({"adVideoId":"01234567891","adState":1,"isSkipEnabled":false}));
+        assert_eq!(p.tick().unwrap(),("setVolume".to_owned(),json!({"volume":42,"muted":true})));
+        p.event("onVolumeChanged",&json!({"volume":42,"muted":true}));
+        p.event("onAdStateChange",&json!({"adState":0}));
+        p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1,"currentTime":14,"duration":60}));
+        assert_eq!(p.tick().unwrap(),("setVolume".to_owned(),json!({"volume":42,"muted":false})));
+        p.event("onVolumeChanged",&json!({"volume":42,"muted":false}));assert!(!p.owned);
     }
     #[test]
     fn name_cache_record_strict_without_serde_derive(){

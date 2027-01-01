@@ -29,7 +29,7 @@ MATRIX_PATH = ROOT / "ci/matrix.json"
 LOCK_PATH = ROOT / "ci/toolchain.lock.json"
 RELEASE_PATH = ROOT / "ci/release.json"
 BINARIES = ["sponsorblocktv-cast-bridge", "sponsorblocktv-engine", "sponsorblocktvctl"]
-PROTOCOL_API = 1  # keep in sync with src/identity.rs PROTOCOL_API
+PROTOCOL_API = 2  # release compatibility; IPC envelope remains v1
 RELEASE_TAG = "stable"
 MANIFEST_MAX_AGE = 7 * 86400
 EXPECTED_ARCHES = {
@@ -598,15 +598,19 @@ def smoke(entry, out_dir):
                 tail = trace.stderr.strip().splitlines()[-40:]
                 print("strace tail:\n" + "\n".join(tail))
             fail(f"smoke failed {entry['arch']} {name}: rc={proc.returncode} {proc.stderr[:300]}")
-        if name != "sponsorblocktv-cast-bridge":
+        if "core-info" in args:
             try:
                 info = json.loads(proc.stdout)
                 if name == "sponsorblocktvctl":
                     info = info["result"]
             except (ValueError, KeyError, TypeError):
                 fail(f"smoke {entry['arch']} {name}: core-info is not valid JSON")
-            if info.get("auto_mute_modes") != ["off", "normal", "aggressive"] \
-                    or "debug.events.start" not in info.get("capabilities", []):
+            if not isinstance(info, dict) or info.get("protocol_api") != PROTOCOL_API or info.get("binary") != name:
+                fail(f"smoke {entry['arch']} {name}: incompatible release identity")
+            if name != "sponsorblocktv-cast-bridge" and (
+                    info.get("runtime_owner_schema") != 1 or info.get("runtime_snapshot_schema") != 2 or
+                    info.get("auto_mute_modes") != ["off", "normal", "aggressive"] or
+                    "debug.events.start" not in info.get("capabilities", [])):
                 fail(f"smoke {entry['arch']} {name}: missing auto-mute/debug capability")
         results[name + " " + " ".join(args)] = {"rc": 0, "stdout": proc.stdout.strip()[:500]}
     return {"status": "pass", "qemu": qemu, "checks": results}
@@ -1075,7 +1079,7 @@ def aggregate(root, output, source_sha, release_tag="", sequence=0,
           f"35/35 arch x 3 = 105 binaries, total {total} bytes")
 
 
-def check_release(directory, release_tag, sequence, now=None, allow_expired=False, allow_legacy_33=False):
+def check_release(directory, release_tag, sequence, now=None, allow_expired=False, allow_legacy_33=False, *, allow_legacy_api1=False):
     """Re-verify a schema 2 release manifest against the tarballs in
     directory before signing/publishing. Fails closed on any drift."""
     if release_tag != RELEASE_TAG:
@@ -1093,12 +1097,15 @@ def check_release(directory, release_tag, sequence, now=None, allow_expired=Fals
     now = int(time.time()) if now is None else int(now)
     # The only partial partition allowed is an already signed 33/35
     # release being freshness-renewed, never a newly built release.
-    old_partition = allow_legacy_33 and manifest.get("arch_count") == 33
+    api = manifest.get("protocol_api")
+    if type(api) is not int or api not in ({1, PROTOCOL_API} if allow_legacy_api1 else {PROTOCOL_API}):
+        fail("release compatibility API mismatch")
+    old_partition = allow_legacy_33 and api == 1 and manifest.get("arch_count") == 33
     count = 33 if old_partition else 35
     omitted = sorted(LEGACY_ARM_ARCHES) if old_partition else []
     expected = {"schema": 2, "repository": "rustwrt/sponsorblocktv-core",
                 "channel": "stable", "sequence": sequence,
-                "release_tag": release_tag, "protocol_api": PROTOCOL_API,
+                "release_tag": release_tag, "protocol_api": api,
                 "arch_count": count, "binary_count": count * 3}
     for key, value in expected.items():
         if manifest.get(key) != value:
@@ -1147,6 +1154,17 @@ def check_release(directory, release_tag, sequence, now=None, allow_expired=Fals
           f"{count} tarballs / {count*3} binaries match manifest.json; unsupported {omitted}")
 
 
+def verify_legacy_refresh_signature(directory):
+    # API1 may only be freshness-renewed from an original release signed by
+    # the pinned production public key; normal aggregate/check never accept 1.
+    try:
+        subprocess.run(["signify-openbsd", "-V", "-p", str(ROOT / "ci/core-release.pub"),
+                        "-m", str(directory / "manifest.json"), "-x", str(directory / "manifest.sig")],
+                       check=True, timeout=20, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except (OSError, subprocess.SubprocessError):
+        fail("legacy API1 freshness requires a verified original release signature")
+
+
 def refresh_manifest(directory, output, sequence, issued_at=None):
     """Renew freshness without rebuilding: same source/version/revision/
     targets and archive/binary digests, new sequence and <=7d window."""
@@ -1154,7 +1172,10 @@ def refresh_manifest(directory, output, sequence, issued_at=None):
     old = load_json(directory / "manifest.json")
     if not isinstance(sequence, int) or sequence <= old.get("sequence", 0):
         fail("refresh sequence must exceed the current manifest sequence")
-    check_release(directory, RELEASE_TAG, old["sequence"], now=old["issued_at"], allow_expired=True, allow_legacy_33=True)
+    legacy_api1 = type(old.get("protocol_api")) is int and old["protocol_api"] == 1
+    if legacy_api1:
+        verify_legacy_refresh_signature(directory)
+    check_release(directory, RELEASE_TAG, old["sequence"], now=old["issued_at"], allow_expired=True, allow_legacy_33=True, allow_legacy_api1=legacy_api1)
     issued = int(time.time()) if issued_at is None else int(issued_at)
     manifest = json.loads(json.dumps(old))
     manifest.update({"sequence": sequence, "issued_at": issued,
@@ -1168,7 +1189,7 @@ def refresh_manifest(directory, output, sequence, issued_at=None):
         manifest["targets"][arch]["archive"]["name"] = name
     shutil.copy2(directory / "SHA256SUMS", output / "SHA256SUMS")
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    check_release(output, RELEASE_TAG, sequence, now=issued, allow_legacy_33=True)
+    check_release(output, RELEASE_TAG, sequence, now=issued, allow_legacy_33=True, allow_legacy_api1=legacy_api1)
     print(f"refresh ok: stable sequence {old['sequence']} -> {sequence}, "
           f"same source {old['source_sha']} and digests, no rebuild")
     return manifest

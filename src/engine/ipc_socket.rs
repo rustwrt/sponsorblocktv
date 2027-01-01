@@ -62,7 +62,7 @@ pub fn bind(path:&Path)->Result<(UnixListener,File)>{
 // Validate the inherited ownership metadata before the new image is allowed
 // to serve. The caller must supply the real listener and daemon lock objects;
 // a public status flag, path string or arbitrary descriptor is not ownership.
-#[cfg(feature = "handoff-runtime")]
+#[cfg(all(test,feature="handoff-runtime"))]
 pub(super) fn validate_handoff_owner(path:&Path,listener:&UnixListener,lock:&File)->Result<()> {
     let folder=path.parent().filter(|p|p.is_absolute()&&p.parent().is_some()).ok_or("invalid socket directory")?;
     let parent=folder.parent().ok_or("invalid socket parent")?.canonicalize()?;
@@ -102,7 +102,7 @@ pub(super) fn duplicate_handoff_owner(path:&Path,listener:&UnixListener,lock:&Fi
 }
 // Adopt only the two descriptors handed over by an earlier engine image.
 // Missing marker means a conventional startup; malformed ownership fails closed.
-#[cfg(feature = "handoff-runtime")]
+#[cfg(all(test,feature="handoff-runtime"))]
 pub(super) fn take_handoff_owner(path:&Path)->Result<Option<(UnixListener,File)>> {
     use std::os::fd::FromRawFd;
     let Some(raw)=std::env::var_os("SBTV_HANDOFF_OWNER") else{return Ok(None);};

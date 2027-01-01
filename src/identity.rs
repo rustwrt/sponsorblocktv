@@ -3,12 +3,14 @@
 //! proof of qualification; production must verify the external signed manifest.
 use serde_json::{json, Value};
 pub const CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const PROTOCOL_API: u32 = 1;
+// Release compatibility API, distinct from local IPC envelope v1.
+pub const PROTOCOL_API: u32 = 2;
 pub const ENGINE_METHODS: &[&str] = &[
     "health", "status", "device.list", "device.show", "policy.get", "policy.preview",
     "policy.set", "debug.events.start", "debug.events.read",
     "debug.events.stop", "playback.control", "command.status", "snooze.set", "channel.source", "observability.get", "settings.get", "settings.mutate",
     "profiles.list", "profiles.get", "profiles.create", "profiles.update", "profiles.delete", "profiles.assign",
+    "runtime.config.status", "runtime.config.apply",
     #[cfg(feature = "handoff-runtime")]
     "handoff.apply",
 ];
@@ -26,13 +28,16 @@ pub fn info(binary: &str, capabilities: &[&str]) -> Value {
         "source_sha":option_env!("SBTV_BUILD_SOURCE_SHA"),
         "build_id":option_env!("SBTV_BUILD_ID"),
         "build_arch":option_env!("SBTV_BUILD_ARCH"),
-        "handoff_api":if binary=="sponsorblocktv-engine" && cfg!(feature="handoff-runtime"){json!(1)}else{Value::Null},
+        "handoff_api":Value::Null,
         "protocol_api":PROTOCOL_API,
-        "profiles_offline_schema":if binary=="sponsorblocktv-engine"{json!(1)}else{Value::Null},
-        "profiles_marker_schema":if binary=="sponsorblocktv-engine"{json!(1)}else{Value::Null},
+        "profiles_offline_schema":Value::Null,
+        "profiles_marker_schema":Value::Null,
+        "profiles_migration_inspector_schema":if binary=="sponsorblocktv-engine"{json!(1)}else{Value::Null},
+        "runtime_snapshot_schema":if engine_side{json!(2)}else{Value::Null},
+        "runtime_owner_schema":if engine_side{json!(1)}else{Value::Null},
         "supported_protocols":[0,1], // shared core contract baseline
         "ipc_protocols":if binary=="sponsorblocktv-cast-bridge"{json!([])}else if binary=="sponsorblocktvctl"{json!([1])}else{json!([0,1])},
-        "capabilities":capabilities,
+        "capabilities":capabilities.iter().copied().filter(|m|!m.starts_with("profiles.")&&!matches!(*m,"policy.set"|"settings.mutate"|"handoff.apply")).collect::<Vec<_>>(),
         "auto_mute_modes":if engine_side{json!(AUTO_MUTE_MODES)}else{json!([])},
         "early_audio_restore":engine_side,
         "undo_segment":engine_side,
