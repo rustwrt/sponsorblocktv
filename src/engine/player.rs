@@ -387,6 +387,9 @@ struct Ad {
     manual: bool,
     mute_counted: bool,
     mute_ad_observed: bool,
+    // For the navigation-only exception require a recent positive ad
+    // state, not generic receiver liveness or an identity-only event.
+    positive_ad_at: Option<Instant>,
 }
 // Receiver display metadata is not identity or proof of a connection.
 // Inspect only the current authenticated roster's single screen row.
@@ -740,6 +743,9 @@ pub struct Player {
     session: statistics::Counts,
     ad: Option<Ad>,
     owned: bool,
+    // This ownership episode used the narrow TV-origin navigation ad
+    // exception. Preserve across retries/reset while ownership survives.
+    preroll_owned: bool,
     // Volume sample our mute was dispatched at; an unexpected change
     // while owned is external control, not ours to restore over.
     owned_volume: Option<i64>,
@@ -851,6 +857,7 @@ impl Player {
             session: Default::default(),
             ad: None,
             owned: false,
+            preroll_owned: false,
             owned_volume: None,
             mute_credit_pending_at: None,
             mute_credit_confirmed: false,
@@ -1188,6 +1195,7 @@ impl Player {
             self.trial_unmuted_serial=None;
         }
         self.owned = false;
+        self.preroll_owned = false;
         self.owned_volume = None;
         self.invalidate_mute_credit();
         self.mute_sent = None;self.mute_sent_ad_started=None;
@@ -1581,6 +1589,7 @@ impl Player {
                     manual: false,
                     mute_counted: false,
                     mute_ad_observed: false,
+                    positive_ad_at: None,
                 });
                 s["ad_can_skip"] = json!(false);
                 s["ad_skip_pending"] = json!(false);
@@ -1591,6 +1600,28 @@ impl Player {
             self.playback_at = Some(Instant::now());
             let a = self.ad.as_mut().unwrap();
             a.mute_ad_observed |= receiver_evidence(name, d);
+            // Match existing explicit ad evidence; an anonymous/unknown
+            // auxiliary ad frame alone does not unlock the preroll gate.
+            let reported_ad_state = num(&d["adState"]);
+            let reported_state = num(&d["state"]);
+            // Explicit adState takes precedence; state is a fallback
+            // only when adState is absent. Other ad-state markers in
+            // state (1080..1085) cannot corroborate a positive adState.
+            // Revoke only this navigation exception's proof: do not
+            // invent end/skip semantics or change ordinary ad handling.
+            let explicit_ad_state = if !d["adState"].is_null() { reported_ad_state } else { reported_state };
+            let has_explicit_state = !d["adState"].is_null() || !d["state"].is_null();
+            let contradicts_positive = (has_explicit_state
+                && explicit_ad_state != Some(1.) && explicit_ad_state != Some(1081.))
+                || reported_state.is_some_and(|n|
+                    n.fract() == 0. && (1080. ..=1085.).contains(&n) && n != 1081.);
+            if contradicts_positive {
+                a.positive_ad_at = None;
+            } else if receiver_evidence(name, d)
+                && (explicit_ad_state == Some(1.) || explicit_ad_state == Some(1081.))
+            {
+                a.positive_ad_at = self.playback_at;
+            }
             if !aid.is_empty() {
                 a.id = aid.into()
             }
@@ -2396,13 +2427,13 @@ impl Player {
         // flight, and fresh playback + audio evidence. Anonymous
         // onVolumeChanged matching our dispatch is inferred ownership,
         // never authenticated attribution.
-        let receiver_audio_ready = self.roster_seen
+        let receiver_audio_fresh = self.roster_seen
             && self.screen_present
             && num(&s["controller_count"]) == Some(1.)
-            && self.pending_video.is_empty()
             && self.pending.is_none()
             && self.playback_at.is_some_and(|t| t.elapsed() < Duration::from_secs(15))
             && self.volume_at.is_some_and(|t| t.elapsed() < Duration::from_secs(5));
+        let receiver_audio_ready = receiver_audio_fresh && self.pending_video.is_empty();
         let aggressive_ok = mode == "aggressive" && receiver_audio_ready;
         let early_ready = early_main && receiver_audio_ready;
         if let Some(a) = &mut self.ad {
@@ -2410,6 +2441,20 @@ impl Player {
             s["ad_volume_age_ms"] = json!(self.volume_at.map(|t| t.elapsed().as_millis() as u64));
             s["ad_playback_age_ms"] =
                 json!(self.playback_at.map(|t| t.elapsed().as_millis() as u64));
+            // A TV-origin playlist event can precede a non-skippable
+            // preroll, while the main video's navigation acknowledgement
+            // cannot arrive until the ad ends. Allow MUTE ONLY in this
+            // narrow confirmed-ad case. Do not clear pending navigation,
+            // relax non-ad muting/early restoration, or compete with a
+            // local command, even a local navigation command.
+            let preroll_mute_ready = receiver_audio_fresh
+                && video(&self.pending_video)
+                && s["command_pending"] != true
+                && s["ad_active"] == true
+                && s["playback"] == 1081
+                && a.mute_ad_observed
+                && a.positive_ad_at.is_some_and(|t| t.elapsed() < Duration::from_secs(15));
+            let aggressive_ad_ok = aggressive_ok || (mode == "aggressive" && preroll_mute_ready);
             let ready = a.attempts == 0 || a.at.elapsed().as_millis() >= 1500;
             if ready {
                 s["ad_skip_pending"] = json!(false)
@@ -2418,7 +2463,7 @@ impl Player {
             // only the narrow idle-origin case; all hard/manual
             // suppression and existing freshness/roster gates remain.
             if self.audio_suppressed && !a.manual && a.mute_ad_observed
-                && aggressive_ok && can_mute && s["muted"] == false
+                && aggressive_ad_ok && can_mute && s["muted"] == false
                 && self.idle_unmute_rearm_volume.is_some()
                 && self.idle_unmute_rearm_volume
                     == num(&s["volume"]).map(|v| v as i64)
@@ -2457,7 +2502,7 @@ impl Player {
                 "screen_missing"
             } else if mode == "aggressive" && num(&s["controller_count"]) != Some(1.) {
                 "controller_count"
-            } else if mode == "aggressive" && !self.pending_video.is_empty() {
+            } else if mode == "aggressive" && !self.pending_video.is_empty() && !preroll_mute_ready {
                 "navigation_pending"
             } else if mode == "aggressive" && self.pending.is_some() {
                 "command_pending"
@@ -2476,7 +2521,7 @@ impl Player {
             };
             let mute_eligible = block_reason == "eligible"
                 && can_mute
-                && (mode == "normal" || aggressive_ok)
+                && (mode == "normal" || aggressive_ad_ok)
                 && s["muted"] == false;
             if mute_eligible && s["ad_mute_eligible_ms"].is_null() {
                 s["ad_mute_eligible_ms"] =
@@ -2517,6 +2562,10 @@ impl Player {
             if mute_eligible {
                 if super::dry_run::would_send(&mut s,"mute"){return None;}
                 self.owned = true;
+                // The exception can acquire an owned mute earlier than
+                // ordinary navigation policy. Its restore must not use
+                // a stale previous-video Playing report; retain on retry.
+                self.preroll_owned |= mode == "aggressive" && !aggressive_ok && preroll_mute_ready;
                 #[cfg(any(test, feature = "handoff-runtime"))]
                 if self.trial_metadata_group.is_some(){self.trial_audio_unresolved=true;self.trial_unmuted_serial=None;}
                 self.owned_volume = num(&s["volume"]).map(|v| v as i64);
@@ -2561,6 +2610,7 @@ impl Player {
             if super::dry_run::would_send(&mut s,"mute"){return None;}
             self.aggressive_attempts += 1;
             self.owned = true;
+            self.preroll_owned = false;
             #[cfg(any(test, feature = "handoff-runtime"))]
             if self.trial_metadata_group.is_some(){self.trial_audio_unresolved=true;self.trial_unmuted_serial=None;}
             self.owned_volume = num(&s["volume"]).map(|v| v as i64);
@@ -2607,7 +2657,11 @@ impl Player {
                 || self.volume_at.is_some_and(|t| t.elapsed() < Duration::from_secs(5)))
             && match mode {
                 "aggressive" => {
-                    ((main && fresh_evidence(self.main_at)) || early_ready)
+                    // After a confirmed preroll, a delayed previous-video
+                    // Playing report must not restore audio while the TV's
+                    // selected target is still pending. Early restore is
+                    // already subject to the stricter receiver-ready gate.
+                    ((main && (!self.preroll_owned || self.pending_video.is_empty()) && fresh_evidence(self.main_at)) || early_ready)
                         && self.roster_seen
                         && self.screen_present
                         && num(&s["controller_count"]) == Some(1.)
@@ -4447,6 +4501,167 @@ fn aggressive_idle_external_unmute_rearms_for_proven_preroll() {
     p.event("onVolumeChanged", &json!({"volume":42,"muted":true}));
     assert_eq!(p.state.lock().unwrap()["ad_mute_reason"], "confirmed");
 }
+#[cfg(test)]
+fn aggressive_tv_home_navigation(rearm: bool) -> Player {
+    let mut p = if rearm { aggressive_idle_receiver_unmuted() } else { aggressive_tv() };
+    p.state.lock().unwrap()["policy_overrides"]["early_audio_restore"] = json!("1");
+    p.event("nowPlaying", &json!({"state":-1,"videoId":""}));
+    // Real TV-origin navigation notifications are not local commands.
+    p.event("playlistModified", &json!({"videoId":"abcdefghijk","hasNext":true}));
+    assert_eq!(p.pending_video, "abcdefghijk");
+    assert!(p.pending.is_none());
+    p.event("onVolumeChanged", &json!({"volume":42,"muted":false}));
+    assert!(p.tick().is_none(), "navigation alone proves neither content nor an ad");
+    p
+}
+
+#[test]
+fn tv_home_unskippable_preroll_mutes_even_with_pending_video() {
+    for rearm in [false, true] {
+        let mut p = aggressive_tv_home_navigation(rearm);
+        // The pre-patch gate blocked both paths (navigation_pending, or
+        // suppressed for the prior acknowledged idle mute/rearm path).
+        p.event("adPlaying",&json!({"adState":1,"isSkipEnabled":false,"adVideoId":"lmnopqrstuv"}));
+        let (cmd,args) = p.tick().expect("confirmed preroll must not await the main video");
+        assert_eq!(cmd,"setVolume");
+        assert_eq!(args,json!({"volume":42,"muted":true}));
+        assert_eq!(p.pending_video,"abcdefghijk","retain navigation and media proof gate");
+        assert!(!p.audio_suppressed);
+        p.event("onVolumeChanged",&json!({"volume":42,"muted":true}));
+        assert_eq!(p.state.lock().unwrap()["ad_mute_reason"],"confirmed");
+        assert!(p.tick().is_none(),"no restore while the preroll is active");
+        p.event("onAdStateChange",&json!({"adState":0}));
+        assert_eq!(p.pending_video,"abcdefghijk");
+        assert!(p.tick().is_none(),"ad end without main proof is not restore permission");
+        p.event("nowPlaying",&json!({"state":1,"videoId":"abcdefghijk","currentTime":1,"duration":20}));
+        assert!(p.pending_video.is_empty());
+        assert_eq!(p.tick().unwrap().1,json!({"volume":42,"muted":false}));
+    }
+}
+
+#[test]
+fn tv_pending_preroll_does_not_restore_on_stale_previous_video_playing() {
+    let mut p = aggressive_tv();
+    p.event("nowPlaying",&json!({"state":1,"videoId":"01234567890","currentTime":10,"duration":30}));
+    p.event("playlistModified",&json!({"videoId":"abcdefghijk"}));
+    assert_eq!(p.pending_video,"abcdefghijk");
+    p.event("onVolumeChanged",&json!({"volume":42,"muted":false}));
+    p.event("adPlaying",&json!({"adState":1,"adVideoId":"lmnopqrstuv","isSkipEnabled":false}));
+    assert_eq!(p.tick().unwrap().1,json!({"volume":42,"muted":true}));
+    p.event("onVolumeChanged",&json!({"volume":42,"muted":true}));
+    p.event("onAdStateChange",&json!({"adState":0}));
+    // Delayed Playing for the previous ID is real receiver playback
+    // evidence, but does not acknowledge the currently pending target.
+    p.event("nowPlaying",&json!({"state":1,"videoId":"01234567890","currentTime":11,"duration":30}));
+    assert_eq!(p.pending_video,"abcdefghijk");
+    assert!(p.tick().is_none(),"previous video cannot restore pending target's mute");
+    assert!(p.owned && p.preroll_owned);
+    p.event("nowPlaying",&json!({"state":1,"videoId":"abcdefghijk","currentTime":1,"duration":20}));
+    assert!(p.pending_video.is_empty());
+    assert_eq!(p.tick().unwrap().1,json!({"volume":42,"muted":false}));
+    p.event("onVolumeChanged",&json!({"volume":42,"muted":false}));
+    assert!(!p.owned && !p.preroll_owned);
+}
+
+#[test]
+fn tv_pending_preroll_verified_navigation_abort_restores_old_main() {
+    let mut p=aggressive_tv();
+    p.event("nowPlaying",&json!({"state":1,"videoId":"01234567890","currentTime":10,"duration":30}));
+    p.event("playlistModified",&json!({"videoId":"abcdefghijk"}));
+    p.event("adPlaying",&json!({"adState":1,"isSkipEnabled":false}));
+    assert_eq!(p.tick().unwrap().1["muted"],true);
+    assert!(p.preroll_owned);
+    p.event("onVolumeChanged",&json!({"volume":42,"muted":true}));
+    p.event("onAdStateChange",&json!({"adState":0}));
+    p.event("nowPlaying",&json!({"state":1,"videoId":"01234567890","currentTime":11,"duration":30}));
+    assert!(p.tick().is_none());
+    // Explicit playlist refresh to the already confirmed old video is
+    // the existing navigation-cancellation path, not a stale main frame.
+    p.event("playlistModified",&json!({"videoId":"01234567890"}));
+    assert!(p.pending_video.is_empty());
+    assert_eq!(p.tick().unwrap().1,json!({"volume":42,"muted":false}));
+}
+
+#[test]
+fn tv_pending_navigation_does_not_change_legacy_owned_mute_restore() {
+    let mut p=aggressive_tv();
+    p.event("nowPlaying",&json!({"state":1,"videoId":"01234567890","currentTime":10,"duration":30}));
+    p.event("adPlaying",&json!({"adState":1,"isSkipEnabled":false}));
+    assert_eq!(p.tick().unwrap().1["muted"],true);
+    assert!(!p.preroll_owned);
+    p.event("onVolumeChanged",&json!({"volume":42,"muted":true}));
+    p.event("playlistModified",&json!({"videoId":"abcdefghijk"}));
+    p.event("onAdStateChange",&json!({"adState":0}));
+    p.event("nowPlaying",&json!({"state":1,"videoId":"01234567890","currentTime":11,"duration":30}));
+    assert_eq!(p.pending_video,"abcdefghijk");
+    assert_eq!(p.tick().unwrap().1,json!({"volume":42,"muted":false}));
+}
+
+#[test]
+fn tv_pending_preroll_revokes_only_positive_proof_on_contradictory_ad_state() {
+    for (event,payload) in [
+        ("adPlaying",json!({"adState":0,"state":1081})),
+        ("adPlaying",json!({"adState":"unknown","state":1081})),
+        ("adPlaying",json!({"state":2})),
+        ("adPlaying",json!({"adState":1,"state":1083})),
+        ("onAdStateChange",json!({"adState":1083})),
+        ("onAdStateChange",json!({"adState":1084})),
+        ("onAdStateChange",json!({"state":1085})),
+    ] {
+        let mut p=aggressive_tv_home_navigation(false);
+        p.event("adPlaying",&json!({"adState":1,"isSkipEnabled":false}));
+        assert!(p.ad.as_ref().unwrap().positive_ad_at.is_some());
+        p.event(event,&payload);
+        assert!(p.ad.as_ref().unwrap().positive_ad_at.is_none());
+        // No speculative reclassification or skip-confirmation of unknown
+        // provider states. Only the additional MUTE gate is revoked.
+        assert!(p.in_ad());
+        assert!(p.tick().is_none());
+        assert!(!p.owned);
+        assert_eq!(p.pending_video,"abcdefghijk");
+        p.event("adPlaying",&json!({"adState":1,"isSkipEnabled":false}));
+        assert_eq!(p.tick().unwrap().1,json!({"volume":42,"muted":true}));
+    }
+}
+
+#[test]
+fn tv_home_preroll_exception_keeps_existing_safety_guards() {
+    for guard in ["unproven","stale_ad","stale_volume","multiple_controllers",
+        "missing_roster","unknown_volume","local_navigation","passive","snoozed","manual","changed_volume","pre_muted"] {
+        let mut p = aggressive_tv_home_navigation(guard=="changed_volume" || guard=="manual");
+        if guard=="unproven" {
+            // Valid auxiliary ad metadata is not positive ad-state evidence.
+            p.event("adPlaying",&json!({"adId":"opaque-ad"}));
+        } else {
+            p.event("adPlaying",&json!({"adState":1,"isSkipEnabled":false}));
+        }
+        match guard {
+            "stale_ad" => p.ad.as_mut().unwrap().positive_ad_at=Some(Instant::now()-Duration::from_secs(16)),
+            "stale_volume" => p.volume_at=Some(Instant::now()-Duration::from_secs(6)),
+            "multiple_controllers" => p.event("loungeStatus",&json!({"devices":[{"type":"LOUNGE_SCREEN"},{"type":"REMOTE_CONTROL"},{"type":"REMOTE_CONTROL"}]})),
+            "missing_roster" => p.roster_seen=false,
+            "unknown_volume" => p.state.lock().unwrap()["mute_known"]=json!(false),
+            "local_navigation" => {
+                let mut s=p.state.lock().unwrap();
+                s["command_pending"]=json!(true);
+                s["command_action"]=json!("next");
+            },
+            "passive" => p.state.lock().unwrap()["policy_overrides"]["controller_mode"]=json!("passive"),
+            "snoozed" => {crate::snooze::set(&mut p.state.lock().unwrap(),"15m").unwrap();},
+            "manual" => {
+                p.state.lock().unwrap()["command_pending"]=json!(true);
+                assert!(p.manual(json!({"action":"mute","value":0})).is_some());
+            },
+            "changed_volume" => p.event("onVolumeChanged",&json!({"volume":30,"muted":false})),
+            "pre_muted" => p.event("onVolumeChanged",&json!({"volume":42,"muted":true})),
+            _ => {}
+        }
+        assert!(p.tick().is_none(),"{guard} must not dispatch a new mute");
+        assert!(!p.owned,"{guard} must not acquire audio ownership");
+        assert_eq!(p.pending_video,"abcdefghijk");
+    }
+}
+
 #[test]
 fn aggressive_idle_rearm_waits_for_fresh_audio_evidence() {
     let mut p = aggressive_idle_receiver_unmuted();
