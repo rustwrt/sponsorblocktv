@@ -1,0 +1,282 @@
+name: Deliver Core r18 x86 lab kit (draft only)
+on:
+  push:
+    branches: [ci/sbtv-r18-x86-delivery-20270101]
+    paths: ['.github/workflows/sbtv-r18-x86-delivery.yml']
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: sbtv-r18-x86-draft-delivery-20270101
+  cancel-in-progress: false
+jobs:
+  deliver-draft:
+    if: github.repository == 'rustwrt/sponsorblocktv-core' && github.event_name == 'push' && github.ref == 'refs/heads/ci/sbtv-r18-x86-delivery-20270101'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: rustwrt/sponsorblocktv-core
+      SOURCE: c0dc412195055d155b67c2c3272d468ffb5bd81d
+      TAG: trial-r18-x86-20270101
+      KIT_NAME: core-r18-x86-lab-kit.zip
+      KIT_SHA: dff816287f41376180e6f36e7964c65a7c87495051ec8d19c8f466e4067c3ef4
+      KIT_SIZE: '4129024'
+    steps:
+      - name: Validate dedicated delivery commit and fetch exact signed artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/sbtv-r18-delivery"
+          mkdir -m 700 "$work"
+          gh api "repos/$GH_REPO/commits/$GITHUB_SHA" > "$work/commit.json"
+          jq -e --arg source "$SOURCE" '
+            (.parents|length)==1 and .parents[0].sha==$source and
+            (.files|length)==1 and .files[0].filename==".github/workflows/sbtv-r18-x86-delivery.yml" and .files[0].status=="added"
+          ' "$work/commit.json" >/dev/null
+          gh api "repos/$GH_REPO/actions/runs/53094717230" > "$work/run.json"
+          gh api "repos/$GH_REPO/actions/artifacts/18383509255" > "$work/artifact.json"
+          gh api "repos/$GH_REPO/actions/artifacts/18383509255/zip" > "$work/source.zip"
+          echo "247bc749ee3434133c6f6386a7ba900123b3e9bf22def2bf39378a3b2fbe85fd  $work/source.zip" | sha256sum -c -
+      - name: Verify existing lab signature and reproduce exact small kit
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/sbtv-r18-delivery"
+          if ! command -v signify-openbsd >/dev/null; then
+            sudo apt-get update -q
+            sudo apt-get install -y --no-install-recommends signify-openbsd
+          fi
+          cat > "$work/verify-kit.py" <<'PYVERIFY'
+          #!/usr/bin/env python3
+          """Verify and reduce an existing exact signed lab artifact to its x86 kit; no signing/build."""
+          import argparse
+          import hashlib
+          import io
+          import json
+          from pathlib import Path
+          import subprocess
+          import tarfile
+          import tempfile
+          import time
+          import zipfile
+          
+          REPO = "rustwrt/sponsorblocktv-core"
+          SOURCE = "c0dc412195055d155b67c2c3272d468ffb5bd81d"
+          RUN = 53094717230
+          RUN_HEAD = "33575d98fe7cae5afef01a2b608a3c36768536ed"
+          ARTIFACT = 18383509255
+          ARTIFACT_NAME = "LAB-ONLY-sponsorblocktv-core-r18-" + SOURCE
+          ARTIFACT_DIGEST = "247bc749ee3434133c6f6386a7ba900123b3e9bf22def2bf39378a3b2fbe85fd"
+          ARTIFACT_SIZE = 280377926
+          KIT_NAME = "core-r18-x86-lab-kit.zip"
+          KIT_DIGEST = "dff816287f41376180e6f36e7964c65a7c87495051ec8d19c8f466e4067c3ef4"
+          KIT_SIZE = 4129024
+          ARCHIVE = "sponsorblocktv-core_0.2.0-r18_x86_64.tar.gz"
+          MEMBER_DIGESTS = {
+              "LAB-ONLY.txt": "f4535a70b61164559e932e915679e9a7554f2c727935cddec178923ffe1b6af4",
+              "LAB-SHA256SUMS": "be639d623c468c96f6419b9ab9e45c8190a93bf18358f724aedd4d9cc8acec4b",
+              "lab-core-release.pub": "bb96359bb727c3f00a67b0ba14d0a8663af20f306bf25bfe2c891d7a3ce6fea2",
+              "manifest.json": "239faf47b166cf526a1d6246bcb3dc27856bcb33e58f873ae273c155e37bb687",
+              "manifest.sig": "ae69ec056da3b0d04e6a458593901da8400f08327bff74dbf2cb805a28a34c5f",
+              ARCHIVE: "90f371968e67105bc9fa2d1f4acad543b48a73b95b6b63d9d74fdea081e9b89b",
+          }
+          MEMBER_SIZES = {"LAB-ONLY.txt":270,"LAB-SHA256SUMS":325,"lab-core-release.pub":126,
+                          "manifest.json":26647,"manifest.sig":140,ARCHIVE:4100810}
+          ROLES = {
+              "sponsorblocktv-engine": "fc6833dc3e7613942c583c5ce6428e1a283aac21684306c209d0342ff8bb7d10",
+              "sponsorblocktvctl": "5d51e1d574c353d96f1ec923957c7404d3c11387503550373b741e11d5e0bac9",
+              "sponsorblocktv-cast-bridge": "4cabf506b1eb0f438a1036f8fd37eeb55b9a16ee99502ddf6972ee37e7e8d78a",
+          }
+          IDENTITY_DIGEST = "3b2001c3690772dd96272ba8c31ac6c29c61fe4a4592a1e8a9be8629eec331d0"
+          
+          
+          def require(condition, message):
+              if not condition:
+                  raise RuntimeError(message)
+          
+          
+          def digest(data):
+              return hashlib.sha256(data).hexdigest()
+          
+          
+          def file_digest(path):
+              with path.open("rb") as f:
+                  return hashlib.file_digest(f, "sha256").hexdigest()
+          
+          
+          def verify_metadata(run, a):
+              require(run.get("id") == RUN and run.get("head_sha") == RUN_HEAD and
+                      run.get("status") == "completed" and run.get("conclusion") == "success",
+                      "signed lab source run identity/status mismatch")
+              owner = a.get("workflow_run") or {}
+              require(a.get("id") == ARTIFACT and a.get("name") == ARTIFACT_NAME and
+                      a.get("expired") is False and a.get("size_in_bytes") == ARTIFACT_SIZE and
+                      a.get("digest") == "sha256:" + ARTIFACT_DIGEST and owner.get("id") == RUN and
+                      owner.get("head_sha") == RUN_HEAD, "signed lab artifact identity mismatch")
+          
+          
+          def read_selected(archive):
+              # No extractall: all other CPU tarballs are ignored, never published.
+              out = {}
+              with zipfile.ZipFile(archive) as z:
+                  for name, expected in MEMBER_DIGESTS.items():
+                      members = [m for m in z.infolist() if m.filename == name]
+                      require(len(members) == 1 and not members[0].is_dir() and
+                              members[0].file_size == MEMBER_SIZES[name], "missing/duplicate/wrong-sized kit member")
+                      data = z.read(members[0])
+                      require(digest(data) == expected, "kit member digest mismatch: " + name)
+                      out[name] = data
+              return out
+          
+          
+          def verify_signature(data, verifier):
+              # Public key is fixed by digest checked above, never production trust.
+              with tempfile.TemporaryDirectory(prefix="r18-lab-verify-") as d:
+                  root = Path(d)
+                  for name in ("lab-core-release.pub","manifest.json","manifest.sig"):
+                      (root/name).write_bytes(data[name])
+                  subprocess.run([verifier, "-V", "-p", str(root/"lab-core-release.pub"),
+                                  "-m", str(root/"manifest.json"), "-x", str(root/"manifest.sig")], check=True)
+          
+          
+          def verify_content(data, now=None):
+              require(set(data) == set(MEMBER_DIGESTS) and
+                      all(len(data[n]) == MEMBER_SIZES[n] and digest(data[n]) == h
+                          for n,h in MEMBER_DIGESTS.items()), "exact kit data mismatch")
+              m = json.loads(data["manifest.json"])
+              fields = {"schema":2,"repository":REPO,"channel":"stable","release_tag":"stable",
+                        "core_version":"0.2.0","build_revision":18,"sequence":18,"protocol_api":1,
+                        "source_sha":SOURCE,"arch_count":35,"binary_count":105,"unsupported_arches":[]}
+              require(all(m.get(k) == v for k,v in fields.items()), "lab manifest identity mismatch")
+              now = int(time.time()) if now is None else now
+              require(type(m.get("issued_at")) is int and type(m.get("expires_at")) is int and
+                      0 < m["expires_at"] - m["issued_at"] <= 7*86400 and
+                      m["issued_at"] <= now + 300 and now < m["expires_at"], "lab manifest validity mismatch")
+              targets = m.get("targets") or {}
+              require(len(targets) == 35 and all(len(t["binaries"]) == 3 for t in targets.values()),
+                      "lab manifest target count mismatch")
+              x = targets["x86_64"]
+              require(x["archive"] == {"name":ARCHIVE,"size":MEMBER_SIZES[ARCHIVE],"sha256":MEMBER_DIGESTS[ARCHIVE]}
+                      and set(x["binaries"]) == set(ROLES), "x86 archive/role identity mismatch")
+              with tarfile.open(fileobj=io.BytesIO(data[ARCHIVE]), mode="r:gz") as tar:
+                  members = tar.getmembers()
+                  names = [m.name for m in members]
+                  expected = {"x86_64"} | {"x86_64/"+r for r in ROLES} | {"x86_64/build-identity.json"}
+                  require(set(names) == expected and len(names) == len(expected) and
+                          tar.getmember("x86_64").isdir(), "unexpected x86 tar member set")
+                  for role, h in ROLES.items():
+                      t = tar.getmember("x86_64/"+role)
+                      record = x["binaries"][role]
+                      require(t.isfile() and t.size == record["size"] and 0 < t.size < 16*1024*1024
+                              and record["sha256"] == h and digest(tar.extractfile(t).read()) == h,
+                              "x86 role digest mismatch: "+role)
+                  t = tar.getmember("x86_64/build-identity.json")
+                  require(t.isfile() and 0 < t.size < 128*1024, "invalid build identity")
+                  raw = tar.extractfile(t).read()
+                  require(digest(raw) == IDENTITY_DIGEST, "x86 build identity digest mismatch")
+                  identity = json.loads(raw)
+                  require(identity.get("source_sha") == SOURCE and identity.get("arch") == "x86_64" and
+                          identity.get("build_revision") == 18 and identity.get("protocol_api") == 1 and
+                          identity.get("core_version") == "0.2.0" and identity.get("static") is True and
+                          all(identity["binaries"][r]["sha256"] == h and
+                              identity["binaries"][r]["size"] == x["binaries"][r]["size"] for r,h in ROLES.items()),
+                          "x86 build identity fields mismatch")
+          
+          
+          def write_kit(out, data):
+              require(not out.exists() and not out.is_symlink(), "kit output must be fresh")
+              # Reproduce the previously reviewed trusted ZIP byte-for-byte.
+              with zipfile.ZipFile(out, "x", compression=zipfile.ZIP_STORED) as z:
+                  for name in sorted(data):
+                      info = zipfile.ZipInfo(name, (2027,1,1,12,40,14))
+                      info.create_system = 3
+                      info.external_attr = 0o600 << 16
+                      z.writestr(info, data[name])
+              require(out.stat().st_size == KIT_SIZE and file_digest(out) == KIT_DIGEST,
+                      "reproduced exact kit ZIP differs")
+          
+          
+          def main():
+              p = argparse.ArgumentParser()
+              p.add_argument("--run-record", type=Path, required=True)
+              p.add_argument("--artifact-record", type=Path, required=True)
+              p.add_argument("--artifact-zip", type=Path, required=True)
+              p.add_argument("--output", type=Path, required=True)
+              a = p.parse_args()
+              verify_metadata(json.loads(a.run_record.read_text()), json.loads(a.artifact_record.read_text()))
+              require(a.artifact_zip.is_file() and not a.artifact_zip.is_symlink() and
+                      a.artifact_zip.stat().st_size == ARTIFACT_SIZE and file_digest(a.artifact_zip) == ARTIFACT_DIGEST,
+                      "source artifact ZIP size/digest mismatch")
+              require(a.output.name == KIT_NAME, "out-of-scope kit name")
+              data = read_selected(a.artifact_zip)
+              verify_signature(data, "signify-openbsd")
+              verify_content(data)
+              write_kit(a.output,data)
+              print("PASS exact signed x86 lab kit", KIT_DIGEST)
+          
+          
+          if __name__ == "__main__":
+              main()
+          PYVERIFY
+          python3 "$work/verify-kit.py" --run-record "$work/run.json" --artifact-record "$work/artifact.json" --artifact-zip "$work/source.zip" --output "$work/$KIT_NAME"
+          echo "$KIT_SHA  $work/$KIT_NAME" | sha256sum -c -
+      - name: Create new unpublished lab draft and upload one exact ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/sbtv-r18-delivery"
+          # No existing release or tag may be reused, modified or overwritten.
+          absent_tag() {
+            if gh api --include "repos/$GH_REPO/git/ref/tags/$TAG" > "$work/tag-check.txt" 2>"$work/tag-error.txt"; then
+              echo '::error::Trial tag already exists'; exit 1
+            fi
+            grep -Eq '^HTTP/[0-9.]+ 404([[:space:]]|$)' "$work/tag-check.txt" || {
+              echo '::error::Could not prove trial tag absent'; exit 1;
+            }
+          }
+          absent_tag
+          gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[] | select(.tag_name == "trial-r18-x86-20270101") | .id' > "$work/existing-drafts.txt"
+          test ! -s "$work/existing-drafts.txt"
+          # Read-only baseline, never mutate stable or any existing release.
+          gh api "repos/$GH_REPO/releases/tags/stable" > "$work/stable-before.json"
+          jq -e '.id==504983690 and (.assets|length)==38 and .tag_name=="stable"' "$work/stable-before.json" >/dev/null
+          jq -n --arg tag "$TAG" --arg source "$SOURCE" '{
+            tag_name:$tag, target_commitish:$source, name:"LAB ONLY - Core r18 x86 delivery",
+            body:"Temporary unpublished transfer of the exact existing lab-signed x86 kit. Not a stable release; do not publish or trust on production. Source c0dc412195055d155b67c2c3272d468ffb5bd81d; signed lab artifact 18383509255, run 53094717230. One exact ZIP; SHA256 dff816287f41376180e6f36e7964c65a7c87495051ec8d19c8f466e4067c3ef4.",
+            draft:true, prerelease:true, make_latest:"false"
+          }' > "$work/create.json"
+          gh api --method POST "repos/$GH_REPO/releases" --input "$work/create.json" > "$work/draft.json"
+          jq -e --arg tag "$TAG" --arg source "$SOURCE" '
+            .draft==true and .prerelease==true and .tag_name==$tag and .target_commitish==$source and
+            .published_at==null and (.id|type)=="number" and (.assets|length)==0
+          ' "$work/draft.json" >/dev/null
+          id="$(jq -er '.id' "$work/draft.json")"
+          [[ "$id" =~ ^[1-9][0-9]*$ ]]
+          # Upload by the new, verified draft release ID. No release upload
+          # --clobber, retry, tag lookup, stable mutation, or publication.
+          curl --silent --show-error --fail-with-body --max-time 180 --request POST             --header "Authorization: Bearer $GH_TOKEN" --header 'Content-Type: application/zip'             --data-binary "@$work/$KIT_NAME"             "https://uploads.github.com/repos/$GH_REPO/releases/$id/assets?name=$KIT_NAME" > "$work/upload.json"
+          jq -e --arg name "$KIT_NAME" --argjson size "$KIT_SIZE" '
+            .name==$name and .size==$size and (.id|type)=="number"
+          ' "$work/upload.json" >/dev/null
+          asset_id="$(jq -er '.id' "$work/upload.json")"
+          ok=false
+          for attempt in 1 2 3 4 5 6; do
+            gh api "repos/$GH_REPO/releases/$id" > "$work/final-draft.json"
+            if jq -e --arg tag "$TAG" --arg source "$SOURCE" --arg name "$KIT_NAME" --arg sha "sha256:$KIT_SHA" --argjson size "$KIT_SIZE" --argjson id "$asset_id" '
+              .draft==true and .prerelease==true and .tag_name==$tag and .target_commitish==$source and .published_at==null and
+              (.assets|length)==1 and .assets[0].name==$name and .assets[0].id==$id and
+              .assets[0].size==$size and .assets[0].state=="uploaded" and .assets[0].digest==$sha
+            ' "$work/final-draft.json" >/dev/null; then ok=true; break; fi
+            sleep 2
+          done
+          test "$ok" = true
+          absent_tag
+          gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[] | select(.tag_name == "trial-r18-x86-20270101") | .id' > "$work/final-ids.txt"
+          test "$(cat "$work/final-ids.txt")" = "$id"
+          gh api "repos/$GH_REPO/releases/tags/stable" > "$work/stable-after.json"
+          for when in before after; do jq -S '{id,tag_name,assets:[.assets[]|{id,name,size,digest}]|sort_by(.id)}' "$work/stable-$when.json" > "$work/stable-$when.snapshot"; done
+          cmp "$work/stable-before.snapshot" "$work/stable-after.snapshot"
+          echo "PASS: draft remains unpublished, exact single ZIP asset $asset_id, stable release unchanged." 
+          echo "Draft release ID: $id" >> "$GITHUB_STEP_SUMMARY"
+          echo "SHA256: $KIT_SHA" >> "$GITHUB_STEP_SUMMARY"
