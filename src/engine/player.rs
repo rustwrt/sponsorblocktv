@@ -814,8 +814,8 @@ pub struct Player {
     autoplay_ticket: Option<AutomaticWriteTicket>,
     seek_write_active: Option<Arc<AtomicBool>>,
     seek_write_ticket: Option<AutomaticWriteTicket>,
-    control_writes:super::dry_run::Writes,
-    control_write_ticket:Option<super::dry_run::WriteTicket>,
+    control_writes:super::control_writes::Writes,
+    control_write_ticket:Option<super::control_writes::WriteTicket>,
     seek: Option<(f64, f64, Instant)>,
     seek_measure_at: Option<Instant>,
     undo: super::segment_undo::UndoWindow,
@@ -854,7 +854,7 @@ impl Player {
             // any prior marker conservative rather than clearing it here.
             if s.get(settings::AUDIO_BUSY_KEY).is_none(){s[settings::AUDIO_BUSY_KEY]=json!(false);}
             if s.get(RUNTIME_SEEK_BUSY).is_none(){s[RUNTIME_SEEK_BUSY]=json!(false);}
-            s["dry_run_active"]=json!(false);s[super::dry_run::WRITE_BUSY]=json!(false);
+            s[super::control_writes::WRITE_BUSY]=json!(false);
         }
         Ok(Self {
             debug: Default::default(),
@@ -1195,7 +1195,7 @@ impl Player {
         self.publish_seek_busy(s);
     }
     pub(super) fn take_seek_write_ticket(&mut self)->Option<AutomaticWriteTicket>{self.seek_write_ticket.take()}
-    pub(super) fn take_control_write_ticket(&mut self)->Option<super::dry_run::WriteTicket>{self.control_write_ticket.take()}
+    pub(super) fn take_control_write_ticket(&mut self)->Option<super::control_writes::WriteTicket>{self.control_write_ticket.take()}
     fn publish_seek_busy(&self,s:&mut Value){
         let write=self.seek_write_pending();
         if s[RUNTIME_SEEK_BUSY].as_bool()!=Some(write){s[RUNTIME_SEEK_BUSY]=json!(write);}
@@ -1256,7 +1256,7 @@ impl Player {
             && s["command_pending"] == false
             && s["ad_skip_pending"] == false
             && s["auto_seek_pending"] == false
-            && s[super::dry_run::WRITE_BUSY] == false
+            && s[super::control_writes::WRITE_BUSY] == false
             && !self.autoplay_pending() && !self.seek_write_pending()
             && self.pending.is_none() && self.pending_video.is_empty()
             && self.mute_sent.is_none()
@@ -1412,7 +1412,7 @@ impl Player {
             let state=self.state.clone();let mut s=state.lock().unwrap();
             self.control_writes.publish(&mut s);
             if s["command_pending"]!=false || s["ad_skip_pending"]!=false
-                || s["auto_seek_pending"]!=false || s[super::dry_run::WRITE_BUSY]!=false
+                || s["auto_seek_pending"]!=false || s[super::control_writes::WRITE_BUSY]!=false
                 || self.pending.is_some() || !self.pending_video.is_empty()
                 || self.unmute_sent.is_some()
                 || self.autoplay_pending() || self.seek_write_pending()
@@ -2283,10 +2283,6 @@ impl Player {
             && r["_command_ticket"] != s["_command_ticket"] {
                 drop(s);self.debug_manual(action,"not_dispatched",Some("stale_request"),None);return None;
             }
-        if super::dry_run::would_send(&mut s,"manual_blocked"){
-            if s["command_pending"]==true{s["command_pending"]=json!(false);s["command_status"]=json!("failed");}
-            return None;
-        }
         let mut failure="state_changed";
         if s["command_pending"] == true
             && s["connection"] == "connected"
@@ -2548,7 +2544,7 @@ impl Player {
             }
         }
         let grace_only=self.grace_after_original();
-        let snoozed=crate::snooze::active(&mut s)||crate::settings::schedule_paused(&s);
+        let snoozed=crate::snooze::active(&mut s);
         let policy_epoch=s["_segment_policy_epoch"].as_u64().unwrap_or(0);
         if self.undo_policy_epoch!=policy_epoch{self.undo.invalidate();self.undo_policy_epoch=policy_epoch;s["undo_segment_available"]=json!(false);if let Some(o)=s.as_object_mut(){o.remove("_undo_segment_target");}}
         if s["connection"] != "connected" {
@@ -2740,7 +2736,6 @@ impl Player {
             // outranks skip retries: a delayed/non-skippable ad must
             // not starve audio control behind skipAd.
             if skip_ready && (a.attempts == 0 || !mute_eligible) {
-                if super::dry_run::would_send(&mut s,"skip_ad"){return None;}
                 a.attempts += 1;
                 a.at = Instant::now();
                 a.skip_sent_at = Some(Instant::now());
@@ -2764,7 +2759,6 @@ impl Player {
                 return None;
             }
             if mute_eligible {
-                if super::dry_run::would_send(&mut s,"mute"){return None;}
                 self.owned = true;
                 // The exception can acquire an owned mute earlier than
                 // ordinary navigation policy. Its restore must not use
@@ -2818,7 +2812,6 @@ impl Player {
             && matches!(s["playback"].as_i64(), Some(-1 | 0 | 2 | 3 | 4 | 5))
             && self.aggressive_attempts < 3
         {
-            if super::dry_run::would_send(&mut s,"mute"){return None;}
             self.aggressive_attempts += 1;
             self.owned = true;
             self.preroll_owned = false;
@@ -2905,7 +2898,6 @@ impl Player {
                 }
             };
         if restore_eligible && !self.audio_suppressed {
-            if super::dry_run::would_send(&mut s,"restore_audio"){return None;}
             if self.restore.is_none() && self.restore_attempts_total < RESTORE_MAX_ATTEMPTS {
                 let since = match mode {
                     "aggressive" => if main { self.main_at } else { self.early_at },
@@ -3123,9 +3115,6 @@ impl Player {
                     && pos < end - 0.3
                     && end <= num(&s["duration"]).unwrap_or(0.) + 0.5
                 {
-                    if super::dry_run::would_send(&mut s,"skip_segment"){
-                        self.refresh_display_title(&id,&mut s);return None;
-                    }
                     self.undo.begin_auto(super::segment_undo::Epoch(self.lookup_generation),&id,start,pos,end,self.offset,super::segment_undo::now_ms());
                     s["undo_segment_available"]=json!(false);if let Some(o)=s.as_object_mut(){o.remove("_undo_segment_target");}
                     self.seek = Some((pos, end, Instant::now()));
@@ -3145,9 +3134,6 @@ impl Player {
         {
             let mode = if autoplay { "ENABLED" } else { "DISABLED" };
             if s["autoplay"] != mode {
-                if super::dry_run::would_send(&mut s,"autoplay"){
-                    self.refresh_display_title(&id,&mut s);return None;
-                }
                 self.manual_deadline = Some(Instant::now() + Duration::from_secs(60));
                 self.reserve_autoplay(&mut s);
                 self.control_write_ticket=Some(self.control_writes.reserve(&mut s));
@@ -3199,75 +3185,37 @@ mod tests {
         p.retry = Instant::now() + Duration::from_secs(300);
         p
     }
-    fn dry_ready(p:&mut Player){
+    fn ready_playback(p:&mut Player){
         p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1,"currentTime":12,"duration":60}));
         p.event("onVolumeChanged",&json!({"volume":42,"muted":false}));
     }
-    fn dry_start(p:&mut Player){assert!(super::super::dry_run::start(&mut p.state.lock().unwrap()).is_ok());}
-    fn dry_action(p:&Player,a:&str)->bool{super::super::dry_run::status(&p.state.lock().unwrap())["events"].as_array().unwrap().iter().any(|r|r["action"]==a&&r["phase"]=="would_send")}
     #[test]
     fn automatic_admission_reason_not_inferred_from_later_status(){
-        let mut p=player();dry_ready(&mut p);p.event("adPlaying",&json!({"adVideoId":"01234567890","adState":1,"isSkipEnabled":true}));
+        let mut p=player();ready_playback(&mut p);p.event("adPlaying",&json!({"adVideoId":"01234567890","adState":1,"isSkipEnabled":true}));
         let (cmd,args)=p.tick().unwrap();assert_eq!(cmd,"skipAd");p.observe_auto_queued(&cmd,args["muted"].as_bool());
         assert_eq!(p.state.lock().unwrap()["observability_summary"]["latest"]["reason"],"ad_skippable");
         p.observe_auto_transport(false,true);assert_eq!(p.state.lock().unwrap()["observability_summary"]["latest"]["phase"],"transport_accepted");
         p.reset();assert!(p.selected_reason.is_none());
-        let mut p=player();dry_ready(&mut p);p.event("adPlaying",&json!({"adVideoId":"01234567890","adState":1,"isSkipEnabled":false}));
+        let mut p=player();ready_playback(&mut p);p.event("adPlaying",&json!({"adVideoId":"01234567890","adState":1,"isSkipEnabled":false}));
         let (cmd,args)=p.tick().unwrap();assert_eq!(cmd,"setVolume");p.observe_auto_queued(&cmd,args["muted"].as_bool());assert_eq!(p.state.lock().unwrap()["observability_summary"]["latest"]["reason"],"advertisement");
-        let mut p=player();dry_ready(&mut p);install_segment_fixture(&mut p,"abcdefghijk");p.lookup_diag_key=p.lookup_key.clone();let (cmd,args)=p.tick().unwrap();assert_eq!(cmd,"seekTo");p.observe_auto_queued(&cmd,args["muted"].as_bool());assert_eq!(p.state.lock().unwrap()["observability_summary"]["latest"]["reason"],"segment_match");
+        let mut p=player();ready_playback(&mut p);install_segment_fixture(&mut p,"abcdefghijk");p.lookup_diag_key=p.lookup_key.clone();let (cmd,args)=p.tick().unwrap();assert_eq!(cmd,"seekTo");p.observe_auto_queued(&cmd,args["muted"].as_bool());assert_eq!(p.state.lock().unwrap()["observability_summary"]["latest"]["reason"],"segment_match");
         let mut p=autoplay_fixture();let (cmd,args)=p.tick().unwrap();p.observe_auto_queued(&cmd,args["muted"].as_bool());assert_eq!(p.state.lock().unwrap()["observability_summary"]["latest"]["reason"],"autoplay_mismatch");
     }
     #[test]
-    fn dry_run_skippable_and_unskippable_ads_do_not_dispatch_or_credit(){
-        let mut p=player();dry_ready(&mut p);dry_start(&mut p);let stats=p.session.public();
-        p.event("adPlaying",&json!({"adVideoId":"01234567890","adState":1,"isSkipEnabled":true}));
-        assert!(p.tick().is_none());assert!(dry_action(&p,"skip_ad"));assert_eq!(p.ad.as_ref().unwrap().attempts,0);assert!(!p.owned);assert!(p.take_control_write_ticket().is_none());assert_eq!(p.state.lock().unwrap()["ad_skip_pending"],false);
-        p.event("onAdStateChange",&json!({"adState":1082}));
-        p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1,"currentTime":13,"duration":60}));
-        p.event("adPlaying",&json!({"adVideoId":"01234567891","adState":1,"isSkipEnabled":false}));
-        assert!(p.tick().is_none());assert!(dry_action(&p,"mute"));assert!(!p.owned);assert!(p.mute_sent.is_none());assert!(p.take_control_write_ticket().is_none());assert_eq!(p.state.lock().unwrap()["muted"],false);
-        p.event("onAdStateChange",&json!({"adState":0}));assert_eq!(p.session.public(),stats);
+    fn removed_schedule_and_dry_run_cannot_gate_live_skip(){
+        for legacy in [json!({"enabled":true,"windows":[{"days":127,"start":60,"end":120}]}),json!({"enabled":true,"windows":[]})] {
+            let mut p=player();ready_playback(&mut p);
+            {let mut s=p.state.lock().unwrap();s["policy_overrides"]["automation_schedule"]=legacy;s["dry_run_active"]=json!(true);}
+            p.event("adPlaying",&json!({"adVideoId":"01234567890","adState":1,"isSkipEnabled":true}));
+            assert_eq!(p.tick().unwrap().0,"skipAd");
+        }
     }
     #[test]
-    fn dry_run_aggressive_starting_does_not_create_audio_ownership(){
-        let mut p=aggressive_tv();p.event("nowPlaying",&json!({"state":-1,"videoId":""}));dry_start(&mut p);
-        assert!(p.tick().is_none());assert!(dry_action(&p,"mute"));assert!(!p.owned);assert_eq!(p.aggressive_attempts,0);assert!(p.mute_sent.is_none());
-        super::super::dry_run::stop(&mut p.state.lock().unwrap());assert_eq!(p.tick().unwrap().1["muted"],true);
-    }
-    #[test]
-    fn dry_run_segment_and_autoplay_no_reservations(){
-        let mut p=player();dry_ready(&mut p);dry_start(&mut p);
-        install_segment_fixture(&mut p,"abcdefghijk");p.lookup_diag_key=p.lookup_key.clone();assert!(p.tick().is_none());assert!(dry_action(&p,"skip_segment"));assert!(p.seek.is_none());assert!(!p.seek_write_pending());assert!(p.take_control_write_ticket().is_none());assert_eq!(p.state.lock().unwrap()["auto_seek_pending"],false);
-        let mut p=autoplay_fixture();dry_start(&mut p);assert!(p.tick().is_none());assert!(dry_action(&p,"autoplay"));assert!(!p.autoplay_pending());assert!(p.manual_deadline.is_none());assert!(p.take_control_write_ticket().is_none());
-        p.reset();assert_eq!(p.state.lock().unwrap()["dry_run_active"],true);assert!(p.tick().is_none());
-    }
-    #[test]
-    fn dry_run_suppressed_segment_and_autoplay_do_not_starve_display_title(){
-        let mut p=player();dry_ready(&mut p);dry_start(&mut p);
-        install_segment_fixture(&mut p,"abcdefghijk");p.lookup_diag_key=p.lookup_key.clone();
-        let title=p.title.test_pending();assert!(title.send(super::super::title_metadata::Reply(json!({"title":"Segment preview"}),3)).is_ok());
-        assert!(p.tick().is_none());assert!(dry_action(&p,"skip_segment"));
-        assert_eq!(p.state.lock().unwrap()["title"],"Segment preview");assert!(!p.seek_write_pending()&&p.take_control_write_ticket().is_none());
-        let mut p=autoplay_fixture();dry_start(&mut p);
-        {let mut s=p.state.lock().unwrap();p.title.invalidate("abcdefghijk",&mut s);}
-        let title=p.title.test_pending();assert!(title.send(super::super::title_metadata::Reply(json!({"title":"Autoplay preview"}),3)).is_ok());
-        assert!(p.tick().is_none());assert!(dry_action(&p,"autoplay"));
-        assert_eq!(p.state.lock().unwrap()["title"],"Autoplay preview");assert!(!p.autoplay_pending()&&p.take_control_write_ticket().is_none());
-    }
-    #[test]
-    fn dry_run_waits_for_old_skip_writer_across_reset(){
-        let mut p=player();dry_ready(&mut p);p.event("adPlaying",&json!({"adVideoId":"01234567890","adState":1,"isSkipEnabled":true}));
-        assert_eq!(p.tick().unwrap().0,"skipAd");let ticket=p.take_control_write_ticket().expect("exact writer reservation");p.reset();dry_ready(&mut p);
-        assert_eq!(super::super::dry_run::start(&mut p.state.lock().unwrap()),Err(super::super::dry_run::StartError::Busy));
-        drop(ticket);p.refresh_statistics();dry_start(&mut p);
-    }
-    #[test]
-    fn dry_run_cannot_start_with_owned_mute_and_early_restore_guard_defense(){
-        let mut p=aggressive_tv();p.state.lock().unwrap()["policy_overrides"]["early_audio_restore"]=json!("1");p.event("nowPlaying",&json!({"state":-1,"videoId":""}));assert_eq!(p.tick().unwrap().1["muted"],true);let ticket=p.take_control_write_ticket().unwrap();drop(ticket);p.event("onVolumeChanged",&json!({"volume":42,"muted":true}));p.refresh_statistics();
-        assert_eq!(super::super::dry_run::start(&mut p.state.lock().unwrap()),Err(super::super::dry_run::StartError::Busy));
-        // Inject an impossible runtime state solely to test defense in depth.
-        {let mut s=p.state.lock().unwrap();s["dry_run_active"]=json!(true);s[super::super::dry_run::PRIVATE]=json!({"started_ms":0,"last_ms":null,"last_action":null,"seq":0,"events":[]});}
-        p.event("nowPlaying",&json!({"state":3,"videoId":"abcdefghijk","currentTime":0,"duration":120}));assert!(p.tick().is_none());assert!(dry_action(&p,"restore_audio"));assert!(p.unmute_sent.is_none());assert!(p.restore.is_none());assert!(p.take_control_write_ticket().is_none());
+    fn control_write_ticket_remains_busy_across_reset(){
+        let mut p=player();ready_playback(&mut p);p.event("adPlaying",&json!({"adVideoId":"01234567890","adState":1,"isSkipEnabled":true}));
+        assert_eq!(p.tick().unwrap().0,"skipAd");let ticket=p.take_control_write_ticket().expect("exact writer reservation");p.reset();ready_playback(&mut p);
+        assert_eq!(p.state.lock().unwrap()[super::super::control_writes::WRITE_BUSY],true);
+        drop(ticket);p.refresh_statistics();assert_eq!(p.state.lock().unwrap()[super::super::control_writes::WRITE_BUSY],false);
     }
     fn whitelist_player(list:Value)->Player {
         let state=Arc::new(Mutex::new(json!({"policy_overrides":{

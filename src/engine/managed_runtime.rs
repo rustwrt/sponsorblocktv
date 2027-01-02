@@ -41,7 +41,7 @@ impl Managed{
   Ok(Some(Self{dir:dir.to_owned(),applied}))
  }
  pub(super) fn status(&self)->Value{json!({"mode":"backend","schema":2,"revision":self.applied.revision().to_string(),"digest":self.applied.digest()})}
- pub(super) fn policy(&self,id:&str)->Result<Value,Error>{let row=rows(&self.applied).iter().find(|r|r["id"]==id).ok_or(Error::Conflict)?;let mut p=snapshot::with_mirrors(&row["policy"]).ok_or(Error::Invalid)?;p["statistics"]=json!(if row["statistics"]==true{"1"}else{"0"});p["automation_schedule"]=row["schedule"].clone();Ok(p)}
+ pub(super) fn policy(&self,id:&str)->Result<Value,Error>{let row=rows(&self.applied).iter().find(|r|r["id"]==id).ok_or(Error::Conflict)?;let mut p=snapshot::with_mirrors(&row["policy"]).ok_or(Error::Invalid)?;p["statistics"]=json!(if row["statistics"]==true{"1"}else{"0"});Ok(p)}
  pub(super) fn initialize_state(&self,state:&mut Value){state[CHANNEL]=self.applied.value()["channel_whitelist"].clone();state[VIDEO]=self.applied.value()["video_whitelist"].clone();state["_runtime_segment_seek_busy"]=json!(false);}
  pub(super) fn apply(&mut self,devices:&[Device],expected:&str,expected_digest:&str,revision:&str,digest:&str)->Result<Value,Error>{
   let valid_rev=|s:&str|s.parse::<u64>().ok().filter(|n|*n>0&&n.to_string()==s).is_some();let valid_hash=|s:&str|s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b));
@@ -62,14 +62,14 @@ impl Managed{
    if s["id"]!=row["id"]||s[CHANNEL]!=self.applied.value()["channel_whitelist"]||s[VIDEO]!=self.applied.value()["video_whitelist"]{return Err(Error::Conflict)}
    let old_p=snapshot::with_mirrors(&old["policy"]).ok_or(Error::Invalid)?;
    let old_stats=if old["statistics"]==true{"1"}else{"0"};
-   if old_p.as_object().unwrap().iter().any(|(k,v)|s["policy_overrides"][k]!=*v)||s["policy_overrides"]["statistics"]!=old_stats||s["policy_overrides"]["automation_schedule"]!=old["schedule"]{return Err(Error::Conflict)}
-   let schedule_changed=old["schedule"]!=row["schedule"];
-   if schedule_changed&&projection::busy(s.as_object().ok_or(Error::Invalid)?){return Err(Error::Busy)}
+   if old_p.as_object().unwrap().iter().any(|(k,v)|s["policy_overrides"][k]!=*v)||s["policy_overrides"]["statistics"]!=old_stats{return Err(Error::Conflict)}
+   // Schema-2 schedule bytes remain authenticated for compatibility only.
+   // They neither alter the live policy nor fence an unrelated active command.
    if lists_changed&&(!matches!(s.get("auto_seek_pending"),None|Some(Value::Null)|Some(Value::Bool(false)))||s["_runtime_segment_seek_busy"].as_bool()!=Some(false)){return Err(Error::Busy)}
    let rev=number(s,"_settings_revision")?;
    let mut stage=projection::stage_projection(s,Some(projection::Desired{behavior:&row["policy"],statistics:row["statistics"]==true,expected_settings_revision:rev}),&snapshot::with_mirrors).map_err(mapped)?;
-   if schedule_changed||lists_changed{
-    if !stage.changed{stage.next["_settings_revision"]=json!(rev.checked_add(1).ok_or(Error::Exhausted)?);}stage.next["policy_overrides"]["automation_schedule"]=row["schedule"].clone();stage.next[CHANNEL]=next.value()["channel_whitelist"].clone();stage.next[VIDEO]=next.value()["video_whitelist"].clone();stage.changed=true;
+   if lists_changed{
+    if !stage.changed{stage.next["_settings_revision"]=json!(rev.checked_add(1).ok_or(Error::Exhausted)?);}stage.next[CHANNEL]=next.value()["channel_whitelist"].clone();stage.next[VIDEO]=next.value()["video_whitelist"].clone();stage.changed=true;
    }
    if stage.segment_changed||lists_changed{number(s,"_segment_policy_epoch")?.checked_add(1).ok_or(Error::Exhausted)?;stage.segment_changed=true;}
    if let Some(o)=stage.next.as_object_mut(){o.remove("_settings_undo");o.remove("_profile_custom_undo");}staged.push(stage);
@@ -94,5 +94,18 @@ impl Managed{
   }
  }
  #[test] fn owner_mode_fail_closed(){let t=temp();let dir=&t.0;assert!(Managed::open(dir,&mut json!({"devices":[]})).unwrap().is_none());file(dir,"management-v2.transaction",b"{}");assert!(matches!(Managed::open(dir,&mut json!({"devices":[]})),Err(Error::Invalid)));fs::remove_file(dir.join("management-v2.transaction")).unwrap();let v=seal(sample());file(dir,FILE,v.to_string().as_bytes());assert!(matches!(Managed::open(dir,&mut config()),Err(Error::Unavailable)));file(dir,"management-v2.json",b"{}");file(dir,MARKER,b"profiles-v1\n");assert!(matches!(Managed::open(dir,&mut config()),Err(Error::Invalid)));assert!(matches!(Managed::open(dir,&mut json!({"devices":[]})),Err(Error::Invalid)));file(dir,MARKER,OWNER);let mut cfg=config();cfg["shared_profiles_schema"]=json!(1);assert!(matches!(Managed::open(dir,&mut cfg),Err(Error::Invalid)));let m=Managed::open(dir,&mut config()).unwrap().unwrap();assert_eq!(m.status()["revision"],"1");}
+ #[test] fn authenticated_legacy_schedule_is_inert_and_schedule_only_cas_is_not_busy(){
+  let t=temp();let dir=&t.0;let mut old=sample();old["devices"][0]["schedule"]=json!({"enabled":true,"windows":[{"days":127,"start":60,"end":120}]});let old=seal(old);
+  file(dir,"management-v2.json",b"{}");file(dir,MARKER,OWNER);file(dir,FILE,old.to_string().as_bytes());
+  let mut m=Managed::open(dir,&mut config()).unwrap().unwrap();let id="2d2c642191b0819b87bf7bf26f3fecfe";
+  let policy=m.policy(id).unwrap();assert!(policy.get("automation_schedule").is_none());
+  let mut state=json!({"id":id,"connection":"connected","_settings_audio_busy":true,"command_pending":true,"ad_active":true,"auto_seek_pending":true,"policy_overrides":policy,"_settings_revision":7,"_segment_policy_epoch":2});
+  m.initialize_state(&mut state);state["_runtime_segment_seek_busy"]=json!(true);
+  let (tx,_rx)=mpsc::sync_channel(1);let devices=[Device{state:Arc::new(Mutex::new(state.clone())),tx,policy:dir.join("never-write.json")}];
+  let mut next=old.clone();next["revision"]=json!("2");next["previous_digest"]=old["digest"].clone();next["devices"][0]["schedule"]=json!({"enabled":false,"windows":[]});let next=seal(next);
+  file(dir,FILE,next.to_string().as_bytes());
+  assert_eq!(m.apply(&devices,"1",old["digest"].as_str().unwrap(),"2",next["digest"].as_str().unwrap()).unwrap()["status"],"applied");
+  assert_eq!(*devices[0].state.lock().unwrap(),state);assert_eq!(m.status()["revision"],"2");
+ }
  #[test] fn cas_whitelist_in_memory_and_no_partial_busy(){let t=temp();let dir=&t.0;let old=seal(sample());file(dir,"management-v2.json",b"{}");file(dir,MARKER,OWNER);file(dir,FILE,old.to_string().as_bytes());let mut m=Managed::open(dir,&mut config()).unwrap().unwrap();let id="2d2c642191b0819b87bf7bf26f3fecfe";let mut state=json!({"id":id,"connection":"disconnected","_settings_audio_busy":false,"auto_seek_pending":false,"policy_overrides":m.policy(id).unwrap(),"lifetime_stats":{"ad_mutes":9},"segments":[{"start":1,"end":2}],"_segment_policy_epoch":0});m.initialize_state(&mut state);let (tx,_rx)=mpsc::sync_channel(1);let d=Device{state:Arc::new(Mutex::new(state)),tx,policy:dir.join("never-write.json")};let devices=[d];let mut next=old.clone();next["revision"]=json!("2");next["previous_digest"]=old["digest"].clone();next["video_whitelist"]=json!(["aaaaaaaaaaa"]);let next=seal(next);file(dir,FILE,next.to_string().as_bytes());let oldh=old["digest"].as_str().unwrap();let newh=next["digest"].as_str().unwrap();assert_eq!(m.apply(&devices,"1",&"0".repeat(64),"2",newh),Err(Error::Conflict));devices[0].state.lock().unwrap()["_runtime_segment_seek_busy"]=json!(true);let before=devices[0].state.lock().unwrap().clone();assert_eq!(m.apply(&devices,"1",oldh,"2",newh),Err(Error::Busy));assert_eq!(*devices[0].state.lock().unwrap(),before);assert_eq!(m.status()["revision"],"1");devices[0].state.lock().unwrap()["_runtime_segment_seek_busy"]=json!(false);let r=m.apply(&devices,"1",oldh,"2",newh).unwrap();assert_eq!(r["status"],"applied");let s=devices[0].state.lock().unwrap();assert_eq!(s[VIDEO],json!(["aaaaaaaaaaa"]));assert_eq!(s["_segment_policy_epoch"],1);assert_eq!(s["segments"],json!([]));assert_eq!(s["lifetime_stats"]["ad_mutes"],9);drop(s);assert!(!dir.join("never-write.json").exists());assert_eq!(m.apply(&devices,"1",oldh,"2",newh).unwrap()["status"],"unchanged");}
 }

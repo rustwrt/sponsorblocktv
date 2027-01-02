@@ -21,7 +21,7 @@ mod segment_undo;
 mod current_channel;
 mod observability;
 mod policy_preview;
-mod dry_run;
+mod control_writes;
 mod title_metadata;
 #[path="../segment_modes.rs"]
 mod segment_modes;
@@ -264,15 +264,10 @@ fn read_shared_policy_sidecar(path:&Path)->Result<Value>{
 }
 #[cfg(test)]
 fn shared_local_policy(cfg:&Value,d:&Value,path:&Path)->Result<Value>{
-    // Once canonical behavior exists, stale legacy copies must not affect
-    // it. The sidecar still owns schedule; never silently discard a bad one.
-    let saved=read_shared_policy_sidecar(path)?;
-    let mut local=json!({});
-    if let Some(schedule)=saved.get("automation_schedule"){
-        if !settings::valid_schedule(schedule){return Err("invalid TV schedule".into())}
-        local["automation_schedule"]=schedule.clone();
-    }
-    resolve_policy(cfg,d,&local)
+    // Canonical behavior wins. Validate the legacy sidecar envelope only;
+    // the removed schedule has no runtime semantics.
+    let _=read_shared_policy_sidecar(path)?;
+    resolve_policy(cfg,d,&json!({}))
 }
 // A missing marker is the older backend's legacy contract. An explicitly
 // present unknown/malformed marker must not silently select that contract.
@@ -297,13 +292,12 @@ fn open_profile_runtime(dir:&Path,cfg:&Value,configured:&[Value])->Result<profil
         let id=md5(screen);
         let path=dir.join(format!("tv-policy-{id}.json"));
         if let Some(row)=known.as_ref().and_then(|r|r.registry.tv(&id)){
-            // Validate independent schedule before any registry reconciliation.
+            // Validate the legacy sidecar envelope before registry reconciliation.
             let _=shared_local_policy(cfg,d,&path)?;
             legacy.push(LegacyTv{id,custom:row.custom().clone(),statistics:row.statistics(),profiles:vec![]});
             continue;
         }
         let saved=read_shared_policy_sidecar(&path)?;
-        if saved.get("automation_schedule").is_some_and(|s|!settings::valid_schedule(s)){return Err("invalid TV schedule".into())}
         let effective=resolve_policy(cfg,d,&saved)?;
         let custom=profile_policy::from_effective(&effective).ok_or("invalid effective policy")?;
         let statistics=effective["statistics"]=="1";
@@ -330,7 +324,7 @@ fn rpc(devices: &[Device], mut req: Value, server: &mut ipc_v1::Server) -> Resul
         server.trial_mutation().map_err(|_| "upgrade preparation in progress")?
     } else { None };
     if req["method"] == "status" {
-        let snapshots=devices.iter().map(|d|{let guard=d.state.lock().unwrap();let mut snapshot=Value::Object(guard.as_object().unwrap().iter().filter(|(k,_)| ![managed_runtime::CHANNEL,managed_runtime::VIDEO,dry_run::PRIVATE,dry_run::WRITE_BUSY,"_runtime_segment_seek_busy","_command_ticket","_undo_segment_target","_segment_policy_epoch","_observability_history"].contains(&k.as_str())).map(|(k,v)|(k.clone(),v.clone())).collect());drop(guard);snooze::sanitize_snapshot(&mut snapshot);current_channel::sanitize_snapshot(&mut snapshot);settings::sanitize_legacy(&mut snapshot);server.add_profile_metadata(&mut snapshot);if snapshot["policy_ready"]==true{snapshot["category_edit_epoch"]=json!(server.category_epoch());}normalize_connection(&mut snapshot);snapshot}).collect::<Vec<_>>();
+        let snapshots=devices.iter().map(|d|{let guard=d.state.lock().unwrap();let mut snapshot=Value::Object(guard.as_object().unwrap().iter().filter(|(k,_)| ![managed_runtime::CHANNEL,managed_runtime::VIDEO,"dry_run_active","_dry_run_session","_dry_run_write_busy",control_writes::WRITE_BUSY,"_runtime_segment_seek_busy","_command_ticket","_undo_segment_target","_segment_policy_epoch","_observability_history"].contains(&k.as_str())).map(|(k,v)|(k.clone(),v.clone())).collect());drop(guard);snooze::sanitize_snapshot(&mut snapshot);current_channel::sanitize_snapshot(&mut snapshot);settings::sanitize_legacy(&mut snapshot);server.add_profile_metadata(&mut snapshot);if snapshot["policy_ready"]==true{snapshot["category_edit_epoch"]=json!(server.category_epoch());}normalize_connection(&mut snapshot);snapshot}).collect::<Vec<_>>();
         let mut result=json!({"resources":server.resource_snapshot()});
         result["devices"]=Value::Array(snapshots);
         if let Some(proof)=server.applied_runtime(){result["runtime_config"]=proof;}
@@ -379,7 +373,6 @@ fn rpc(devices: &[Device], mut req: Value, server: &mut ipc_v1::Server) -> Resul
         {
             return Err("TV unavailable or busy".into());
         }
-        if dry_run::active(&s){return Err("Dry Run is active".into());}
         player::command(&s, &req)?;
         let action=req["action"].clone();
         let ticket=server.next_ticket().ok_or("command sequence exhausted")?;
@@ -630,17 +623,17 @@ mod api_tests {
         assert!(ipc_v1::parse(br#"{"shared_profiles_schema":2,"shared_profiles_schema":1}"#).is_err());
     }
     #[test]
-    fn shared_startup_ignores_obsolete_behavior_but_preserves_valid_schedule()->Result<()>{
+    fn shared_startup_ignores_obsolete_behavior_and_removed_schedule()->Result<()>{
         let name=format!("sbtv-local-policy-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos());
         let path=std::env::temp_dir().join(name);
         let schedule=json!({"enabled":true,"windows":[{"days":127,"start":60,"end":120}]});
         fs::write(&path,json!({"auto_mute_mode":"obsolete","segment_category_modes":"obsolete","tv_profiles":"obsolete","automation_schedule":schedule}).to_string())?;
         let policy=shared_local_policy(&json!({}),&json!({}),&path)?;
-        assert_eq!(policy["automation_schedule"],schedule);
+        assert!(policy.get("automation_schedule").is_none());
         assert_eq!(policy["auto_mute_mode"],"normal");
         assert!(policy.get("tv_profiles").is_none());
         fs::write(&path,json!({"automation_schedule":{"enabled":true,"windows":[]}}).to_string())?;
-        assert!(shared_local_policy(&json!({}),&json!({}),&path).is_err());
+        assert!(shared_local_policy(&json!({}),&json!({}),&path)?.get("automation_schedule").is_none());
         fs::remove_file(path)?;
         Ok(())
     }
@@ -666,16 +659,14 @@ mod api_tests {
         Ok(())
     }
     #[test]
-    fn legacy_dry_run_blocks_control_and_strips_private_log() -> Result<()> {
+    fn legacy_removed_dry_run_state_is_hidden_and_inert() -> Result<()> {
         let (tx, rx) = mpsc::sync_channel(1);
         let state = Arc::new(Mutex::new(json!({"id":"test","connection":"connected","has_next":true,"policy_overrides":{},"dry_run_active":true,"_dry_run_session":{"events":[]},"_dry_run_write_busy":false})));
         let devices = [Device { state, tx, policy: PathBuf::new() }];
         let status=request(&devices,json!({"method":"status"}))?;
-        assert_eq!(status["devices"][0]["dry_run_active"],true);
-        assert!(!status.to_string().contains("_dry_run_session"));
-        assert!(!status.to_string().contains("_dry_run_write_busy"));
-        assert!(request(&devices,json!({"method":"control","action":"next","id":"test"}))?["error"].is_string());
-        assert!(rx.try_recv().is_err());
+        assert!(!status.to_string().contains("dry_run"));
+        assert_eq!(request(&devices,json!({"method":"control","action":"next","id":"test"}))?["accepted"],true);
+        assert_eq!(rx.try_recv().unwrap()["action"],"next");
         Ok(())
     }
     #[test]

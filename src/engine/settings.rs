@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Per-TV profiles, weekly automation quiet-hours, atomic settings/undo.
+//! Per-TV policy projections and atomic settings/undo.
 //! Only explicitly validated policy fields are saved. No scheduled commands.
 use serde_json::{json,Value,Map};
 #[cfg(test)]
@@ -7,7 +7,6 @@ use std::path::Path;
 const PROFILE_KEYS:&[&str]=&["controller_mode","minimum_skip_length","skip_categories","segment_category_modes","auto_play","skip_ads","skip_sponsorblock","auto_mute_mode","early_audio_restore"];
 const MAX_PROFILES:usize=8;
 const PRESETS:[&str;3]=["balanced","aggressive","monitor"];
-const MAX_WINDOWS:usize=16;
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 #[cfg(test)]
 pub(super) enum Error { Invalid, Conflict, Busy, NotFound, PolicySize, ProfileLimit, RevisionExhausted, Storage }
@@ -37,46 +36,11 @@ pub(super) fn valid_profiles(v:&Value)->bool{
         valid_profile_policy(&p["policies"])
     }))
 }
-fn default_schedule()->Value{json!({"enabled":false,"windows":[]})}
-pub(super) fn valid_schedule(v:&Value)->bool{
-    let Some(o)=v.as_object() else{return false};
-    only_keys(o,&["enabled","windows"]) && v["enabled"].is_boolean() &&
-    v["windows"].as_array().is_some_and(|a|a.len()<=MAX_WINDOWS&&
-        (v["enabled"]==false||!a.is_empty())&&a.iter().all(|w|{
-        w.as_object().is_some_and(|o|only_keys(o,&["days","start","end"])) &&
-        w["days"].as_u64().is_some_and(|n|(1..=127).contains(&n)) &&
-        w["start"].as_u64().zip(w["end"].as_u64()).is_some_and(|(s,e)|s<1440&&e<1440&&s!=e)
-    }))
-}
-/// Saved profile and schedule data are optional; malformed schedule pauses
-/// automatic actions until explicitly corrected, but manual control is kept.
-pub(super) fn load_extras(p:&mut Value,saved:&Value){
-    if let Some(v)=saved.get("automation_schedule"){p["automation_schedule"]=if valid_schedule(v){v.clone()}else{json!({"enabled":true,"windows":[]})};}
+/// Legacy sidecars may still contain a removed automation schedule. Ignore it
+/// entirely, including malformed legacy values; never gate playback by time.
+pub(super) fn load_extras(_p:&mut Value,_saved:&Value){
     #[cfg(test)]
-    if let Some(v)=saved.get("tv_profiles"){if valid_profiles(v){p["tv_profiles"]=v.clone();}}
-}
-fn paused_at(schedule:&Value,local:Option<(u8,u16)>)->bool{
-    if schedule.is_null() || schedule["enabled"]==false{return false}
-    if !valid_schedule(schedule){return true}
-    let Some((day,minute))=local.filter(|(d,m)|*d<7&&*m<1440) else{return true};
-    schedule["windows"].as_array().unwrap().iter().any(|w|{
-        let days=w["days"].as_u64().unwrap();
-        let start=w["start"].as_u64().unwrap();let end=w["end"].as_u64().unwrap();
-        let m=u64::from(minute);let today=(days & (1u64<<day))!=0;let yesterday=(days & (1u64<<((day+6)%7)))!=0;
-        if start<end{today&&m>=start&&m<end}else{(today&&m>=start)||(yesterday&&m<end)}
-    })
-}
-pub(super) fn schedule_paused(s:&Value)->bool{
-    let schedule=&s["policy_overrides"]["automation_schedule"];
-    if schedule.is_null()||schedule["enabled"]==false{return false}
-    paused_at(schedule,super::statistics::local_week_minute())
-}
-pub(super) fn schedule_status(s:&Value)->Value{
-    let schedule=&s["policy_overrides"]["automation_schedule"];
-    if schedule.is_null(){return json!({"enabled":false,"valid":true,"paused":false})}
-    let valid=valid_schedule(schedule);
-    let enabled=schedule["enabled"]==true;
-    json!({"enabled":enabled,"valid":valid,"paused":schedule_paused(s)})
+    if let Some(v)=_saved.get("tv_profiles"){if valid_profiles(v){_p["tv_profiles"]=v.clone();}}
 }
 fn revision(s:&Value)->u64{s["_settings_revision"].as_u64().unwrap_or(0)}
 pub(super) fn revision_token(s:&Value,epoch:&str)->String{format!("{epoch}:{}",revision(s))}
@@ -86,8 +50,7 @@ fn busy(s:&Value)->bool {["command_pending","auto_seek_pending","ad_skip_pending
 pub(super) fn state(s:&Value,epoch:&str)->Value{
     let p=&s["policy_overrides"];
     let profiles=if valid_profiles(&p["tv_profiles"]){p["tv_profiles"].clone()}else{json!([])};
-    let schedule=if p["automation_schedule"].is_null(){default_schedule()}else{p["automation_schedule"].clone()};
-    json!({"revision":revision_token(s,epoch),"profiles":profiles,"presets":PRESETS,"schedule":schedule,"schedule_status":schedule_status(s),
+    json!({"revision":revision_token(s,epoch),"profiles":profiles,"presets":PRESETS,
       "undo_available":s["_settings_undo"]["expected"]==*p&&s["_settings_undo"]["previous"].is_object()})
 }
 pub(super) fn public_policy(p:&mut Value){
@@ -102,10 +65,8 @@ pub(super) fn redact_disabled_statistics(s:&mut Value){
     }
 }
 pub(super) fn sanitize_legacy(s:&mut Value){
-    // New real device states advertise the small schedule capability; legacy
-    // fixtures or states without a resolved baseline remain unchanged.
-    if s.get("_settings_baseline").is_some(){s["schedule"]=schedule_status(s);}
-    if let Some(o)=s.as_object_mut(){for k in ["_settings_revision","_settings_undo","_settings_baseline",AUDIO_BUSY_KEY,"_profile_custom_undo"]{o.remove(k);}}
+    // Never publish a removed legacy schedule, even if present in old state.
+    if let Some(o)=s.as_object_mut(){for k in ["_settings_revision","_settings_undo","_settings_baseline",AUDIO_BUSY_KEY,"_profile_custom_undo","schedule","schedule_status"]{o.remove(k);}}
     if let Some(p)=s.get_mut("policy_overrides"){public_policy(p);}
     redact_disabled_statistics(s);
 }
@@ -151,33 +112,6 @@ pub(super) fn set_category_delta(s:&mut Value,path:&Path,epoch:&str,raw:&str)->R
     commit(s,path,next,true)
 }
 
-// Shared profile mode keeps the legacy sidecar only for independent local
-// schedule settings. Do not rewrite effective profile/Custom behavior into
-// it, and never write stats consent or names through this route.
-#[cfg(test)]
-pub(super) fn mutate_shared_schedule(s:&mut Value,path:&Path,epoch:&str,params:&Map<String,Value>)->Result<bool,Error>{
-    if params.get("revision").and_then(Value::as_str)!=Some(revision_token(s,epoch).as_str()){return Err(Error::Conflict)}
-    if !only_keys(params,&["id","revision","action","schedule"])||params["action"]!="schedule"{return Err(Error::Invalid)}
-    if busy(s){return Err(Error::Busy)}
-    let schedule=params.get("schedule").filter(|v|valid_schedule(v)).ok_or(Error::Invalid)?;
-    let current=s["policy_overrides"].get("automation_schedule").cloned().unwrap_or_else(default_schedule);
-    if current==*schedule{return Ok(false)}
-    let rev=revision(s).checked_add(1).ok_or(Error::RevisionExhausted)?;
-    let mut raw=match std::fs::symlink_metadata(path){
-        Ok(meta) if meta.file_type().is_file()&&meta.len()<=4096=>super::ipc_v1::parse(&std::fs::read(path).map_err(|_|Error::Storage)?).map_err(|_|Error::Invalid)?,
-        Ok(_)=>return Err(Error::Storage),
-        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>json!({}),
-        Err(_)=>return Err(Error::Storage),
-    };
-    raw.as_object_mut().ok_or(Error::Invalid)?.insert("automation_schedule".into(),schedule.clone());
-    if serde_json::to_vec(&raw).map_err(|_|Error::Invalid)?.len()>4095{return Err(Error::PolicySize)}
-    super::save(path,&raw).map_err(|_|Error::Storage)?;
-    s["policy_overrides"]["automation_schedule"]=schedule.clone();
-    s["_settings_revision"]=json!(rev);
-    s["_settings_undo"]=Value::Null;
-    Ok(true)
-}
-
 #[cfg(test)]
 pub(super) fn mutate(s:&mut Value,path:&Path,epoch:&str,params:&Map<String,Value>)->Result<bool,Error>{
     if params.get("revision").and_then(Value::as_str)!=Some(revision_token(s,epoch).as_str()){return Err(Error::Conflict)}
@@ -206,18 +140,12 @@ pub(super) fn mutate(s:&mut Value,path:&Path,epoch:&str,params:&Map<String,Value
             for (k,v) in base.as_object().unwrap(){next[k]=v.clone();}
             let mode=next["auto_mute_mode"].as_str().ok_or(Error::Invalid)?.to_owned();
             super::synchronize_audio_policy(&mut next,"auto_mute_mode",&mode);
-            next["automation_schedule"]=default_schedule();
-        }
-        "schedule"=>{
-            if !only_keys(params,&["id","revision","action","schedule"]){return Err(Error::Invalid)}
-            let schedule=params.get("schedule").filter(|v|valid_schedule(v)).ok_or(Error::Invalid)?;
-            next["automation_schedule"]=schedule.clone();
         }
         "preset.apply"=>{
             if !only_keys(params,&["id","revision","action","preset"]){return Err(Error::Invalid)}
             let preset=params.get("preset").and_then(Value::as_str).filter(|v|PRESETS.contains(v)).ok_or(Error::Invalid)?;
             // Presets only change automation intent; retain category choices,
-            // offset, schedule, statistics consent, pairing and saved profiles.
+            // offset, statistics consent, pairing and saved profiles.
             let (controller,mute,skip)=match preset{
                 "balanced"=>("cooperative","normal","1"),
                 "aggressive"=>("cooperative","aggressive","1"),
@@ -280,19 +208,26 @@ mod tests{
         let undo=json!({"id":"tv","revision":revision_token(&s,"epoch"),"action":"undo"});assert_eq!(mutate(&mut s,&p,"epoch",undo.as_object().unwrap()),Ok(true));assert_eq!(s["policy_overrides"]["auto_mute_mode"],"aggressive");
         request["revision"]=json!(revision_token(&s,"epoch"));request["preset"]=json!("balanced");assert_eq!(mutate(&mut s,&p,"epoch",request.as_object().unwrap()),Ok(true));assert_eq!(s["policy_overrides"]["auto_mute_mode"],"normal");assert_eq!(s["policy_overrides"]["skip_sponsorblock"],"1");let _=std::fs::remove_file(p);
     }
-    #[test]fn weekly_windows_half_open_and_overnight(){
-        let sch=json!({"enabled":true,"windows":[{"days":1,"start":1320,"end":120}]});
-        assert!(paused_at(&sch,Some((0,1320))));assert!(!paused_at(&sch,Some((0,1319))));
-        assert!(paused_at(&sch,Some((1,119))));assert!(!paused_at(&sch,Some((1,120))));
-        assert!(!paused_at(&sch,Some((6,1439))));assert!(paused_at(&sch,None));
+    #[test]fn legacy_schedule_never_loads_or_appears_in_public_settings(){
+        for old in [json!({"enabled":true,"windows":[{"days":127,"start":60,"end":120}]}),json!("invalid")] {
+            let mut p=json!({"skip_ads":"1"});
+            load_extras(&mut p,&json!({"automation_schedule":old}));
+            assert!(p.get("automation_schedule").is_none());
+            let mut s=json!({"policy_overrides":{"automation_schedule":old},"schedule":{"paused":true},"schedule_status":{"enabled":true}});
+            let view=state(&s,"epoch");
+            assert!(view.get("schedule").is_none()&&view.get("schedule_status").is_none());
+            sanitize_legacy(&mut s);
+            assert!(s.get("schedule").is_none()&&s.get("schedule_status").is_none());
+            assert!(s["policy_overrides"].get("automation_schedule").is_none());
+        }
     }
-    #[test]fn schedule_invalid_and_dst_repeat_fail_closed(){
-        let sch=json!({"enabled":true,"windows":[{"days":64,"start":60,"end":120}]});
-        assert!(paused_at(&sch,Some((6,90))));assert!(paused_at(&sch,Some((6,90))));
-        assert!(!paused_at(&sch,Some((6,120))));assert!(paused_at(&json!({"enabled":true,"windows":[]}),Some((6,90))));
-        assert!(!valid_schedule(&json!({"enabled":true,"windows":[{"days":128,"start":60,"end":120}]})));
-        assert!(!valid_schedule(&json!({"enabled":true,"windows":[{"days":1,"start":60,"end":60}]})));
-        assert!(!paused_at(&default_schedule(),None));
+    #[test]fn removed_schedule_mutation_rejects_without_write(){
+        let path=std::env::temp_dir().join(format!("sbtv-no-schedule-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut s=json!({"policy_overrides":{"skip_ads":"1"}});
+        let req=json!({"id":"tv","revision":"e:0","action":"schedule","schedule":{"enabled":true,"windows":[{"days":1,"start":60,"end":120}]}});
+        let before=s.clone();
+        assert_eq!(mutate(&mut s,&path,"e",req.as_object().unwrap()),Err(Error::Invalid));
+        assert_eq!(s,before);assert!(!path.exists());
     }
     #[test]fn persisted_policy_byte_boundary_and_revision_overflow_fail_closed(){
         let path=std::env::temp_dir().join(format!("sbtv-settings-limit-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));

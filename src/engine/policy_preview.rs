@@ -28,8 +28,7 @@ pub(super) fn snapshot(s: &Value) -> Value {
         let decision=check(base,"internal_guards");
         return json!({"schema":1,"actions":{"skip_ad":decision.clone(),"mute":decision.clone(),"restore_audio":decision.clone(),"skip_segment":decision.clone(),"autoplay":decision}});
     }
-    let paused=(s.get("_automation_snooze").is_some() && super::snooze::status(s)["active"]==true)
-        || super::settings::schedule_paused(s);
+    let paused=s.get("_automation_snooze").is_some() && super::snooze::status(s)["active"]==true;
     let pending=s["command_pending"]==true;
     let pending_nonnav=pending && !matches!(s["command_action"].as_str(),Some("previous"|"next"|"play_video"));
     let shared=p["controller_mode"]=="cooperative" && number(&s["controller_count"]).is_some_and(|n|n>1.);
@@ -43,7 +42,7 @@ pub(super) fn snapshot(s: &Value) -> Value {
         else if pending_nonnav {Some("manual_pending")} else if shared {Some("shared_controller")}
         else if audio_known && s["muted"]==true {Some("already_muted")} else if !audio_known {Some("audio_unknown")}
         else if s["ad_active"]==false && mode=="normal" {Some("no_ad")} else {None});
-    // Snooze/quiet schedule must NOT suppress previously owned recovery.
+    // Snooze must NOT suppress previously owned recovery.
     let restore=base.or(if pending_nonnav {Some("manual_pending")} else if shared {Some("shared_controller")}
         else if audio_known && s["muted"]==false {Some("not_muted")} else if !audio_known {Some("audio_unknown")} else {None});
     let segment=base.or(if paused {Some("snoozed")} else if p["skip_sponsorblock"]=="0" {Some("disabled")}
@@ -68,6 +67,13 @@ mod tests {
     fn tv()->Value {json!({"connection":"connected","policy_overrides":{"controller_mode":"standard","auto_mute_mode":"aggressive","skip_ads":"1","skip_sponsorblock":"1","auto_play":"1"},
         "ad_active":true,"ad_can_skip":true,"mute_known":true,"muted":false,"volume":60,"position_known":true,"autoplay":"DISABLED","controller_count":1,"command_pending":false,
         "access_token":"private","screen_id":"private","video_id":"private"})}
+    #[test] fn legacy_schedule_does_not_block_preview(){
+        let s=tv();let expected=snapshot(&s);
+        for legacy in [json!({"enabled":true,"windows":[{"days":127,"start":60,"end":120}]}),json!({"enabled":true,"windows":[]})] {
+            let mut old=s.clone();old["policy_overrides"]["automation_schedule"]=legacy;
+            assert_eq!(snapshot(&old),expected);
+        }
+    }
     #[test] fn no_confirmation_or_private_data() {
         let s=tv();let before=s.clone();let p=snapshot(&s);
         assert_eq!(s,before);assert_eq!(p["actions"]["skip_ad"],additional("internal_guards"));

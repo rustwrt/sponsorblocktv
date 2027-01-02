@@ -255,7 +255,7 @@ struct Post {
     // cancellation. Never use a dropped receiver or reset as proof of
     // completed delivery. The ticket's Drop releases the private reservation.
     automatic_ticket: Option<player::AutomaticWriteTicket>,
-    control_ticket:Option<super::dry_run::WriteTicket>,
+    control_ticket:Option<super::control_writes::WriteTicket>,
 }
 fn writer(events: mpsc::SyncSender<Input>) -> Result<mpsc::SyncSender<Post>> {
     let (send, recv) = mpsc::sync_channel::<Post>(1);
@@ -491,7 +491,7 @@ fn session_inner(p:&mut Player,commands:&mpsc::Receiver<Value>,mut s:Session,
     let mut probe = make_writer(tx.clone())?;
     let mut gate = Gate::default();
     let mut dispatch = |s: &mut Session, cmd: &str, args: &Value, kind: Kind,
-                        automatic_ticket:Option<player::AutomaticWriteTicket>,control_ticket:Option<super::dry_run::WriteTicket>| -> Result<()> {
+                        automatic_ticket:Option<player::AutomaticWriteTicket>,control_ticket:Option<super::control_writes::WriteTicket>| -> Result<()> {
         // A stale/missing ticket cannot authorize an autoplay or automatic
         // seek POST. Manual seeks use no automatic reservation. Any
         // preparation/queue failure drops this exact ticket.

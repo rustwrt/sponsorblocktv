@@ -51,6 +51,8 @@ fn lines(v:&Value)->Result<String,Error>{
         let offset=d["offset_ms"].as_i64().filter(|n|(-10000..=10000).contains(n)).ok_or(Error::Offset)?;
         let p=&d["policy"];if !canonical_policy(p){return Err(Error::Policy)}
         let stats=bit(&d["statistics"]).ok_or(Error::Statistics)?;
+        // Legacy field retained ONLY in the schema-2 authenticated wire digest.
+        // Managed runtime never projects it into live policy or automation.
         let s=&d["schedule"];if !exact(s,&["enabled","windows"]){return Err(Error::Schedule)}
         let enabled=bit(&s["enabled"]).ok_or(Error::Schedule)?;
         let windows=s["windows"].as_array().filter(|a|a.len()<=16&&(enabled=="0"||!a.is_empty())).ok_or(Error::Schedule)?;

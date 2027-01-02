@@ -34,7 +34,8 @@ fn exact_identity_and_legacy_selftest(){
         let methods=info["capabilities"].as_array().unwrap();
         assert!(methods.iter().any(|m|m=="runtime.config.status"));
         assert!(methods.iter().any(|m|m=="runtime.config.apply"));
-        for method in ["dry_run.start","dry_run.status","dry_run.stop"] { assert!(methods.iter().any(|m|m==method)); }
+        for method in ["dry_run.start","dry_run.status","dry_run.stop"] { assert!(!methods.iter().any(|m|m==method)); }
+        assert_eq!(info["dry_run_removed"],true);
         assert!(methods.iter().all(|m|m.as_str().is_some_and(|s|!s.starts_with("profiles.")&&!matches!(s,"policy.set"|"settings.mutate"|"handoff.apply"))));
         assert_eq!(info["auto_mute_modes"],json!(["off","normal","aggressive"]));
         assert_eq!(info["debug_events"]["window_seconds"],60);

@@ -6,7 +6,7 @@ pub const CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
 // Release compatibility API, distinct from local IPC envelope v1.
 pub const PROTOCOL_API: u32 = 2;
 pub const ENGINE_METHODS: &[&str] = &[
-    "health", "status", "device.list", "device.show", "policy.get", "policy.preview", "dry_run.start", "dry_run.status", "dry_run.stop",
+    "health", "status", "device.list", "device.show", "policy.get", "policy.preview",
     "policy.set", "debug.events.start", "debug.events.read",
     "debug.events.stop", "playback.control", "command.status", "snooze.set", "channel.source", "observability.get", "settings.get", "settings.mutate",
     "profiles.list", "profiles.get", "profiles.create", "profiles.update", "profiles.delete", "profiles.assign",
@@ -41,6 +41,9 @@ pub fn info(binary: &str, capabilities: &[&str]) -> Value {
         "auto_mute_modes":if engine_side{json!(AUTO_MUTE_MODES)}else{json!([])},
         "early_audio_restore":engine_side,
         "prefetch_video_metadata":engine_side,
+        "automation_schedule_removed":engine_side,
+        "snooze_current_video_removed":engine_side,
+        "dry_run_removed":engine_side,
         "undo_segment":engine_side,
         "debug_events":if engine_side{json!({
             "methods":["debug.events.start","debug.events.read","debug.events.stop"],
@@ -82,6 +85,9 @@ mod prefetch_capability_tests{
         let ctl=super::info("sponsorblocktvctl",&[]);
         assert_eq!(engine["prefetch_video_metadata"],true);assert_eq!(ctl["prefetch_video_metadata"],true);
         assert_eq!(bridge["prefetch_video_metadata"],false);
+        assert_eq!(engine["automation_schedule_removed"],true);assert_eq!(ctl["automation_schedule_removed"],true);assert_eq!(bridge["automation_schedule_removed"],false);
+        assert_eq!(engine["snooze_current_video_removed"],true);assert_eq!(ctl["snooze_current_video_removed"],true);assert_eq!(bridge["snooze_current_video_removed"],false);
+        assert_eq!(engine["dry_run_removed"],true);assert_eq!(ctl["dry_run_removed"],true);assert_eq!(bridge["dry_run_removed"],false);
         assert_eq!(engine["runtime_snapshot_schema"],2);assert_eq!(engine["protocol_api"],2);
     }
 }

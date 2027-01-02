@@ -75,7 +75,6 @@ fn parse(args: &[&str]) -> Result<Command> { Ok(match args {
     ["devices","show",id] => Command::Rpc("device.show", json!({"id":arg_id(id)?})),
     ["policy","get",id] => Command::Rpc("policy.get", json!({"id":arg_id(id)?})),
     ["policy","preview",id] => Command::Rpc("policy.preview", json!({"id":arg_id(id)?})),
-    ["dry-run", verb @ ("start"|"status"|"stop"),id] => Command::Rpc(match *verb{"start"=>"dry_run.start","status"=>"dry_run.status",_=>"dry_run.stop"},json!({"id":arg_id(id)?})),
     ["policy","set",id,key,value] => Command::Rpc("policy.set",json!({"id":arg_id(id)?,"key":key,"value":typed_policy(key,value)?})),
     ["channel-context",id] => Command::Rpc("channel.source",json!({"id":arg_id(id)?})),
     ["profiles", ..] => { let (m,p)=profile_cli::parse_profiles(args).map_err(|e|invalid(e.message()))?; Command::Rpc(m,p) },
@@ -83,9 +82,8 @@ fn parse(args: &[&str]) -> Result<Command> { Ok(match args {
     ["settings", action @ ("undo"|"reset"),id,revision] => Command::Rpc("settings.mutate",json!({"id":arg_id(id)?,"action":action,"revision":arg_id(revision)?})),
     ["settings", action @ ("profile.save"|"profile.apply"|"profile.delete"),id,revision,name] if !name.is_empty()&&name.len()<=64&&!name.chars().any(char::is_control) => Command::Rpc("settings.mutate",json!({"id":arg_id(id)?,"action":action,"revision":arg_id(revision)?,"name":name})),
     ["settings","preset.apply",id,revision,preset @ ("balanced"|"aggressive"|"monitor")] => Command::Rpc("settings.mutate",json!({"id":arg_id(id)?,"action":"preset.apply","revision":arg_id(revision)?,"preset":preset})),
-    ["settings","schedule",id,revision,value] if value.len()<=4096 => Command::Rpc("settings.mutate",json!({"id":arg_id(id)?,"action":"schedule","revision":arg_id(revision)?,"schedule":serde_json::from_str::<Value>(value).map_err(|_|invalid("invalid schedule JSON"))?})),
     ["observability",id]=>Command::Rpc("observability.get",json!({"id":arg_id(id)?})),
-    ["snooze",id,mode] if matches!(*mode,"off"|"15m"|"1h"|"video") => Command::Rpc("snooze.set",json!({"id":arg_id(id)?,"mode":mode})),
+    ["snooze",id,mode] if matches!(*mode,"off"|"15m"|"1h") => Command::Rpc("snooze.set",json!({"id":arg_id(id)?,"mode":mode})),
     ["playback",id,tail @ ..] => return playback(id,tail),
     ["command","status",id,cmd] => Command::Rpc("command.status",json!({"id":arg_id(id)?,"command_id":arg_id(cmd)?})),
     ["debug","events","start",id] => Command::Rpc("debug.events.start",json!({"id":arg_id(id)?})),
@@ -127,7 +125,7 @@ fn call(path:&Path, method:&str, params:Value)->Result<Value>{
     if !rustwrt_cast_core::ipc_peer::same_uid(&s){return Err(fail("PERMISSION_DENIED","Untrusted engine peer"));}
     exchange(s,method,params)
 }
-const HELP:&str="sponsorblocktvctl [--json] [--socket PATH] COMMAND\n  version | core-info | health | status | watch [COUNT]\n  devices list | devices show ID\n  policy get ID | policy preview ID\n  dry-run start|status|stop ID (ephemeral per-TV simulation)\n  runtime config status | runtime config apply EXPECTED_REV EXPECTED_DIGEST REV DIGEST\n  snooze ID off|15m|1h|video\n  settings get ID (read-only effective settings)\n  channel-context ID (local read-only current-video proof)\n  observability ID (local activity/history snapshot)\n  playback ID play|pause|next|previous|back10|forward10|skip_ad|undo_segment\n  playback ID volume N|mute BOOL|seek SECONDS|skip_segment N|dpad KEY\n  playback ID play_video|queue_add|queue_next|queue_remove VIDEO_ID\n  playback ID queue_move VIDEO_ID up|down\n  command status ID COMMAND_ID\n  debug events start|read|stop ID (60s, 256 events, last 32 sanitized; same-UID Unix IPC, no token)\n  connection is exactly connected|disconnected; connection_reason (null|offline|auth_error|network_error), retry_count and retry_in_ms are separate fields\n  scan/pair/config/stats/service and device mutations not supported in API v1.\n  watch polls every 2 seconds; --json requires finite COUNT 1..10.\n  Playback acceptance does not confirm execution; check command status.\n";
+const HELP:&str="sponsorblocktvctl [--json] [--socket PATH] COMMAND\n  version | core-info | health | status | watch [COUNT]\n  devices list | devices show ID\n  policy get ID | policy preview ID\n  runtime config status | runtime config apply EXPECTED_REV EXPECTED_DIGEST REV DIGEST\n  snooze ID off|15m|1h\n  settings get ID (read-only effective settings)\n  channel-context ID (local read-only current-video proof)\n  observability ID (local activity/history snapshot)\n  playback ID play|pause|next|previous|back10|forward10|skip_ad|undo_segment\n  playback ID volume N|mute BOOL|seek SECONDS|skip_segment N|dpad KEY\n  playback ID play_video|queue_add|queue_next|queue_remove VIDEO_ID\n  playback ID queue_move VIDEO_ID up|down\n  command status ID COMMAND_ID\n  debug events start|read|stop ID (60s, 256 events, last 32 sanitized; same-UID Unix IPC, no token)\n  connection is exactly connected|disconnected; connection_reason (null|offline|auth_error|network_error), retry_count and retry_in_ms are separate fields\n  scan/pair/config/stats/service and device mutations not supported in API v1.\n  watch polls every 2 seconds; --json requires finite COUNT 1..10.\n  Playback acceptance does not confirm execution; check command status.\n";
 fn local_success(result:Value)->Value{json!({"v":1,"id":null,"ok":true,"result":result})}
 fn execute(path:&Path,cmd:Command,machine:bool)->Result<Value>{match cmd{
     Command::Help=>Ok(local_success(json!({"help":HELP}))),

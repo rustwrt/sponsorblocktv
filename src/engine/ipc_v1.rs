@@ -423,7 +423,7 @@ impl Server {
             return if old.method==method && old.params==req["params"] {old.response.clone()}
                 else {reply(&id,Err(ApiError::new("CONFLICT","Request id already used",false)))};
         }
-        let mutation=matches!(method,"policy.set"|"playback.control"|"debug.events.start"|"debug.events.stop"|"snooze.set"|"settings.mutate"|"profiles.create"|"profiles.update"|"profiles.delete"|"profiles.assign"|"runtime.config.apply"|"dry_run.start"|"dry_run.stop");
+        let mutation=matches!(method,"policy.set"|"playback.control"|"debug.events.start"|"debug.events.stop"|"snooze.set"|"settings.mutate"|"profiles.create"|"profiles.update"|"profiles.delete"|"profiles.assign"|"runtime.config.apply");
         if method=="playback.control"{self.debug_manual_admission(params,"requested",None);}
         if mutation && self.replay.len()>=MAX_HISTORY {
             if method=="playback.control"{self.debug_manual_admission(params,"rejected",Some("RESOURCE_LIMIT"));}
@@ -498,7 +498,7 @@ impl Server {
             return self.shared_policy_value(devices,device,key,&val);
         }
         #[cfg(test)]
-        if method=="settings.mutate"&&self.profiles_active() && p.get("action").and_then(Value::as_str)!=Some("schedule"){return self.shared_custom_action(devices,device,p)}
+        if method=="settings.mutate"&&self.profiles_active(){return self.shared_custom_action(devices,device,p)}
         let mut found=None;
         for d in devices {
             let s=d.state.lock().map_err(|_|ApiError::internal())?;
@@ -506,12 +506,6 @@ impl Server {
         }
         let (d,mut s)=found.ok_or_else(ApiError::not_found)?;
         if method=="policy.preview"{keys(p,&["id"])?;return Ok(super::policy_preview::snapshot(&s));}
-        if matches!(method,"dry_run.status"|"dry_run.start"|"dry_run.stop"){
-            keys(p,&["id"])?;return match method{
-                "dry_run.status"=>Ok(super::dry_run::status(&s)),"dry_run.stop"=>Ok(super::dry_run::stop(&mut s)),
-                _=>super::dry_run::start(&mut s).map_err(|e|match e{super::dry_run::StartError::Offline=>ApiError::new("OFFLINE","Device not connected",true),super::dry_run::StartError::Busy=>ApiError::new("BUSY","Wait until TV audio is unmuted and no command is pending",true)})
-            };
-        }
         self.observe(&s);
         match method {
             "device.show"=>{keys(p,&["id"])?;Ok(json!({"device":self.snapshot(&s)}))}
@@ -538,23 +532,19 @@ impl Server {
             "settings.get"=>{keys(p,&["id"])?;Ok(self.shared_settings_state(&s))}
             #[cfg(test)]
             "settings.mutate"=>{
-                let changed=if self.profiles_active(){super::settings::mutate_shared_schedule(&mut s,&d.policy,&self.epoch,p)}else{super::settings::mutate(&mut s,&d.policy,&self.epoch,p)}.map_err(ApiError::settings)?;
+                let changed=super::settings::mutate(&mut s,&d.policy,&self.epoch,p).map_err(ApiError::settings)?;
                 Ok(json!({"changed":changed,"settings":self.shared_settings_state(&s),"policies":policies(&s)}))
             }
             "snooze.set"=>{
                 keys(p,&["id","mode"])?;
                 let mode=p.get("mode").and_then(Value::as_str).ok_or_else(ApiError::invalid)?;
-                let state=super::snooze::set(&mut s,mode).map_err(|e|match e{
-                    super::snooze::Error::InvalidMode=>ApiError::invalid(),
-                    super::snooze::Error::VideoUnavailable=>ApiError::new("CONFLICT","Confirmed current video unavailable",false),
-                })?;
+                let state=super::snooze::set(&mut s,mode).map_err(|_|ApiError::invalid())?;
                 Ok(json!({"snooze":state}))
             }
             "playback.control"=>{
                 if !p.contains_key("action")||p.keys().any(|k|!["id","action","value","text"].contains(&k.as_str())){return Err(ApiError::invalid())}
                 let action=p["action"].as_str().filter(|a|safe_id(a,32)).ok_or_else(ApiError::invalid)?;
                 validate_action(action,p)?;
-                if super::dry_run::would_send(&mut s,"manual_blocked"){return Err(ApiError::new("DRY_RUN_ACTIVE","Stop Dry Run before sending a TV command",false));}
                 if s["connection"]!="connected"{return Err(ApiError::new("OFFLINE","Device not connected",true))}
                 if s["policy_overrides"]["controller_mode"]=="passive"{return Err(ApiError::new("PERMISSION_DENIED","Controller is passive",false))}
                 if s["command_pending"]==true{return Err(ApiError::new("BUSY","Device command pending",true))}
@@ -592,7 +582,6 @@ impl Server {
         if let Some(rt)=&self.profiles{if let Some(id)=s["id"].as_str(){if let Ok(sel)=rt.public_selection(&self.epoch,id){out.insert("profile_id".into(),sel["profile_id"].clone());out.insert("profile_revision".into(),sel["revision"].clone());}}}
         out.insert("snooze".into(),super::snooze::status(s));
         out.insert("current_channel_ready".into(),json!(super::current_channel::ready(s)));
-        out.insert("schedule".into(),super::settings::schedule_status(s));
         if let Some(rows)=s["controllers"].as_array(){
             out.insert("controllers".into(),json!(rows.iter().take(32).map(|row|{
                 let name=row["name"].as_str().filter(|n|!n.is_empty()&&n.len()<=128&&!n.chars().any(char::is_control));
@@ -626,7 +615,7 @@ const PUBLIC_SNAPSHOT_FIELDS:&[&str]=&[
     "ad_restore_ms","ad_skip_at","ad_skip_confirm_ms","ad_skip_dispatch_ms","ad_skip_estimated","ad_skip_in",
     "ad_skip_pending","ad_skippable","ad_volume_age_ms","audio_recovery_status","author","auto_mute_confirm_ms","auto_mute_confirm_scope",
     "auto_seek_pending","autoplay","command_action","command_confirm_ms","command_pending","command_status",
-    "config_section","connection","connection_reason","controller_count","debug_capture_offline_supported","dry_run_active","duration",
+    "config_section","connection","connection_reason","controller_count","debug_capture_offline_supported","duration",
     "has_next","has_previous","id","last_reported_name","last_reported_name_source","mute_known","muted","name",
     "observability_summary","playback","policy_ready","position","position_known","quality","queue","queue_complete","reported_name",
     "reported_name_auth_fields","reported_name_availability_fields","reported_name_device_info_fields",
@@ -754,15 +743,18 @@ mod tests {
         assert_eq!(srv.dispatch(&devices,request("c4","channel.source",json!({"id":"dev"})))["error"]["code"],"CONFLICT");assert!(rx.try_recv().is_err());
     }
     #[test]
-    fn dry_run_typed_start_stop_manual_rejection_and_private_status(){
+    fn removed_dry_run_rpc_is_unsupported_and_manual_control_remains_available(){
         let(d,rx)=fixture();let devices=[d];let mut srv=Server::with_epoch("epoch".into());
-        {let mut s=devices[0].state.lock().unwrap();for (k,v) in json!({"mute_known":true,"muted":false,"volume":42,"_settings_audio_busy":false,"_runtime_segment_seek_busy":false,"_dry_run_write_busy":false,"command_pending":false,"ad_active":false,"ad_skip_pending":false,"auto_seek_pending":false}).as_object().unwrap(){s[k]=v.clone();}}
-        let p=json!({"id":"dev"});assert_eq!(srv.dispatch(&devices,request("dry1","dry_run.start",p.clone()))["result"]["active"],true);
-        let before=srv.commands.len();for (i,action) in ["next","pause","play","previous","skip_ad","undo_segment","back10","forward10"].iter().enumerate(){let req=json!({"id":"dev","action":action});assert_eq!(srv.dispatch(&devices,request(&format!("dry-m{i}"),"playback.control",req))["error"]["code"],"DRY_RUN_ACTIVE");}
-        for (i,req) in [json!({"id":"dev","action":"volume","value":80}),json!({"id":"dev","action":"mute","value":1}),json!({"id":"dev","action":"seek","value":20}),json!({"id":"dev","action":"skip_segment","value":0}),json!({"id":"dev","action":"dpad","text":"LEFT"}),json!({"id":"dev","action":"play_video","text":"abcdefghijk"}),json!({"id":"dev","action":"queue_add","text":"abcdefghijk"}),json!({"id":"dev","action":"queue_next","text":"abcdefghijk"}),json!({"id":"dev","action":"queue_remove","text":"abcdefghijk"}),json!({"id":"dev","action":"queue_move","text":"abcdefghijk","value":1})].into_iter().enumerate(){assert_eq!(srv.dispatch(&devices,request(&format!("dry-v{i}"),"playback.control",req))["error"]["code"],"DRY_RUN_ACTIVE");}
-        assert_eq!(srv.commands.len(),before);assert!(rx.try_recv().is_err());let status=srv.dispatch(&devices,request("dry-status","status",json!({})));assert_eq!(status["result"]["devices"][0]["dry_run_active"],true);assert!(!status.to_string().contains("_dry_run_session"));assert!(!status.to_string().contains("_dry_run_write_busy"));
-        let events=srv.dispatch(&devices,request("dry-log","dry_run.status",p.clone()));assert_eq!(events["result"]["events"][0]["action"],"manual_blocked");assert!(!events.to_string().contains("abcdefghijk"));assert_eq!(srv.dispatch(&devices,request("dry-invalid","dry_run.start",json!({"id":"dev","execute":true})))["error"]["code"],"INVALID_ARGUMENT");
-        assert_eq!(srv.dispatch(&devices,request("dry-stop","dry_run.stop",p))["result"]["active"],false);assert_eq!(srv.dispatch(&devices,request("dry-post","playback.control",json!({"id":"dev","action":"next"})))["result"]["accepted"],true);assert_eq!(rx.try_recv().unwrap()["action"],"next");
+        let initial=devices[0].state.lock().unwrap().clone();
+        for (i,method) in ["dry_run.start","dry_run.status","dry_run.stop"].iter().enumerate(){
+            let id=format!("gone{i}");assert_eq!(srv.dispatch(&devices,request(&id,method,json!({"id":"dev"})))["error"]["code"],"UNSUPPORTED");
+        }
+        assert_eq!(*devices[0].state.lock().unwrap(),initial);
+        {let mut s=devices[0].state.lock().unwrap();s["dry_run_active"]=json!(true);s["_dry_run_session"]=json!({"events":[]});}
+        let snap=srv.dispatch(&devices,request("status","status",json!({})));
+        assert!(!snap.to_string().contains("dry_run"));
+        assert_eq!(srv.dispatch(&devices,request("manual","playback.control",json!({"id":"dev","action":"next"})))["result"]["accepted"],true);
+        assert_eq!(rx.try_recv().unwrap()["action"],"next");
     }
     #[test]
     fn policy_preview_has_no_command_state_or_replay_effects(){
@@ -798,7 +790,7 @@ mod tests {
         let req=request("s1","snooze.set",json!({"id":"dev","mode":"15m"}));
         let first=srv.dispatch(&devices,req.clone());assert_eq!(first["result"]["snooze"]["active"],true);assert_eq!(first,srv.dispatch(&devices,req));
         assert!(rx.try_recv().is_err());assert_eq!(devices[0].state.lock().unwrap()["policy_overrides"]["skip_ads"],"1");
-        assert_eq!(srv.dispatch(&devices,request("s2","snooze.set",json!({"id":"dev","mode":"video"})))["error"]["code"],"CONFLICT");
+        assert_eq!(srv.dispatch(&devices,request("s2","snooze.set",json!({"id":"dev","mode":"video"})))["error"]["code"],"INVALID_ARGUMENT");
         let snap=srv.dispatch(&devices,request("s3","status",json!({})));assert_eq!(snap["result"]["devices"][0]["snooze"]["mode"],"15m");assert!(!snap.to_string().contains("_automation_snooze"));
         assert_eq!(srv.dispatch(&devices,request("s4","playback.control",json!({"id":"dev","action":"next"})))["ok"],true);assert_eq!(rx.try_recv().unwrap()["action"],"next");
         assert_eq!(srv.dispatch(&devices,request("s5","snooze.set",json!({"id":"dev","mode":"off"})))["result"]["snooze"]["active"],false);
