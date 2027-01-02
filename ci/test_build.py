@@ -206,7 +206,7 @@ class MatrixTest(unittest.TestCase):
         tag = "stable"
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "artifacts"; root.mkdir()
-            self.make_artifacts(root, source, revision=1)
+            self.make_artifacts(root, source, revision=build_arch.release_config()["revision"] + 1)
             with self.assertRaises(SystemExit):
                 build_arch.aggregate(root, Path(tmp) / "out", source,
                                      release_tag=tag, sequence=1)
