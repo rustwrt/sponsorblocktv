@@ -7609,3 +7609,145 @@ fn controller_mute_matrix_shared_wait_rejects_same_video_new_confirmed_cpn(){
         assert!(!matrix_is_volume(&p.tick(),false),"new known playback instance cannot resume old shared wait");
     }
 }
+
+
+// Baseline characterization only: no change to mute/restore policy,
+// cooldown, diagnostics, networking or runtime source.
+#[cfg(test)]
+fn cooldown_baseline_release(mode:&str,ad:&str)->Player{
+    let mut p=matrix_player("cooperative",mode,1,false);
+    p.event("nowPlaying",&json!({"state":1,"videoId":"abcdefghijk","cpn":"CPNfixture_A0001","currentTime":10,"duration":120}));
+    matrix_ad(&mut p,false,ad);
+    assert!(matrix_is_volume(&p.tick(),true));
+    p.event("onVolumeChanged",&json!({"volume":42,"muted":true}));
+    p.last_mute_at=Some(Instant::now());
+    p.event("onAdStateChange",&json!({"adState":0}));
+    matrix_main(&mut p,1);
+    assert!(matrix_is_volume(&p.tick(),false));
+    p.event("onVolumeChanged",&json!({"volume":42,"muted":false}));
+    assert!(!p.owned);
+    p
+}
+#[test]
+fn cooldown_characterization_completed_release_new_episode_still_throttled(){
+    for mode in ["normal","aggressive"]{
+        let mut p=cooldown_baseline_release(mode,"01234567890");
+        p.event("adPlaying",&json!({"adState":1,"adVideoId":"11234567890","contentVideoId":"abcdefghijk","isSkipEnabled":false}));
+        assert!(!matrix_is_volume(&p.tick(),true),"confirmed release does not reset old 850ms cooldown");
+        assert_eq!(p.state.lock().unwrap()["ad_mute_reason"],"throttle");
+        let blocked=p.state.lock().unwrap()["ad_mute_blocked_count"].clone();
+        assert_eq!(blocked,1);
+        assert!(!matrix_is_volume(&p.tick(),true));
+        assert_eq!(p.state.lock().unwrap()["ad_mute_blocked_count"],blocked,"same reason is not every blocked tick");
+        p.last_mute_at=Some(Instant::now()-Duration::from_millis(850));
+        assert!(matrix_is_volume(&p.tick(),true),"eligible ad now dispatches");
+    }
+    let mut p=cooldown_baseline_release("aggressive","01234567890");
+    p.event("nowPlaying",&json!({"state":3,"videoId":"ABCDEFGHIJK","cpn":"CPNfixture_B0002","currentTime":0,"duration":120}));
+    assert!(!matrix_is_volume(&p.tick(),true),"new accepted Starting inherits 750ms prior mute cooldown");
+    p.last_mute_at=Some(Instant::now()-Duration::from_millis(750));
+    assert!(matrix_is_volume(&p.tick(),true));
+}
+#[test]
+fn cooldown_characterization_stale_older_ad_and_ambiguous_roster(){
+    let mut p=cooldown_baseline_release("aggressive","01234567890");
+    p.last_mute_at=Some(Instant::now()-Duration::from_millis(850));
+    p.event("adPlaying",&json!({"adState":1,"adVideoId":"11234567890","contentVideoId":"abcdefghijk","isSkipEnabled":false}));
+    assert!(matrix_is_volume(&p.tick(),true));p.event("onVolumeChanged",&json!({"volume":42,"muted":true}));
+    p.last_mute_at=Some(Instant::now());
+    p.event("onAdStateChange",&json!({"adState":0}));matrix_main(&mut p,1);
+    assert!(matrix_is_volume(&p.tick(),false));p.event("onVolumeChanged",&json!({"volume":42,"muted":false}));
+    // Delayed older A is indistinguishable from a new ad based solely on
+    // a different ID than the most recently finished B. Baseline may
+    // recognize an ad epoch, but cooldown prevents immediate duplicate.
+    p.event("adPlaying",&json!({"adState":1,"adVideoId":"01234567890","contentVideoId":"abcdefghijk","isSkipEnabled":false}));
+    assert_eq!(p.ad.as_ref().unwrap().id,"01234567890");
+    assert!(!matrix_is_volume(&p.tick(),true));
+    assert_eq!(p.state.lock().unwrap()["ad_mute_reason"],"throttle");
+    let mut p=cooldown_baseline_release("aggressive","01234567890");
+    p.event_from_session("loungeStatus",&json!({"devices":[{"type":"LOUNGE_SCREEN"},{"name":"malformed"}]}),Some("matrix-0"));
+    assert!(!p.recovery_roster_exact);
+    matrix_roster(&mut p,1);assert!(p.recovery_roster_exact);
+    p.event("adPlaying",&json!({"adState":1,"adVideoId":"11234567890","contentVideoId":"abcdefghijk","isSkipEnabled":false}));
+    assert!(!matrix_is_volume(&p.tick(),true),"old cooldown remains even after sole-roster recovery");
+}
+#[test]
+fn cooldown_characterization_dispatch_and_confirmation_metrics_not_same(){
+    let mut p=matrix_player("cooperative","normal",1,false);
+    matrix_main(&mut p,1);matrix_ad(&mut p,false,"01234567890");
+    // Advance virtual time by backdating existing timestamps in this
+    // deterministic fixture: first dispatch at ~300ms after detection.
+    p.ad_started=Some(Instant::now()-Duration::from_millis(300));
+    assert!(matrix_is_volume(&p.tick(),true));
+    let first=p.state.lock().unwrap()["ad_dispatch_ms"].as_u64().unwrap();
+    assert!(first>=300);assert!(p.state.lock().unwrap()["ad_mute_ms"].is_null());
+    // Simulate later retry at ~900ms; no receiver mute ACK yet.
+    p.ad_started=Some(Instant::now()-Duration::from_millis(first+600));
+    p.last_mute_at=Some(Instant::now()-Duration::from_millis(850));
+    assert!(matrix_is_volume(&p.tick(),true));
+    assert_eq!(p.state.lock().unwrap()["ad_dispatch_ms"],first);
+    assert_eq!(p.state.lock().unwrap()["ad_mute_attempts"],2);
+    // Virtual ACK at detection+1600 and last dispatch+700. Keep origin
+    // correlation coherent while advancing virtual time, without sleeps.
+    let now=Instant::now();
+    p.ad_started=Some(now-Duration::from_millis(first+1300));
+    p.mute_sent_ad_started=p.ad_started;
+    p.mute_sent=Some(now-Duration::from_millis(700));
+    p.event("onVolumeChanged",&json!({"volume":42,"muted":true}));
+    let s=p.state.lock().unwrap();
+    let total=s["ad_mute_ms"].as_u64().unwrap();let latest=s["auto_mute_confirm_ms"].as_u64().unwrap();
+    assert!(total>=first+1300&&latest>=700);
+    assert_eq!(s["ad_dispatch_ms"],first);
+    assert!(total.saturating_sub(latest)>=first+599,"latest dispatch relative to detection, not first dispatch");
+    assert!(first<total-latest,"first dispatch precedes latest attempt");
+}
+#[test]
+fn aggressive_ended_characterization_mutes_until_valid_current_or_opt_in_starting(){
+    for early in [false,true]{
+        for preroll in [false,true]{
+            let mut p=matrix_player("cooperative","aggressive",1,false);
+            p.state.lock().unwrap()["policy_overrides"]["early_audio_restore"]=json!(if early{"1"}else{"0"});
+            matrix_main(&mut p,1);assert!(!matrix_is_volume(&p.tick(),true));
+            p.event("nowPlaying",&json!({"state":0,"videoId":"abcdefghijk","currentTime":120,"duration":120}));
+            assert!(matrix_is_volume(&p.tick(),true),"actual Ended eligible immediately");
+            // Delayed pre-mute unmuted sample cannot revoke a just-sent
+            // mute before its acknowledgement.
+            p.event("onVolumeChanged",&json!({"volume":42,"muted":false}));assert!(p.owned);
+            p.event("nowPlaying",&json!({"state":-1,"videoId":""}));
+            assert!(!matrix_is_volume(&p.tick(),true),"no duplicate while original mute unresolved");
+            p.event("onVolumeChanged",&json!({"volume":42,"muted":true}));
+            assert!(p.owned);assert!(!matrix_is_volume(&p.tick(),false));
+            p.event("nowPlaying",&json!({"state":3,"videoId":"ABCDEFGHIJK"}));
+            assert!(!matrix_is_volume(&p.tick(),false),"incomplete Starting cannot restore");
+            if preroll{
+                matrix_ad(&mut p,false,"11234567890");
+                assert!(!matrix_is_volume(&p.tick(),false),"active advertisement holds owned mute");
+                p.event("onAdStateChange",&json!({"adState":0}));
+            }
+            p.event("nowPlaying",&json!({"state":3,"videoId":"ABCDEFGHIJK","currentTime":0,"duration":120}));
+            assert_eq!(matrix_is_volume(&p.tick(),false),early,"only valid opt-in Starting restores");
+            if !early{
+                p.event("nowPlaying",&json!({"state":2,"videoId":"ABCDEFGHIJK","currentTime":1,"duration":120}));
+                assert!(!matrix_is_volume(&p.tick(),false),"Aggressive Paused remains muted");
+                p.event("nowPlaying",&json!({"state":1,"videoId":"ABCDEFGHIJK","currentTime":2,"duration":120}));
+                assert!(matrix_is_volume(&p.tick(),false),"valid Playing restores");
+            }
+            p.event("onVolumeChanged",&json!({"volume":42,"muted":false}));assert!(!p.owned);
+        }
+    }
+}
+#[test]
+fn aggressive_ended_characterization_respects_shared_premuted_and_manual_override(){
+    for (count,muted) in [(2,false),(1,true)]{
+        let mut p=matrix_player("cooperative","aggressive",count,muted);
+        matrix_main(&mut p,1);
+        p.event("nowPlaying",&json!({"state":0,"videoId":"abcdefghijk","currentTime":120,"duration":120}));
+        assert!(!matrix_is_volume(&p.tick(),true));assert!(!p.owned);
+        matrix_main(&mut p,1);assert!(!matrix_is_volume(&p.tick(),false));
+    }
+    let mut p=matrix_player("cooperative","aggressive",1,false);
+    matrix_main(&mut p,1);p.event("nowPlaying",&json!({"state":0,"videoId":"abcdefghijk","currentTime":120,"duration":120}));
+    assert!(matrix_is_volume(&p.tick(),true));p.event("onVolumeChanged",&json!({"volume":42,"muted":true}));
+    p.event("onVolumeChanged",&json!({"volume":39,"muted":true}));assert!(!p.owned);
+    matrix_main(&mut p,1);assert!(!matrix_is_volume(&p.tick(),false),"manual volume ownership revocation remains");
+}
