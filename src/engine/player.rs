@@ -189,27 +189,6 @@ fn cached_queue(s: &Value) -> Option<Vec<&str>> {
     if s["queue_complete"] != true { return None; }
     queue_list(&s["queue"])
 }
-// Adjacent metadata candidates require a unique current ID and complete,
-// validated queue. The separate fallback accepts only a live bound receiver hint.
-fn title_neighbor_safe(s:&Value)->bool{
-    s["connection"]=="connected"&&s["ad_active"]==false&&matches!(s["playback"].as_i64(),Some(1|2))&&
-        s["position_known"]==true&&s["command_pending"]==false&&s["auto_seek_pending"]==false&&s["ad_skip_pending"]==false
-}
-fn title_neighbors(s:&Value)->Vec<&str>{
-    if !title_neighbor_safe(s){return Vec::new();}
-    let current=text(&s["video_id"]);
-    let Some(q)=cached_queue(s)else{return Vec::new();};
-    if !video(current)||q.iter().filter(|id|**id==current).count()!=1{return Vec::new();}
-    let i=q.iter().position(|id|*id==current).unwrap();
-    [(s["has_next"]==true).then(||q.get(i+1).copied()).flatten(),
-        (s["has_previous"]==true).then(||i.checked_sub(1).and_then(|j|q.get(j).copied())).flatten()].into_iter().flatten()
-        .filter(|id|q.iter().filter(|q_id|**q_id==*id).count()==1).collect()
-}
-fn hinted_title_neighbor<'a>(s:&Value,generation:u64,confirmed:Option<u64>,hint:&'a Option<(u64,String,Instant)>)->Option<(&'a str,Instant)>{
-    if s["queue_complete"]==true||!title_neighbor_safe(s)||confirmed!=Some(generation)||!video(text(&s["video_id"])){return None;}
-    let (epoch,id,observed)=hint.as_ref()?;
-    (*epoch==generation&&observed.elapsed()<Duration::from_secs(300)&&video(id)&&s["up_next"]==id.as_str()&&s["video_id"]!=id.as_str()).then_some((id.as_str(),*observed))
-}
 pub fn command(s: &Value, r: &Value) -> Result<(String, Value)> {
     let op = text(&r["action"]);
     let n = r["value"].as_i64().unwrap_or(i64::MIN);
@@ -832,14 +811,6 @@ pub struct Player {
     undo_policy_epoch:u64,
     lookup: Option<mpsc::Receiver<LookupReply>>,
     title:super::title_metadata::Lane,
-    queue_context_diag:super::queue_context_diag::Diagnostics,
-    playlist_context:super::playlist_context::Context,
-    title_confirmed_generation:Option<u64>,
-    title_known_generation:Option<u64>,title_pending_generation:Option<u64>,
-    title_up_next_hint:Option<(u64,String,Instant)>,
-    // A raw hint received after a receiver-reported pending current ID
-    // may cross one generation only if that exact pending ID becomes current.
-    title_pending_hint:Option<(u64,String,String,Instant)>,
     lookup_generation:u64,
     lookup_request_generation:u64,
     lookup_diag_key:String,
@@ -863,7 +834,7 @@ impl Player {
         let whitelists={let s=state.lock().map_err(|_|"invalid whitelist state")?;WhitelistCache::new(&cfg,&s)?};
         let stats=statistics::Store::read(&path).map_err(|_|eprintln!("Unable to read statistics; preserving file")).ok();
         let now = Instant::now();
-        let title=super::title_metadata::Lane::from_config(&cfg);
+        let title=super::title_metadata::Lane::new();
         let journal=super::observability::Journal::default();
         if let Ok(mut s)=state.lock(){
             journal.publish(&mut s);
@@ -947,8 +918,6 @@ impl Player {
             undo_policy_epoch:0,
             lookup: None,
             title,
-            queue_context_diag:Default::default(),playlist_context:Default::default(),
-            title_confirmed_generation:None,title_known_generation:None,title_pending_generation:None,title_up_next_hint:None,title_pending_hint:None,
             lookup_generation:0,
             lookup_request_generation:0,
             lookup_diag_key:String::new(),
@@ -1394,9 +1363,7 @@ impl Player {
         let mut s = self.state.lock().unwrap();
         Self::clear_receiver_name(&mut s);
         super::current_channel::invalidate(&mut s);
-        if self.title.prefetch_enabled(){
-            self.playlist_context.clear();self.title.discard_hint();self.title_confirmed_generation=None;self.title_known_generation=None;self.title_pending_generation=None;self.title_up_next_hint=None;self.title_pending_hint=None;
-        }
+        self.title.invalidate("",&mut s);
         s["connection"] = json!("disconnected");
         s["connection_reason"] = json!(reason);
         if self.journal.connection(false,reason,0){self.journal.publish(&mut s);}
@@ -1415,9 +1382,7 @@ impl Player {
         let mut s = self.state.lock().unwrap();
         Self::clear_receiver_name(&mut s);
         super::current_channel::invalidate(&mut s);
-        if self.title.prefetch_enabled(){
-            self.playlist_context.clear();self.title.discard_hint();self.title_confirmed_generation=None;self.title_known_generation=None;self.title_pending_generation=None;self.title_up_next_hint=None;self.title_pending_hint=None;
-        }
+        self.title.invalidate("",&mut s);
         s["connection"] = json!("disconnected");
         s["connection_reason"] = json!(reason);
         s["retry_count"] = json!(count);
@@ -1507,8 +1472,6 @@ impl Player {
         }
         let mut s = self.state.lock().unwrap();
         self.title.invalidate("",&mut s);
-        self.playlist_context.clear();
-        self.title_confirmed_generation=None;self.title_known_generation=None;self.title_pending_generation=None;self.title_up_next_hint=None;self.title_pending_hint=None;
         Self::clear_receiver_name(&mut s);
         super::current_channel::invalidate(&mut s);
         let reset_action=if s["command_pending"] == true {
@@ -1559,10 +1522,6 @@ impl Player {
         // Refresh private reservation even when statistics/visibility have
         // not changed. An old canceled writer may finish while disconnected.
         self.publish_settings_audio_busy(&mut s);
-        self.title.publish_hint_diagnostics(&mut s);
-        let playlist_ready=self.playlist_context.ready(self.title.generation(),text(&s["video_id"]),&self.pending_video,
-            s["connection"]=="connected"&&s["ad_active"]==false&&matches!(s["playback"].as_i64(),Some(1|2)));
-        self.queue_context_diag.publish(self.title.prefetch_enabled(),playlist_ready,&mut s);
         let visible=s["policy_overrides"]["statistics"]=="1";
         let cal=statistics::Calendar::current();
         let day=self.stats.as_ref().and_then(|v|v.calendar_stamp(cal));
@@ -1605,21 +1564,11 @@ impl Player {
     }
     pub fn event(&mut self, name: &str, d: &Value){self.event_from_session(name,d,None)}
     pub fn event_from_session(&mut self,name:&str,d:&Value,controller:Option<&str>){
-        // Diagnostic only: an initial list-only notification is informative
-        // about field availability, not liveness/current-video proof.
-        if self.title.prefetch_enabled(){self.queue_context_diag.observe(name,d);}
         if !valid_receiver_event(name, d) {
-            if self.title.prefetch_enabled(){self.playlist_context.unproven(name,d);}
             if name=="onVolumeChanged" {self.veto_reconnect_grace();}
             return;
         }
         self.apply_event(name, d,controller);
-        if self.title.prefetch_enabled(){
-            let s=self.state.lock().unwrap();
-            let matched=self.playlist_context.observe(name,d,self.title.generation(),text(&s["video_id"]),
-                &self.pending_video,s["connection"]=="connected",s["ad_active"]==true);
-            if matched{self.queue_context_diag.matched_cpn();}
-        }
         self.confirm(name, d);
     }
     fn apply_event(&mut self, name: &str, d: &Value,controller:Option<&str>) {
@@ -1801,7 +1750,6 @@ impl Player {
             }
             Self::ad_snapshot(&mut s, a);
             s["ad_active"] = json!(true);
-            if self.title.prefetch_enabled(){self.title.cancel_prefetch();self.title_confirmed_generation=None;}
             self.credit_muted_ad(&mut s);
             s["playback"] = json!(1081);
             s["position_known"] = json!(false);
@@ -1839,18 +1787,7 @@ impl Player {
                     s["video_id"] = json!(id);
                     s["title"] = json!("");
                     s["author"] = json!("");
-                    if self.title_up_next_hint.as_ref().is_some_and(|(_,_,at)|at.elapsed()>=Duration::from_secs(300)){self.title.discard_hint();}
-                    let old_generation=self.title.generation();
-                    let pending_hint=self.title_pending_hint.take();
                     self.title.invalidate(id,&mut s);
-                    self.title_confirmed_generation=None;self.title_known_generation=None;self.title_pending_generation=None;self.title_up_next_hint=None;
-                    if self.title.prefetch_enabled(){
-                        if let Some((_epoch,_current,next,observed))=pending_hint.filter(|(epoch,current,next,observed)|
-                            *epoch==old_generation&&current==id&&self.pending_video==id&&video(next)&&next!=id&&
-                            s["up_next"]==next.as_str()&&observed.elapsed()<Duration::from_secs(300)){
-                            self.title_up_next_hint=Some((self.title.generation(),next,observed));
-                        }
-                    }
                     s["segments"] = json!([]);
                     s["position_known"] = json!(false);
                     s["duration"] = json!(0);
@@ -1869,6 +1806,11 @@ impl Player {
                     s["segment_fetch_status"]=Value::Null;s["segment_fetch_ms"]=Value::Null;
                     s["seek_confirm_ms"]=Value::Null;s["ad_skip_confirm_ms"]=Value::Null;s["command_confirm_ms"]=Value::Null;
                     if !self.pending.as_ref().is_some_and(|(r,_,_,_)|matches!(text(&r["action"]),"next"|"previous"|"play_video")){self.command_measure_valid=false;}
+                }
+                // A same-ID receiver frame after reconnect may reinitialize
+                // foreground metadata; volume-only heartbeats cannot.
+                if receiver_evidence(name,d)&&video(id)&&self.ad.is_none()&&s["ad_active"]==false{
+                    self.title.observe_current(id,&mut s);
                 }
                 if let Some(pos) = num(&d["currentTime"]) {
                     // Explicit same-video non-ad receiver report, independent
@@ -1891,15 +1833,6 @@ impl Player {
                 }
                 if code != -99 {
                     s["playback"] = json!(code);
-                    if !matches!(code,1|2)&&self.title.prefetch_enabled(){
-                        self.title.cancel_prefetch();self.title_confirmed_generation=None;
-                    }
-                }
-                // Know the current context from an actual current-video
-                // receiver frame in this connection, even if still buffering.
-                // A stale public video_id after disconnect is not evidence.
-                if self.title.prefetch_enabled()&&video(id)&&s["video_id"]==id&&receiver_evidence(name,d)&&s["connection"]=="connected"{
-                    self.title_known_generation=Some(self.title.generation());
                 }
                 // Current-channel proof must be tied to an explicit, positive
                 // non-ad receiver frame, not title/author or position alone.
@@ -1908,7 +1841,7 @@ impl Player {
                     // A delayed report of the previously playing video
                     // cannot renew either quick-add proof during navigation.
                     super::current_channel::confirm(&mut s);
-                    if self.title.prefetch_enabled(){self.title_confirmed_generation=Some(self.title.generation());self.title.confirm_current_hint(id,&mut s);}
+                    self.title.confirm_current(id,&mut s);
                 }
                 // Only an explicit same-frame main video identity, valid
                 // position and duration can qualify early restore. Never
@@ -2190,45 +2123,7 @@ impl Player {
             }
             "onPlaybackSpeedChanged" => s["speed"] = json!(num(&d["playbackSpeed"]).unwrap_or(1.)),
             "onVideoQualityChanged" => s["quality"] = d["qualityLevel"].clone(),
-            "autoplayUpNext" => {
-                s["up_next"]=json!(id);
-                if self.title.prefetch_enabled(){
-                    let generation=self.title.generation();
-                    // This auxiliary event has no current-media field and
-                    // never proves liveness. Keep only the exact receiver ID
-                    // with a known current/pending context. Later positive
-                    // same-generation main proof and safe state admit work.
-                    let current=text(&s["video_id"]);
-                    let pending=video(&self.pending_video)&&self.pending_video!=current&&self.title_pending_generation==Some(generation);
-                    let context=if pending{self.pending_video.as_str()}else if self.pending_video.is_empty()&&self.title_known_generation==Some(generation){current}else{""};
-                    let valid=d.is_object()&&video(id)&&video(context)&&id!=context&&s["connection"]=="connected";
-                    // Classification strictly follows the unchanged binding
-                    // predicate, without retaining the payload or any ID.
-                    use super::title_metadata::HintReason;
-                    let reason=if valid{HintReason::Bound}else{match d.get("videoId"){
-                        None|Some(Value::Null)=>HintReason::MissingOrEmpty,
-                        Some(Value::String(raw)) if raw.is_empty()=>HintReason::MissingOrEmpty,
-                        Some(Value::String(raw)) if !video(raw)=>HintReason::InvalidId,
-                        Some(Value::String(_)) if s["connection"]!="connected"=>HintReason::Disconnected,
-                        Some(Value::String(_)) if !video(context)=>HintReason::ContextUnbound,
-                        Some(Value::String(_)) => HintReason::SameCurrent,
-                        Some(_)=>HintReason::NonString,
-                    }};
-                    self.title.observe_hint(reason);
-                    if pending{
-                        let same=self.title_pending_hint.as_ref().is_some_and(|(epoch,old_current,old,_)|
-                            *epoch==generation&&old_current==context&&old==id);
-                        if !valid{self.title.discard_hint();}else if !same{self.title.discard_hint_except_completed(context);}
-                        self.title_up_next_hint=None;
-                        self.title_pending_hint=valid.then(||(generation,context.to_owned(),id.to_owned(),Instant::now()));
-                    }else{
-                        let same=self.title_up_next_hint.as_ref().is_some_and(|(epoch,old,_)|*epoch==generation&&old==id);
-                        if !valid{self.title.discard_hint();}else if !same{self.title.discard_hint_except_completed(context);}
-                        self.title_pending_hint=None;
-                        self.title_up_next_hint=valid.then(||(generation,id.to_owned(),Instant::now()));
-                    }
-                }
-            },
+            "autoplayUpNext" => s["up_next"]=json!(id),
             "onAutoplayModeChanged" => s["autoplay"] = d["autoplayMode"].clone(),
             "loungeStatus" => {
                 let roster = serde_json::from_str::<Value>(text(&d["devices"]))
@@ -2279,7 +2174,6 @@ impl Player {
                 // block Aggressive audio indefinitely.
                 if video(id) && s["video_id"] == id {
                     self.pending_video.clear();
-                    self.title_pending_hint=None;self.title_pending_generation=None;
                     self.nav = json!({});
                 } else {
                     if video(id)&&self.pending_video!=id{
@@ -2288,12 +2182,7 @@ impl Player {
                         // only once the new playback frame arrives.
                         super::current_channel::invalidate(&mut s);
                     }
-                    if self.pending_video!=id{self.title_pending_hint=None;}
                     self.pending_video = id.into();
-                    if self.title.prefetch_enabled(){
-                        self.title_pending_generation=(video(id)&&s["connection"]=="connected").then_some(self.title.generation());
-                        self.title_confirmed_generation=None;self.title_up_next_hint=None;self.title.cancel_prefetch();
-                    }
                     self.nav = d.clone();
                 }
                 s["queue_complete"] = json!(false);
@@ -2306,12 +2195,7 @@ impl Player {
             && s["video_id"] != id
         {
             if self.pending_video!=id{super::current_channel::invalidate(&mut s);}
-            if self.pending_video!=id{self.title_pending_hint=None;}
             self.pending_video = id.into();
-            if self.title.prefetch_enabled(){
-                self.title_pending_generation=(s["connection"]=="connected").then_some(self.title.generation());
-                self.title_confirmed_generation=None;self.title_up_next_hint=None;self.title.cancel_prefetch();
-            }
             self.nav = d.clone();
         }
         if let Some(list) = queue_list(&d["videoIds"]) {
@@ -2606,17 +2490,7 @@ impl Player {
         if self.pending_video.is_empty(){
             self.title.tick(id,s,
                 #[cfg(any(test,feature="handoff-runtime"))] self.trial_metadata_group.as_ref());
-            if self.title.prefetch_enabled(){
-                let targets=title_neighbors(s);
-                if let Some((id,observed))=hinted_title_neighbor(s,self.title.generation(),self.title_confirmed_generation,&self.title_up_next_hint){
-                    self.title.prefetch_hint(id,observed,s,
-                        #[cfg(any(test,feature="handoff-runtime"))] self.trial_metadata_group.as_ref());
-                }else if !(s["queue_complete"]!=true&&(!title_neighbor_safe(s)||self.title_confirmed_generation!=Some(self.title.generation()))&&self.title.hold_completed_hint()){
-                    self.title.prefetch_tick(&targets,s,
-                        #[cfg(any(test,feature="handoff-runtime"))] self.trial_metadata_group.as_ref());
-                }
-            }
-        }else if self.title.prefetch_enabled(){self.title.cancel_prefetch();}
+        }
     }
     pub fn select_action(&mut self, urgent_only: bool) -> Option<(String, Value)> {
         use super::observability::Reason;
@@ -2633,10 +2507,6 @@ impl Player {
         let state = self.state.clone();
         let mut s = state.lock().unwrap();
         self.publish_settings_audio_busy(&mut s);
-        if self.title.prefetch_enabled()&&(!self.pending_video.is_empty()||s["connection"]!="connected"||s["ad_active"]!=false||
-            s["command_pending"]!=false||s["auto_seek_pending"]!=false||s["ad_skip_pending"]!=false){
-            self.title.cancel_prefetch();
-        }
         // With grace armed, any conflicting local command, policy change,
         // or known ambiguous roster cancels it without renewing ownership.
         // Before the original deadline existing behavior is unchanged.
@@ -4053,245 +3923,44 @@ mod tests {
         assert_eq!(p.state.lock().unwrap()["command_pending"],true);
         assert!(p.state.lock().unwrap()["command_confirm_ms"].is_null());
     }
-    fn hint_player(enabled:bool)->Player{
-        let mut p=Player::new(Arc::new(Mutex::new(json!({}))),PathBuf::from("/nonexistent/sbtv-hint-test"),json!({"prefetch_video_metadata":enabled}),0.).unwrap();
-        p.reset();p.retry=Instant::now()+Duration::from_secs(300);p
-    }
-    fn hint_target(p:&Player)->Option<String>{
-        hinted_title_neighbor(&p.state.lock().unwrap(),p.title.generation(),p.title_confirmed_generation,&p.title_up_next_hint).map(|(id,_)|id.to_owned())
-    }
     #[test]
-    fn up_next_hint_requires_receiver_video_id_and_positive_current_generation(){
-        let mut p=hint_player(true);
-        p.event("autoplayUpNext",&json!({"videoId":"01234567890"}));assert_eq!(hint_target(&p),None);
-        ready_playback(&mut p);assert_eq!(p.state.lock().unwrap()["queue_complete"],false);
-        p.state.lock().unwrap()["up_next"]=json!("ABCDEFGHIJK");
-        assert_eq!(hint_target(&p),None,"public value alone is not evidence");
-        p.event("autoplayUpNext",&json!({"videoId":"01234567890"}));assert_eq!(hint_target(&p).as_deref(),Some("01234567890"));
-        p.event("autoplayUpNext",&json!({"videoId":"ABCDEFGHIJK"}));assert_eq!(hint_target(&p).as_deref(),Some("ABCDEFGHIJK"));
-        for bad in [json!({"title":"ABCDEFGHIJK"}),json!({"videoId":"bad"}),json!({"videoId":"abcdefghijk"}),json!({"videoId":123}),json!(null)]{
-            p.event("autoplayUpNext",&json!({"videoId":"01234567890"}));assert!(hint_target(&p).is_some());
-            p.event("autoplayUpNext",&bad);assert_eq!(hint_target(&p),None);
-        }
+    fn old_prefetch_flag_and_receiver_next_queue_do_not_fetch_unseen_metadata(){
+        let mut p=Player::new(Arc::new(Mutex::new(json!({}))),PathBuf::from("/nonexistent/sbtv-foreground-cache-test"),json!({"prefetch_video_metadata":true}),0.).unwrap();
+        p.reset();p.retry=Instant::now()+Duration::from_secs(300);ready_playback(&mut p);
         p.event("autoplayUpNext",&json!({"videoId":"01234567890"}));
-        p.title_up_next_hint.as_mut().unwrap().2=Instant::now()-Duration::from_secs(301);
-        assert_eq!(hint_target(&p),None);
-        p.event("autoplayUpNext",&json!({"videoId":"01234567890"}));
-        p.event("nowPlaying",&json!({"videoId":"other123456","state":1,"currentTime":1,"duration":60}));
-        assert_eq!(hint_target(&p),None);p.reset();assert_eq!(hint_target(&p),None);
-    }
-    #[test]
-    fn raw_hint_reason_counters_are_mutually_exclusive_and_do_not_expose_payload(){
-        let mut p=hint_player(true);
-        // Valid syntax but disconnected.
-        p.event("autoplayUpNext",&json!({"videoId":"01234567890"}));
-        // A volume heartbeat alone isn't current-video context.
-        p.event("onVolumeChanged",&json!({"volume":42,"muted":false}));
-        p.event("autoplayUpNext",&json!({"videoId":"01234567890"}));
-        ready_playback(&mut p);
-        for raw in [json!({}),json!({"videoId":null}),json!({"videoId":""})]{
-            p.event("autoplayUpNext",&raw);
-        }
-        for raw in [json!({"videoId":12}),json!({"videoId":{"private":"SECRET"}})]{
-            p.event("autoplayUpNext",&raw);
-        }
-        for raw in [json!({"videoId":"short"}),json!({"videoId":"!2345678901"})]{
-            p.event("autoplayUpNext",&raw);
-        }
-        p.event("autoplayUpNext",&json!({"videoId":"abcdefghijk"}));
-        p.event("autoplayUpNext",&json!({"videoId":"01234567890"}));
-        assert_eq!(hint_target(&p).as_deref(),Some("01234567890"));
+        p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1,"currentTime":12,"duration":60,"videoIds":["ABCDEFGHIJK","abcdefghijk","01234567890"]}));
+        let tx=p.title.test_pending();
+        tx.send(super::super::title_metadata::Reply(json!({"title":"Current"}),4)).unwrap_or_else(|_|panic!("foreground fixture"));
+        {let state=p.state.clone();let mut s=state.lock().unwrap();p.refresh_display_title("abcdefghijk",&mut s);assert_eq!(s["title"],"Current");}
         p.refresh_statistics();
-        let s=p.state.lock().unwrap();
-        let diag=&s["title_prefetch_diagnostics"];
-        assert_eq!(diag,&json!({"seen":11,"bound":1,"dispatched":0,"completed":0,"promoted":0,"cancelled":0,
-            "raw_missing_or_empty":3,"raw_non_string":2,"raw_invalid_id":2,"same_current":1,"disconnected":1,"context_unbound":1}));
-        assert!(!diag.to_string().contains("SECRET")&&!diag.to_string().contains("01234567890"));
-        drop(s);
-        let mut p=hint_player(false);ready_playback(&mut p);
-        p.event("autoplayUpNext",&json!({"videoId":"01234567890"}));p.refresh_statistics();
-        assert!(p.state.lock().unwrap().get("title_prefetch_diagnostics").is_none());
-    }
-    #[test]
-    fn early_raw_hint_on_known_buffering_current_rechecks_only_after_positive_proof(){
-        let mut p=hint_player(true);
-        p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":3,"currentTime":0,"duration":60}));
-        p.event("autoplayUpNext",&json!({"videoId":"01234567890"}));
-        assert!(p.title_up_next_hint.is_some());assert_eq!(hint_target(&p),None);
-        p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":3,"currentTime":0,"duration":60}));
-        assert_eq!(hint_target(&p),None);
+        {let s=p.state.lock().unwrap();assert_eq!(s["up_next"],"01234567890");assert_eq!(s["queue_complete"],true);assert!(s.get("title_prefetch_diagnostics").is_none());assert!(s.get("title_queue_context_diagnostics").is_none());}
+        assert!(!p.title.busy(),"no speculative job on legacy flag or actual queue");
+        p.event("nowPlaying",&json!({"videoId":"01234567890","state":1,"currentTime":1,"duration":60}));
+        assert_eq!(p.state.lock().unwrap()["title"],"","unseen Next requires foreground");
+        let tx=p.title.test_pending();tx.send(super::super::title_metadata::Reply(json!({"title":"Next"}),5)).unwrap_or_else(|_|panic!("foreground fixture"));
+        {let state=p.state.clone();let mut s=state.lock().unwrap();p.refresh_display_title("01234567890",&mut s);assert_eq!(s["title"],"Next");}
         p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1,"currentTime":1,"duration":60}));
-        assert_eq!(hint_target(&p).as_deref(),Some("01234567890"));
-        let tx=p.title.test_pending();tx.send(super::super::title_metadata::Reply(json!({"title":"Current"}),1)).unwrap_or_else(|_|panic!("title fixture"));
-        {let state=p.state.clone();let mut s=state.lock().unwrap();p.refresh_display_title("abcdefghijk",&mut s);}
-        assert_eq!(p.title.test_candidate().as_deref(),Some("01234567890"));
-        let tx=p.title.test_prefetch_pending("01234567890");
-        tx.send(super::super::title_metadata::Reply(json!({"title":"Next"}),1)).unwrap_or_else(|_|panic!("hint fixture"));
-        {let state=p.state.clone();let mut s=state.lock().unwrap();p.refresh_display_title("abcdefghijk",&mut s);}
-        p.event("nowPlaying",&json!({"videoId":"01234567890","state":1,"currentTime":1,"duration":60}));
-        assert_eq!(p.state.lock().unwrap()["title"],"Next");
-        assert!(p.state.lock().unwrap()["title_fetch_ms"].is_null());
+        assert_eq!(p.state.lock().unwrap()["title"],"Current");
+        p.disconnect("network_error");assert_eq!(p.state.lock().unwrap()["title"],"");
     }
     #[test]
-    fn pending_raw_hint_crosses_only_exact_pending_id_one_generation(){
-        let mut p=hint_player(true);ready_playback(&mut p);
-        p.event("playlistModified",&json!({"videoId":"01234567890"}));
-        p.event("autoplayUpNext",&json!({"videoId":"ABCDEFGHIJK"}));
-        assert!(p.title_pending_hint.is_some());assert_eq!(hint_target(&p),None);
-        p.event("nowPlaying",&json!({"videoId":"01234567890","state":3,"currentTime":0,"duration":60}));
-        assert_eq!(hint_target(&p),None);
-        p.event("nowPlaying",&json!({"videoId":"01234567890","state":1,"currentTime":1,"duration":60}));
-        assert_eq!(hint_target(&p).as_deref(),Some("ABCDEFGHIJK"));
-        let mut p=hint_player(true);ready_playback(&mut p);
-        p.event("playlistModified",&json!({"videoId":"01234567890"}));
-        p.event("autoplayUpNext",&json!({"videoId":"ABCDEFGHIJK"}));
-        p.event("playlistModified",&json!({"videoId":"ZYXWVUTSRQP"}));
-        p.event("nowPlaying",&json!({"videoId":"01234567890","state":1,"currentTime":1,"duration":60}));
-        assert_eq!(hint_target(&p),None);
-        p.event("autoplayUpNext",&json!({"videoId":"ABCDEFGHIJK"}));p.disconnect("network_error");
-        p.event("onVolumeChanged",&json!({"volume":42,"muted":false})); // heartbeat alone is not current context
-        p.event("autoplayUpNext",&json!({"videoId":"ZYXWVUTSRQP"}));assert!(p.title_up_next_hint.is_none());
-        p.event("nowPlaying",&json!({"videoId":"01234567890","state":1,"currentTime":1,"duration":60}));
-        assert_eq!(hint_target(&p),None);
-        p.event("autoplayUpNext",&json!({"videoId":"ABCDEFGHIJK"}));p.reset();
-        ready_playback(&mut p);assert_eq!(hint_target(&p),None);
-    }
-    #[test]
-    fn early_raw_hint_unsafe_command_state_does_not_admit_until_safe(){
-        let mut p=hint_player(true);ready_playback(&mut p);
-        p.state.lock().unwrap()["command_pending"]=json!(true);
-        p.event("autoplayUpNext",&json!({"videoId":"01234567890"}));assert_eq!(hint_target(&p),None);
-        p.state.lock().unwrap()["command_pending"]=json!(false);
-        assert_eq!(hint_target(&p).as_deref(),Some("01234567890"));
-        p.event("autoplayUpNext",&json!({"videoId":""}));assert_eq!(hint_target(&p),None);
-    }
-    #[test]
-    fn incomplete_queue_hint_reaches_lane_and_changed_hint_cannot_paint_wrong_video(){
-        let mut p=hint_player(true);ready_playback(&mut p);
+    fn volume_only_reconnect_does_not_fetch_stale_public_title(){
+        let mut p=player();ready_playback(&mut p);
         let tx=p.title.test_pending();
-        tx.send(super::super::title_metadata::Reply(json!({"title":"Current"}),1)).unwrap_or_else(|_|panic!("current fixture"));
-        {let state=p.state.clone();let mut s=state.lock().unwrap();p.refresh_display_title("abcdefghijk",&mut s);}
-        p.event("autoplayUpNext",&json!({"videoId":"01234567890"}));
-        {let state=p.state.clone();let mut s=state.lock().unwrap();p.refresh_display_title("abcdefghijk",&mut s);}
-        assert_eq!(p.title.test_candidate().as_deref(),Some("01234567890"));
-        let tx=p.title.test_prefetch_pending("01234567890");
-        tx.send(super::super::title_metadata::Reply(json!({"title":"Obsolete"}),1)).unwrap_or_else(|_|panic!("hint fixture"));
-        {let state=p.state.clone();let mut s=state.lock().unwrap();p.refresh_display_title("abcdefghijk",&mut s);assert_eq!(s["title"],"Current");}
-        p.event("autoplayUpNext",&json!({"videoId":"ABCDEFGHIJK"}));
-        p.event("nowPlaying",&json!({"videoId":"01234567890","state":1,"currentTime":1,"duration":60}));
-        assert_eq!(p.state.lock().unwrap()["title"],"","changed hint result must not warm a later old ID");
-    }
-    fn warm_hint_fixture()->Player{
-        let mut p=hint_player(true);ready_playback(&mut p);
-        let tx=p.title.test_pending();
-        tx.send(super::super::title_metadata::Reply(json!({"title":"Current"}),1)).unwrap_or_else(|_|panic!("title fixture"));
-        {let state=p.state.clone();let mut s=state.lock().unwrap();p.refresh_display_title("abcdefghijk",&mut s);}
-        p.event("autoplayUpNext",&json!({"videoId":"01234567890"}));
-        {let state=p.state.clone();let mut s=state.lock().unwrap();p.refresh_display_title("abcdefghijk",&mut s);}
-        let tx=p.title.test_prefetch_pending("01234567890");
-        tx.send(super::super::title_metadata::Reply(json!({"title":"Next","author_name":"Next Author"}),1)).unwrap_or_else(|_|panic!("hint fixture"));
-        {let state=p.state.clone();let mut s=state.lock().unwrap();p.refresh_display_title("abcdefghijk",&mut s);assert_eq!(s["title"],"Current");}
-        p
-    }
-    #[test]
-    fn hinted_cache_waits_for_positive_exact_next_through_pending_buffer_and_ad(){
-        for interrupt in ["direct","pending","buffer","ad"]{
-            let mut p=warm_hint_fixture();
-            if interrupt=="pending"{
-                p.event("playlistModified",&json!({"videoId":"01234567890"}));
-                assert_eq!(p.state.lock().unwrap()["title"],"Current");
-                assert_eq!(hint_target(&p),None);
-            }
-            if interrupt=="ad"{
-                p.event("adPlaying",&json!({"adVideoId":"ABCDEFGHIJK","adState":1,"isSkipEnabled":false}));
-                assert_eq!(p.state.lock().unwrap()["title"],"Current");
-                p.event("onAdStateChange",&json!({"adState":0}));
-            }
-            if interrupt!="direct"{
-                // Optional display ticks before and after the transition are
-                // allowed but may not consume a hint without main evidence.
-                {let state=p.state.clone();let mut s=state.lock().unwrap();p.refresh_display_title("abcdefghijk",&mut s);}
-                p.event("nowPlaying",&json!({"videoId":"01234567890","state":3,"currentTime":0,"duration":60}));
-                {let state=p.state.clone();let mut s=state.lock().unwrap();p.refresh_display_title("01234567890",&mut s);assert_eq!(s["title"],"","{interrupt} must not paint before main proof");}
-            }
-            p.event("nowPlaying",&json!({"videoId":"01234567890","state":1,"currentTime":1,"duration":60}));
-            let s=p.state.lock().unwrap();
-            assert_eq!(s["title"],"Next","{interrupt}");assert_eq!(s["author"],"Next Author");assert!(s["title_fetch_ms"].is_null());assert!(s["title_queue_ms"].is_null());
+        tx.send(super::super::title_metadata::Reply(json!({"title":"Old"}),4)).unwrap_or_else(|_|panic!("foreground fixture"));
+        {let state=p.state.clone();let mut s=state.lock().unwrap();p.refresh_display_title("abcdefghijk",&mut s);assert_eq!(s["title"],"Old");}
+        p.disconnect("network_error");
+        p.event("onVolumeChanged",&json!({"volume":42,"muted":false}));
+        {let state=p.state.clone();let mut s=state.lock().unwrap();
+            assert_eq!(s["connection"],"connected");assert_eq!(s["video_id"],"abcdefghijk");
+            p.refresh_display_title("abcdefghijk",&mut s);
+            assert_eq!(s["title"],"");assert!(s["title_fetch_status"].is_null());
         }
-    }
-    #[test]
-    fn new_valid_hint_for_partial_or_pending_b_preserves_completed_b_then_admits_c(){
-        for pending in [false,true]{
-            let mut p=warm_hint_fixture();
-            if pending{p.event("playlistModified",&json!({"videoId":"01234567890"}));}
-            else{p.event("nowPlaying",&json!({"videoId":"01234567890","state":3,"currentTime":0,"duration":60}));}
-            p.event("autoplayUpNext",&json!({"videoId":"ABCDEFGHIJK"}));assert_eq!(hint_target(&p),None);
-            if pending{p.event("nowPlaying",&json!({"videoId":"01234567890","state":3,"currentTime":0,"duration":60}));}
-            assert_eq!(p.state.lock().unwrap()["title"],"");
-            p.event("nowPlaying",&json!({"videoId":"01234567890","state":1,"currentTime":1,"duration":60}));
-            assert_eq!(p.state.lock().unwrap()["title"],"Next");assert!(p.state.lock().unwrap()["title_fetch_ms"].is_null());
-            assert_eq!(hint_target(&p).as_deref(),Some("ABCDEFGHIJK"));
-            {let state=p.state.clone();let mut s=state.lock().unwrap();p.refresh_display_title("01234567890",&mut s);}
-            assert_eq!(p.title.test_candidate().as_deref(),Some("ABCDEFGHIJK"));
-        }
-        let mut p=warm_hint_fixture();
-        p.event("nowPlaying",&json!({"videoId":"01234567890","state":3,"currentTime":0,"duration":60}));
-        p.event("autoplayUpNext",&json!({"videoId":"ABCDEFGHIJK"}));
-        p.event("autoplayUpNext",&json!({"videoId":""}));
-        p.event("nowPlaying",&json!({"videoId":"01234567890","state":1,"currentTime":1,"duration":60}));
-        assert_eq!(p.state.lock().unwrap()["title"],"");assert_eq!(hint_target(&p),None);
-    }
-    #[test]
-    fn hinted_cache_explicit_withdrawal_and_different_next_do_not_reuse(){
-        let mut p=warm_hint_fixture();p.event("autoplayUpNext",&json!({"videoId":""}));
-        p.event("nowPlaying",&json!({"videoId":"01234567890","state":1,"currentTime":1,"duration":60}));
-        assert_eq!(p.state.lock().unwrap()["title"],"");
-        let mut p=warm_hint_fixture();
-        p.event("nowPlaying",&json!({"videoId":"01234567890","state":3,"currentTime":0,"duration":60}));
-        assert_eq!(p.state.lock().unwrap()["title"],"");
-        p.event("autoplayUpNext",&json!({"videoId":""}));
-        p.event("nowPlaying",&json!({"videoId":"01234567890","state":1,"currentTime":1,"duration":60}));
-        assert_eq!(p.state.lock().unwrap()["title"],"","withdrawal during partial transition revokes provisional cache");
-        let mut p=warm_hint_fixture();
-        p.event("nowPlaying",&json!({"videoId":"ABCDEFGHIJK","state":1,"currentTime":1,"duration":60}));
-        assert_eq!(p.state.lock().unwrap()["title"],"");
-        p.event("nowPlaying",&json!({"videoId":"01234567890","state":1,"currentTime":1,"duration":60}));
-        assert_eq!(p.state.lock().unwrap()["title"],"");
-    }
-    #[test]
-    fn up_next_hint_off_and_complete_queue_do_not_change_original_behavior(){
-        let mut p=hint_player(false);ready_playback(&mut p);
-        p.event("autoplayUpNext",&json!({"videoId":"01234567890"}));
-        assert_eq!(p.state.lock().unwrap()["up_next"],"01234567890");
-        assert!(p.title_up_next_hint.is_none()&&p.title_confirmed_generation.is_none());
-        assert_eq!(hint_target(&p),None);
-        let mut p=hint_player(true);ready_playback(&mut p);
-        p.event("autoplayUpNext",&json!({"videoId":"01234567890"}));
-        p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1,"currentTime":12,"duration":60,
-            "videoIds":["01234567890","abcdefghijk","ABCDEFGHIJK"]}));
-        assert_eq!(hint_target(&p),None);
-        assert_eq!(title_neighbors(&p.state.lock().unwrap()),vec!["ABCDEFGHIJK","01234567890"]);
-    }
-    #[test]
-    fn title_prefetch_neighbors_need_complete_unique_confirmed_queue(){
-        let mut s=json!({"connection":"connected","ad_active":false,"playback":1,"position_known":true,
-            "command_pending":false,"auto_seek_pending":false,"ad_skip_pending":false,"queue_complete":true,
-            "has_next":true,"has_previous":true,"video_id":"abcdefghijk","queue":["01234567890","abcdefghijk","ABCDEFGHIJK"]});
-        assert_eq!(title_neighbors(&s),vec!["ABCDEFGHIJK","01234567890"]);
-        s["queue_complete"]=json!(false);s["up_next"]=json!("ABCDEFGHIJK");s["has_next"]=json!(true);
-        assert!(title_neighbors(&s).is_empty());s["queue_complete"]=json!(true);
-        s["queue"]=json!(["01234567890","abcdefghijk","abcdefghijk","ABCDEFGHIJK"]);
-        assert!(title_neighbors(&s).is_empty());
-        s["queue"]=json!(["01234567890","abcdefghijk","ABCDEFGHIJK","ABCDEFGHIJK"]);
-        assert_eq!(title_neighbors(&s),vec!["01234567890"]);
-        s["queue"]=json!(["01234567890","abcdefghijk","bad"]);
-        assert!(title_neighbors(&s).is_empty());
-        s["queue"]=json!(["01234567890","abcdefghijk","ABCDEFGHIJK"]);
-        for (key,value) in [("connection",json!("disconnected")),("ad_active",json!(true)),("playback",json!(0)),
-            ("position_known",json!(false)),("command_pending",json!(true)),("auto_seek_pending",json!(true)),
-            ("ad_skip_pending",json!(true))]{
-            let old=s[key].clone();s[key]=value;assert!(title_neighbors(&s).is_empty(),"{key}");s[key]=old;
-        }
+        assert!(!p.title.busy());
+        p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1,"currentTime":12,"duration":60}));
+        assert_eq!(p.state.lock().unwrap()["title_fetch_status"],"queued");
+        let tx=p.title.test_pending();tx.send(super::super::title_metadata::Reply(json!({"title":"New"}),4)).unwrap_or_else(|_|panic!("foreground fixture"));
+        {let state=p.state.clone();let mut s=state.lock().unwrap();p.refresh_display_title("abcdefghijk",&mut s);assert_eq!(s["title"],"New");}
     }
     #[test]
     fn segment_result_is_usable_before_optional_metadata_and_survives_its_failure() {

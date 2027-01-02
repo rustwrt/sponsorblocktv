@@ -23,8 +23,6 @@ mod observability;
 mod policy_preview;
 mod control_writes;
 mod title_metadata;
-mod queue_context_diag;
-mod playlist_context;
 #[path="../segment_modes.rs"]
 mod segment_modes;
 mod settings;
@@ -326,7 +324,7 @@ fn rpc(devices: &[Device], mut req: Value, server: &mut ipc_v1::Server) -> Resul
         server.trial_mutation().map_err(|_| "upgrade preparation in progress")?
     } else { None };
     if req["method"] == "status" {
-        let snapshots=devices.iter().map(|d|{let guard=d.state.lock().unwrap();let mut snapshot=Value::Object(guard.as_object().unwrap().iter().filter(|(k,_)| ![managed_runtime::CHANNEL,managed_runtime::VIDEO,"dry_run_active","_dry_run_session","_dry_run_write_busy",control_writes::WRITE_BUSY,"_runtime_segment_seek_busy","_command_ticket","_undo_segment_target","_segment_policy_epoch","_observability_history"].contains(&k.as_str())).map(|(k,v)|(k.clone(),v.clone())).collect());drop(guard);snooze::sanitize_snapshot(&mut snapshot);current_channel::sanitize_snapshot(&mut snapshot);settings::sanitize_legacy(&mut snapshot);server.add_profile_metadata(&mut snapshot);if snapshot["policy_ready"]==true{snapshot["category_edit_epoch"]=json!(server.category_epoch());}normalize_connection(&mut snapshot);snapshot}).collect::<Vec<_>>();
+        let snapshots=devices.iter().map(|d|{let guard=d.state.lock().unwrap();let mut snapshot=Value::Object(guard.as_object().unwrap().iter().filter(|(k,_)| ![managed_runtime::CHANNEL,managed_runtime::VIDEO,"dry_run_active","_dry_run_session","_dry_run_write_busy","title_prefetch_diagnostics","title_queue_context_diagnostics",control_writes::WRITE_BUSY,"_runtime_segment_seek_busy","_command_ticket","_undo_segment_target","_segment_policy_epoch","_observability_history"].contains(&k.as_str())).map(|(k,v)|(k.clone(),v.clone())).collect());drop(guard);snooze::sanitize_snapshot(&mut snapshot);current_channel::sanitize_snapshot(&mut snapshot);settings::sanitize_legacy(&mut snapshot);server.add_profile_metadata(&mut snapshot);if snapshot["policy_ready"]==true{snapshot["category_edit_epoch"]=json!(server.category_epoch());}normalize_connection(&mut snapshot);snapshot}).collect::<Vec<_>>();
         let mut result=json!({"resources":server.resource_snapshot()});
         result["devices"]=Value::Array(snapshots);
         if let Some(proof)=server.applied_runtime(){result["runtime_config"]=proof;}
@@ -525,7 +523,6 @@ fn run() -> Result<()> {
     let mut server=ipc_v1::Server::new()?;
     // The generated config must have a single unambiguous schema marker.
     let mut cfg:Value=ipc_v1::parse(&cfg_bytes)?;
-    server.set_prefetch_config(&cfg);
     let managed=managed_runtime::Managed::open(&dir,&mut cfg).map_err(|_|"Backend runtime configuration unavailable")?;
     server.disable_config_writes();
     if let Some(m)=managed{server.attach_managed(m);}

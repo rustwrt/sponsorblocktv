@@ -40,7 +40,7 @@ pub fn info(binary: &str, capabilities: &[&str]) -> Value {
         "capabilities":capabilities.iter().copied().filter(|m|!m.starts_with("profiles.")&&!matches!(*m,"policy.set"|"settings.mutate"|"handoff.apply")).collect::<Vec<_>>(),
         "auto_mute_modes":if engine_side{json!(AUTO_MUTE_MODES)}else{json!([])},
         "early_audio_restore":engine_side,
-        "prefetch_video_metadata":engine_side,
+        "prefetch_video_metadata":false,
         "automation_schedule_removed":engine_side,
         "snooze_current_video_removed":engine_side,
         "dry_run_removed":engine_side,
@@ -80,10 +80,10 @@ pub fn bridge_info() -> Value {
 #[cfg(test)]
 mod prefetch_capability_tests{
     #[test]
-    fn prefetch_video_metadata_capability_is_engine_and_ctl_only(){
+    fn speculative_prefetch_capability_is_disabled_for_all_roles(){
         let engine=super::engine_info();let bridge=super::bridge_info();
         let ctl=super::info("sponsorblocktvctl",&[]);
-        assert_eq!(engine["prefetch_video_metadata"],true);assert_eq!(ctl["prefetch_video_metadata"],true);
+        assert_eq!(engine["prefetch_video_metadata"],false);assert_eq!(ctl["prefetch_video_metadata"],false);
         assert_eq!(bridge["prefetch_video_metadata"],false);
         assert_eq!(engine["automation_schedule_removed"],true);assert_eq!(ctl["automation_schedule_removed"],true);assert_eq!(bridge["automation_schedule_removed"],false);
         assert_eq!(engine["snooze_current_video_removed"],true);assert_eq!(ctl["snooze_current_video_removed"],true);assert_eq!(bridge["snooze_current_video_removed"],false);
