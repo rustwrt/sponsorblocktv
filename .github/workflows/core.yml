@@ -1,87 +1,56 @@
-name: sponsorblocktv-core
-
-# All 35 OpenWrt CPUs, static musl/OpenSSL, no SDK.
-# 13 gate CPUs use QEMU; the two legacy ARM gates also require C and IPC.
-# Main release: 35 tarballs, manifest/signature, SHA256SUMS (38 assets).
-#
+name: Core42 cooldown characterization locked host tests
+# Isolated lab artifact only. No publication, production private keys,
+# GitHub release mutation, or production trust changes. Source is pinned
+# separately from this CI-only workflow commit.
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'build.rs'
-      - 'src/**'
-      - 'tests/**'
-      - 'ci/**'
-      - 'ci/targets/**'
-      - 'ci/toolchain.lock.json'
-  pull_request:
-    branches: [main]
-    paths:
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'build.rs'
-      - 'src/**'
-      - 'tests/**'
-      - 'ci/**'
-      - 'ci/targets/**'
-      - 'ci/toolchain.lock.json'
-      - '.github/workflows/core.yml'
-      - '.github/workflows/core-recovery.yml'
-      - '.github/scripts/verify-core-toolchain.py'
   workflow_dispatch:
     inputs:
       scope:
-        description: 'Trial only: two representative CPUs; full matrix required for releases'
         type: choice
-        default: all
-        options: [all, quick]
+        default: test-only
+        options: [test-only]
       publish:
-        description: 'Publish a GitHub release from the aggregate'
         type: boolean
         default: false
-      release_tag:
-        description: 'Release tag (stable only; blank = stable)'
-        type: string
-        default: ''
-      sequence:
-        description: 'Optional sequence floor; auto-raised above current stable'
-        type: string
-        default: ''
-
 permissions:
   contents: read
-
 concurrency:
-  group: sponsorblocktv-core-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
+  group: core42-cooldown-characterization-test
+  cancel-in-progress: false
 env:
   PYTHONDONTWRITEBYTECODE: '1'
+  LAB_REVISION: '2'
+  LAB_SEQUENCE: '42'
+  LAB_PROTOCOL_API: '2'
 
 jobs:
   plan:
+    name: Host tests (${{ matrix.variant }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: candidate
+            source: 24ca704d9100a6b99954592b3339a818281391ed
+    env:
+      LAB_SOURCE_SHA: ${{ matrix.source }}
+    if: github.repository == 'rustwrt/sponsorblocktv-core' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/ci/core42-cooldown-characterization-test-20270103' && inputs.publish == false && inputs.scope == 'test-only'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    outputs:
-      build: ${{ steps.plan.outputs.build }}
-      quick: ${{ steps.plan.outputs.quick }}
-      revision: ${{ steps.plan.outputs.revision }}
-      publish: ${{ steps.plan.outputs.publish }}
-      release_tag: ${{ steps.plan.outputs.release_tag }}
-      sequence: ${{ steps.plan.outputs.sequence }}
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: ${{ matrix.source }}
           persist-credentials: false
       - name: Validate matrix (35/35 active arch / 17 triples / 7 custom JSON) and unit tests
         run: |
           set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$LAB_SOURCE_SHA"
           python3 ci/build.py --validate
           python3 ci/test_build.py
           python3 ci/test_legacy_arm_trial.py
           python3 ci/test_recover_core.py
+          python3 ci/test_refresh_stable.py
       - id: toolchain-v3
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
@@ -123,367 +92,3 @@ jobs:
           rustc --version --verbose
           cargo fetch --locked
           cargo test --locked --offline --features discovery --all-targets
-      - name: Save compact toolchain once on main
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.toolchain-v3.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: |
-            ${{ runner.temp }}/sbtv-cache/rust
-            ${{ runner.temp }}/sbtv-cache/llvm
-            ${{ runner.temp }}/sbtv-cache/.toolchain-*
-            ${{ runner.temp }}/sbtv-cache/src/channel-rust-nightly.toml
-            ${{ runner.temp }}/sbtv-cache/src/musl-*.tar.gz
-            ${{ runner.temp }}/sbtv-cache/src/openssl-*.tar.gz
-          key: sbtv-rustup-v3-${{ hashFiles('ci/toolchain.lock.json') }}
-      - name: Save locked Cargo registry once on main
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.cargo-registry.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: ~/.cargo/registry
-          key: sbtv-cargo-v1-${{ hashFiles('Cargo.lock') }}
-      - id: plan
-        env:
-          EVENT: ${{ github.event_name }}
-          REF: ${{ github.ref }}
-          PUBLISH_INPUT: ${{ github.event.inputs.publish }}
-          SCOPE_INPUT: ${{ github.event.inputs.scope }}
-          RELEASE_TAG_INPUT: ${{ github.event.inputs.release_tag }}
-          SEQUENCE_INPUT: ${{ github.event.inputs.sequence }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          build=$(python3 ci/build.py --plan all)
-          revision=0; publish=false; release_tag=""; sequence=0; quick=false
-          case "${SCOPE_INPUT:-all}" in
-            all) ;;
-            quick)
-              if [ "$EVENT" != "workflow_dispatch" ] || [ "$REF" = "refs/heads/main" ] || [ "$PUBLISH_INPUT" = "true" ]; then
-                echo "quick is restricted to non-publishing trial dispatches" >&2; exit 1
-              fi
-              build=$(jq -ce '{include:[.include[] | select(.arch == "x86_64" or .arch == "mipsel_24kc")]} | select((.include | length) == 2 and all(.include[]; .smoke == true))' <<<"$build")
-              quick=true
-              ;;
-            *) echo "invalid build scope" >&2; exit 1 ;;
-          esac
-          if [ "$PUBLISH_INPUT" = "true" ] && [ "$REF" != "refs/heads/main" ]; then
-            echo "publication is restricted to main" >&2; exit 1
-          fi
-          if [ "$REF" = "refs/heads/main" ] && { [ "$EVENT" = "push" ] || [ "$PUBLISH_INPUT" = "true" ]; }; then
-            cfg=$(python3 ci/build.py --release-config)
-            revision=$(printf '%s' "$cfg" | python3 -c 'import json,sys; print(json.load(sys.stdin)["revision"])')
-            version=$(printf '%s' "$cfg" | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')
-            release_tag=stable
-            sequence=$(printf '%s' "$cfg" | python3 -c 'import json,sys; print(json.load(sys.stdin)["sequence"])')
-            if [ -n "$RELEASE_TAG_INPUT" ] && [ "$RELEASE_TAG_INPUT" != "stable" ]; then echo "stable-only: release_tag must be stable" >&2; exit 1; fi
-            if [ -n "$SEQUENCE_INPUT" ]; then
-              case "$SEQUENCE_INPUT" in *[!0-9]*|0) echo "sequence must be a positive integer" >&2; exit 1;; esac
-              if [ "$SEQUENCE_INPUT" -gt "$sequence" ]; then sequence="$SEQUENCE_INPUT"; fi
-            fi
-            publish=true
-            if gh release download stable --repo "$GITHUB_REPOSITORY" --pattern manifest.json --dir "$RUNNER_TEMP/current-stable" >/dev/null 2>&1; then
-              old_source=$(jq -r .source_sha "$RUNNER_TEMP/current-stable/manifest.json")
-              old_version=$(jq -r .core_version "$RUNNER_TEMP/current-stable/manifest.json")
-              old_revision=$(jq -r .build_revision "$RUNNER_TEMP/current-stable/manifest.json")
-              old_sequence=$(jq -r .sequence "$RUNNER_TEMP/current-stable/manifest.json")
-              if [ "$old_sequence" -ge "$sequence" ]; then sequence=$((old_sequence + 1)); fi
-              if [ "$EVENT" = "push" ] && [ "$old_source" = "$GITHUB_SHA" ] && [ "$old_version" = "$version" ] && [ "$old_revision" = "$revision" ]; then
-                publish=false; sequence="$old_sequence"
-                echo "stable already at $GITHUB_SHA v$version-r$revision sequence $sequence; skip replace"
-              else
-                echo "stable replace: $old_source v$old_version-r$old_revision seq $old_sequence -> $GITHUB_SHA v$version-r$revision seq $sequence"
-              fi
-            else
-              echo "no current stable manifest; create stable v$version-r$revision sequence $sequence after 35/35 PASS"
-            fi
-          fi
-          printf 'build=%s\nrevision=%s\npublish=%s\nrelease_tag=%s\nsequence=%s\nquick=%s\n' "$build" "$revision" "$publish" "$release_tag" "$sequence" "$quick" >> "$GITHUB_OUTPUT"
-
-  build:
-    name: Build ${{ matrix.arch }}
-    needs: plan
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      max-parallel: 19
-      matrix: ${{ fromJSON(needs.plan.outputs.build) }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - name: Install qemu-user and zstd
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-user-static zstd
-      - id: toolchain-v3
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: |
-            ${{ runner.temp }}/sbtv-cache/rust
-            ${{ runner.temp }}/sbtv-cache/llvm
-            ${{ runner.temp }}/sbtv-cache/.toolchain-*
-            ${{ runner.temp }}/sbtv-cache/src/channel-rust-nightly.toml
-            ${{ runner.temp }}/sbtv-cache/src/musl-*.tar.gz
-            ${{ runner.temp }}/sbtv-cache/src/openssl-*.tar.gz
-          key: sbtv-rustup-v3-${{ hashFiles('ci/toolchain.lock.json') }}
-      - name: Restore verified legacy cache if compact cache is absent
-        if: steps.toolchain-v3.outputs.cache-hit != 'true'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: ${{ runner.temp }}/sbtv-cache
-          key: sbtv-rustup-v2-${{ hashFiles('ci/toolchain.lock.json') }}
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: ~/.cargo/registry
-          key: sbtv-cargo-v1-${{ hashFiles('Cargo.lock') }}
-          restore-keys: sbtv-cargo-v1-
-      - id: sysroot-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: ${{ runner.temp }}/sbtv-sysroot
-          key: sbtv-sysroot-v2-${{ matrix.arch }}-${{ hashFiles('ci/toolchain.lock.json', 'ci/matrix.json', 'ci/build.py', 'ci/targets/*.json') }}
-          restore-keys: sbtv-sysroot-v2-${{ matrix.arch }}-
-      - id: target-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: ${{ runner.temp }}/sbtv-target
-          key: sbtv-target-v2-${{ matrix.arch }}-${{ hashFiles('ci/toolchain.lock.json', 'Cargo.lock', 'ci/matrix.json', 'ci/build.py', 'ci/targets/*.json') }}
-          restore-keys: sbtv-target-v2-${{ matrix.arch }}-
-      - name: Verify restored toolchain before native build
-        env:
-          SBTV_CACHE_DIR: ${{ runner.temp }}/sbtv-cache
-        run: |
-          set -euo pipefail
-          python3 ci/build.py --setup-toolchain
-          python3 .github/scripts/verify-core-toolchain.py "$SBTV_CACHE_DIR" ci/toolchain.lock.json
-      - name: Build static ${{ matrix.arch }} (musl + OpenSSL${{ matrix.smoke && ', qemu smoke' || '' }})
-        env:
-          SBTV_CACHE_DIR: ${{ runner.temp }}/sbtv-cache
-          SBTV_SYSROOT_DIR: ${{ runner.temp }}/sbtv-sysroot
-          SBTV_TARGET_DIR: ${{ runner.temp }}/sbtv-target
-          SBTV_BUILD_REVISION: ${{ needs.plan.outputs.revision }}
-        run: |
-          set -euo pipefail
-          smoke=(); if [ "${{ matrix.smoke }}" = "true" ]; then smoke=(--smoke); fi
-          python3 ci/build.py --build "${{ matrix.arch }}" \
-            --output "$RUNNER_TEMP/sbtv-out" "${smoke[@]}"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: sponsorblocktv-core-${{ matrix.arch }}-${{ github.sha }}
-          # A failed CPU may have uploaded before a later cache-save failed.
-          # Native rerun replaces only its own architecture, never other CPUs.
-          overwrite: ${{ github.run_attempt > 1 }}
-          path: ${{ runner.temp }}/sbtv-out/
-          if-no-files-found: error
-          retention-days: 14
-      # The plan is the only shared toolchain/Cargo cache writer.
-      - if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.sysroot-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: ${{ runner.temp }}/sbtv-sysroot
-          key: sbtv-sysroot-v2-${{ matrix.arch }}-${{ hashFiles('ci/toolchain.lock.json', 'ci/matrix.json', 'ci/build.py', 'ci/targets/*.json') }}
-      - if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.target-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: ${{ runner.temp }}/sbtv-target
-          key: sbtv-target-v2-${{ matrix.arch }}-${{ hashFiles('ci/toolchain.lock.json', 'Cargo.lock', 'ci/matrix.json', 'ci/build.py', 'ci/targets/*.json') }}
-
-  recovery:
-    name: Recovery
-    needs: [plan, build]
-    # Stable automatic first attempt only, no trial/PR/manual recursion.
-    if: always() && !cancelled() && github.repository == 'rustwrt/sponsorblocktv-core' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == 1 && needs.plan.result == 'success' && needs.plan.outputs.publish == 'true' && needs.plan.outputs.quick == 'false' && needs.build.result == 'failure'
-    permissions:
-      contents: read
-      actions: write
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - name: Request one verified failed-CPU retry after source becomes terminal
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 ci/recover_core.py request --repo "$GITHUB_REPOSITORY" --run "$GITHUB_RUN_ID" --source "$GITHUB_SHA"
-
-  aggregate:
-    needs: [plan, build, recovery]
-    # The skipped Recovery job on success (or second attempt) is normal.
-    # No partial manifest: every architecture must actually have succeeded.
-    if: always() && !cancelled() && needs.plan.result == 'success' && needs.build.result == 'success' && needs.plan.outputs.quick == 'false'
-    permissions:
-      contents: read
-      actions: read
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - id: exact-artifacts
-        name: Verify exactly 35 immutable CPU artifact IDs across native attempts
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          ids=$(python3 ci/recover_core.py aggregate-ids --repo "$GITHUB_REPOSITORY" --run "$GITHUB_RUN_ID" --source "$GITHUB_SHA")
-          printf 'ids=%s\n' "$ids" >> "$GITHUB_OUTPUT"
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        with:
-          artifact-ids: ${{ steps.exact-artifacts.outputs.ids }}
-          github-token: ${{ github.token }}
-          run-id: ${{ github.run_id }}
-          repository: ${{ github.repository }}
-          digest-mismatch: error
-          path: ${{ runner.temp }}/sbtv-artifacts
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        if: github.event_name != 'push' || github.ref != 'refs/heads/main'
-        with:
-          pattern: sponsorblocktv-core-*-${{ github.sha }}
-          # Read artifacts across native attempts of this same run only;
-          # aggregate still verifies exact source, identities, hashes and ABI.
-          github-token: ${{ github.token }}
-          run-id: ${{ github.run_id }}
-          repository: ${{ github.repository }}
-          digest-mismatch: error
-          path: ${{ runner.temp }}/sbtv-artifacts
-      - name: Verify exactly 35/35 arch x 3 = 105, emit schema 2 manifest + tarballs
-        env:
-          PUBLISH: ${{ needs.plan.outputs.publish }}
-          RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
-          SEQUENCE: ${{ needs.plan.outputs.sequence }}
-        run: |
-          set -euo pipefail
-          args=(--aggregate "$RUNNER_TEMP/sbtv-artifacts"
-                --output "$RUNNER_TEMP/sbtv-105" --source "$GITHUB_SHA")
-          if [ "$PUBLISH" = "true" ]; then
-            args+=(--release-tag "$RELEASE_TAG" --sequence "$SEQUENCE")
-          fi
-          python3 ci/build.py "${args[@]}"
-          ls -l "$RUNNER_TEMP/sbtv-105"/*.tar.gz | wc -l
-          head -c 2000 "$RUNNER_TEMP/sbtv-105/manifest.json"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: sponsorblocktv-core-105-${{ github.sha }}
-          path: ${{ runner.temp }}/sbtv-105/
-          if-no-files-found: error
-          retention-days: 14
-
-  release:
-    needs: [plan, aggregate]
-    # Recovery is skipped on a clean build; only the required successful gates matter.
-    if: always() && !cancelled() && needs.plan.result == 'success' && needs.aggregate.result == 'success' && needs.plan.outputs.publish == 'true' && github.ref == 'refs/heads/main'
-    concurrency:
-      group: sponsorblocktv-core-stable-release
-      cancel-in-progress: false
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions:
-      contents: write
-      id-token: write
-      attestations: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          name: sponsorblocktv-core-105-${{ github.sha }}
-          path: ${{ runner.temp }}/sbtv-105
-      - name: Verify schema 2 manifest against final tarballs
-        env:
-          RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
-          SEQUENCE: ${{ needs.plan.outputs.sequence }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          current_head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
-          [ "$current_head" = "$GITHUB_SHA" ] || { echo "main changed; refuse stale release" >&2; exit 1; }
-          mkdir -p "$RUNNER_TEMP/current-release"
-          if gh release download stable --repo "$GITHUB_REPOSITORY" --pattern manifest.json --dir "$RUNNER_TEMP/current-release" >/dev/null 2>&1; then
-            prior=$(jq -er .sequence "$RUNNER_TEMP/current-release/manifest.json")
-            [ "$SEQUENCE" -gt "$prior" ] || { echo "stable sequence advanced; rerun build before publishing" >&2; exit 1; }
-          fi
-          python3 ci/build.py --check-release "$RUNNER_TEMP/sbtv-105" \
-            --release-tag "$RELEASE_TAG" --sequence "$SEQUENCE"
-      # Dedicated Ed25519 usign key: private half exists only as the
-      # CORE_RELEASE_USIGN_PRIVATE_KEY Actions secret, is materialised
-      # only in this job after the full verified matrix, and is removed
-      # immediately after signing. signify-openbsd is usign-compatible.
-      - name: Sign manifest.json (usign Ed25519) and verify with public key
-        env:
-          CORE_RELEASE_USIGN_PRIVATE_KEY: ${{ secrets.CORE_RELEASE_USIGN_PRIVATE_KEY }}
-        run: |
-          set -euo pipefail
-          [ -n "$CORE_RELEASE_USIGN_PRIVATE_KEY" ] || { echo "CORE_RELEASE_USIGN_PRIVATE_KEY secret is not set" >&2; exit 1; }
-          sudo apt-get update
-          sudo apt-get install -y signify-openbsd
-          key="$RUNNER_TEMP/core-release.sec"
-          trap 'rm -f "$key"' EXIT
-          umask 077
-          printf '%s\n' "$CORE_RELEASE_USIGN_PRIVATE_KEY" > "$key"
-          unset CORE_RELEASE_USIGN_PRIVATE_KEY
-          signify-openbsd -S -s "$key" \
-            -m "$RUNNER_TEMP/sbtv-105/manifest.json" \
-            -x "$RUNNER_TEMP/sbtv-105/manifest.sig"
-          rm -f "$key"
-          trap - EXIT
-          signify-openbsd -V -p ci/core-release.pub \
-            -m "$RUNNER_TEMP/sbtv-105/manifest.json" \
-            -x "$RUNNER_TEMP/sbtv-105/manifest.sig"
-          echo "manifest.sig verified against ci/core-release.pub"
-      - name: Collect 35 tarballs + manifest.json/.sig + SHA256SUMS
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/release"
-          cp "$RUNNER_TEMP"/sbtv-105/sponsorblocktv-core_*.tar.gz \
-             "$RUNNER_TEMP/sbtv-105/manifest.json" \
-             "$RUNNER_TEMP/sbtv-105/manifest.sig" \
-             "$RUNNER_TEMP/sbtv-105/SHA256SUMS" "$RUNNER_TEMP/release/"
-          count=$(ls "$RUNNER_TEMP/release" | wc -l)
-          [ "$count" -eq 38 ] || { echo "expected 38 release files, got $count" >&2; exit 1; }
-          ls -l "$RUNNER_TEMP/release"
-      # Provenance only: Sigstore attestation over manifest/signature/
-      # checksums/tarballs. Backend activation trusts the usign
-      # manifest.sig above, not this attestation.
-      - name: Sign release manifest (build provenance attestation)
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: |
-            ${{ runner.temp }}/release/manifest.json
-            ${{ runner.temp }}/release/manifest.sig
-            ${{ runner.temp }}/release/SHA256SUMS
-            ${{ runner.temp }}/release/*.tar.gz
-      - name: Replace stable only after pending draft assets verify
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
-        run: |
-          set -euo pipefail
-          [ "$RELEASE_TAG" = "stable" ] || { echo "stable-only release" >&2; exit 1; }
-          pending="stable-pending-${GITHUB_SHA::7}-${GITHUB_RUN_ID}"
-          rollback() { gh release delete "$pending" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag >/dev/null 2>&1 || true; }
-          trap rollback ERR
-          gh release create "$pending" --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" --draft \
-            --title "SponsorBlockTV core stable" \
-            --notes "Static musl + static OpenSSL 3.5.10, 35/35 OpenWrt arches x 3 binaries (105), source $GITHUB_SHA. Fixed manifest: https://github.com/$GITHUB_REPOSITORY/releases/download/stable/manifest.json (schema 2, Ed25519 usign manifest.sig; public key ci/core-release.pub). Init scripts must set OPENSSL_CONF=/dev/null." \
-            "$RUNNER_TEMP"/release/*
-          expected=$(cd "$RUNNER_TEMP/release" && ls | sort)
-          actual=$(gh release view "$pending" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | sort)
-          [ "$expected" = "$actual" ] || { echo "asset mismatch" >&2; diff <(echo "$expected") <(echo "$actual") >&2 || true; exit 1; }
-          [ "$(echo "$actual" | wc -l)" -eq 38 ] || { echo "expected 38 assets" >&2; exit 1; }
-          # 35 tarballs + signed manifest are ready and verified in the
-          # pending draft. Only now delete/recreate stable; backend
-          # retries the fixed URL, running Core is untouched.
-          if gh release view stable --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release delete stable --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
-          fi
-          gh release edit "$pending" --repo "$GITHUB_REPOSITORY" \
-            --tag stable --target "$GITHUB_SHA" --draft=false --latest \
-            --title "SponsorBlockTV core stable"
-          trap - ERR
-          gh release view stable --repo "$GITHUB_REPOSITORY" --json tagName,isDraft,isPrerelease,url,assets --jq '{tagName,isDraft,isPrerelease,url,asset_count:(.assets|length)}'
