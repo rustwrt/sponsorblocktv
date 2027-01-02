@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! SponsorBlockTV's bounded, one-shot Cast bridge. stdout is the JSON protocol.
+// Author: Khải Phan
 mod bridge;
 mod lan;
 mod scan;

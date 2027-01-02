@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Experimental protocol subset. Only use on a trusted, user-controlled LAN.
 //! TLS peer authentication is not implemented; self-signed Cast peers are accepted.
+// Author: Khải Phan
 use openssl::ssl::{SslConnector, SslMethod, SslStream, SslVerifyMode};
 use prost::Message;
 use serde_json::{json, Value};
