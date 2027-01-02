@@ -242,7 +242,7 @@ dependencies = [
 
 [[package]]
 name = "rustwrt-cast-core"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "libc",
  "mdns-sd",
