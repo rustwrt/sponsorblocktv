@@ -3,7 +3,19 @@ use net::{bytes, form, Frames};
 use player::Player;
 use std::sync::atomic::{AtomicBool, Ordering};
 const BASE: &str = "https://www.youtube.com/api/lounge";
-const APP: &str = "ytios-phone-20.15.1";
+// The application identifier describes our own Core build. Build revision
+// is the versioned release revision, never the manifest sequence.
+fn app_for(version:&str,revision:Option<u32>)->String{
+    match revision{
+        Some(r)=>format!("khaiphan-sponsorblocktv-linux-{version}-r{r}"),
+        None=>format!("khaiphan-sponsorblocktv-linux-{version}-dev"),
+    }
+}
+fn app()->&'static str{
+    static APP:std::sync::OnceLock<String>=std::sync::OnceLock::new();
+    APP.get_or_init(||app_for(rustwrt_cast_core::identity::CORE_VERSION,
+        option_env!("SBTV_BUILD_REVISION").and_then(|r|r.parse::<u32>().ok()))).as_str()
+}
 // Never print arbitrary receiver-supplied payloads, tokens or Screen IDs.
 fn disconnect_category(reason: Option<&str>) -> &'static str {
     match reason {
@@ -32,7 +44,7 @@ impl Session {
             ("AID", &self.aid.to_string()),
             ("gsessionid", &self.gsession),
             ("device", "REMOTE_CONTROL"),
-            ("app", APP),
+            ("app", app()),
             ("VER", "8"),
             ("v", "2"),
             ("RID", rid),
@@ -189,13 +201,9 @@ fn trial_explicit_offline(v: &Value, screen: &str, token: &str) -> bool {
         && (row["screenId"].is_null() || screen_matches)
         && (row["loungeToken"].is_null() || token_matches)
 }
-fn bind(p: &mut Player, screen: &str, controller: &str, token: &str) -> Result<Session> {
-    let name = p.cfg["join_name"]
-        .as_str()
-        .unwrap_or("SponsorBlockTV")
-        .to_owned();
+fn registration_form(name:&str,controller:&str,token:&str)->String{
     let params = json!({"setStatesParams":json!({"playbackSpeed":0}).to_string()}).to_string();
-    let data = form(&[
+    form(&[
         ("id", controller),
         ("mdx-version", "3"),
         ("TYPE", "xmlhttp"),
@@ -206,13 +214,20 @@ fn bind(p: &mut Player, screen: &str, controller: &str, token: &str) -> Result<S
         ("CVER", "1"),
         ("capabilities", "que,dsdtr,atp,vsp"),
         ("ui", "false"),
-        ("app", APP),
+        ("app", app()),
         ("pairing_type", "manual"),
         ("VER", "8"),
         ("loungeIdToken", token),
         ("device", "REMOTE_CONTROL"),
-        ("name", &name),
-    ]);
+        ("name", name),
+    ])
+}
+fn bind(p: &mut Player, screen: &str, controller: &str, token: &str) -> Result<Session> {
+    let name = p.cfg["join_name"]
+        .as_str()
+        .unwrap_or("SponsorBlockTV")
+        .to_owned();
+    let data=registration_form(&name,controller,token);
     let raw = bytes(
         &format!("{BASE}/bc/bind?RID=1&VER=8&CVER=1&auth_failure_option=send_error"),
         Some(&data),
@@ -1059,6 +1074,27 @@ fn quiesce_trial_combined_offline_boundary_parks_without_new_attempt() -> Result
     Ok(())
 }
 
+#[cfg(test)]
+#[test]
+fn app_identity_uses_version_revision_and_same_registration_session_value()->Result<()>{
+    assert_eq!(app_for("1.0.0",Some(1)),"khaiphan-sponsorblocktv-linux-1.0.0-r1");
+    assert_eq!(app_for("2.1.3",Some(42)),"khaiphan-sponsorblocktv-linux-2.1.3-r42");
+    assert_eq!(app_for("1.0.0",None),"khaiphan-sponsorblocktv-linux-1.0.0-dev");
+    let expected=app_for(rustwrt_cast_core::identity::CORE_VERSION,
+        option_env!("SBTV_BUILD_REVISION").and_then(|r|r.parse::<u32>().ok()));
+    assert_eq!(app(),expected);
+    let encoded=format!("app={}",net::encode(app()));
+    let bind=registration_form("fixture","fixture-controller","fixture-token");
+    assert_eq!(bind.split('&').filter(|x|*x==encoded.as_str()).count(),1);
+    let mut s=Session{debug_reader:None,sid:"a".into(),gsession:"b".into(),aid:1,rid:1,offset:1,
+        screen:"fixture-screen".into(),controller_id:"fixture-controller".into(),token:"fixture-token".into(),name:"fixture".into()};
+    let subscription=s.url("rpc");
+    let (command,_)=s.prepare("getNowPlaying",&json!({}))?;
+    for url in [subscription,command,s.url("stop")]{
+        assert_eq!(url.split_once('?').unwrap().1.split('&').filter(|x|*x==encoded.as_str()).count(),1);
+    }
+    Ok(())
+}
 #[test]
 fn resume_and_disconnect() -> Result<()> {
     let mut p = Player::new(
