@@ -2185,7 +2185,19 @@ impl Player {
                     let pending=video(&self.pending_video)&&self.pending_video!=current&&self.title_pending_generation==Some(generation);
                     let context=if pending{self.pending_video.as_str()}else if self.pending_video.is_empty()&&self.title_known_generation==Some(generation){current}else{""};
                     let valid=d.is_object()&&video(id)&&video(context)&&id!=context&&s["connection"]=="connected";
-                    self.title.observe_hint(valid);
+                    // Classification strictly follows the unchanged binding
+                    // predicate, without retaining the payload or any ID.
+                    use super::title_metadata::HintReason;
+                    let reason=if valid{HintReason::Bound}else{match d.get("videoId"){
+                        None|Some(Value::Null)=>HintReason::MissingOrEmpty,
+                        Some(Value::String(raw)) if raw.is_empty()=>HintReason::MissingOrEmpty,
+                        Some(Value::String(raw)) if !video(raw)=>HintReason::InvalidId,
+                        Some(Value::String(_)) if s["connection"]!="connected"=>HintReason::Disconnected,
+                        Some(Value::String(_)) if !video(context)=>HintReason::ContextUnbound,
+                        Some(Value::String(_)) => HintReason::SameCurrent,
+                        Some(_)=>HintReason::NonString,
+                    }};
+                    self.title.observe_hint(reason);
                     if pending{
                         let same=self.title_pending_hint.as_ref().is_some_and(|(epoch,old_current,old,_)|
                             *epoch==generation&&old_current==context&&old==id);
@@ -4050,6 +4062,38 @@ mod tests {
         p.event("autoplayUpNext",&json!({"videoId":"01234567890"}));
         p.event("nowPlaying",&json!({"videoId":"other123456","state":1,"currentTime":1,"duration":60}));
         assert_eq!(hint_target(&p),None);p.reset();assert_eq!(hint_target(&p),None);
+    }
+    #[test]
+    fn raw_hint_reason_counters_are_mutually_exclusive_and_do_not_expose_payload(){
+        let mut p=hint_player(true);
+        // Valid syntax but disconnected.
+        p.event("autoplayUpNext",&json!({"videoId":"01234567890"}));
+        // A volume heartbeat alone isn't current-video context.
+        p.event("onVolumeChanged",&json!({"volume":42,"muted":false}));
+        p.event("autoplayUpNext",&json!({"videoId":"01234567890"}));
+        ready_playback(&mut p);
+        for raw in [json!({}),json!({"videoId":null}),json!({"videoId":""})]{
+            p.event("autoplayUpNext",&raw);
+        }
+        for raw in [json!({"videoId":12}),json!({"videoId":{"private":"SECRET"}})]{
+            p.event("autoplayUpNext",&raw);
+        }
+        for raw in [json!({"videoId":"short"}),json!({"videoId":"!2345678901"})]{
+            p.event("autoplayUpNext",&raw);
+        }
+        p.event("autoplayUpNext",&json!({"videoId":"abcdefghijk"}));
+        p.event("autoplayUpNext",&json!({"videoId":"01234567890"}));
+        assert_eq!(hint_target(&p).as_deref(),Some("01234567890"));
+        p.refresh_statistics();
+        let s=p.state.lock().unwrap();
+        let diag=&s["title_prefetch_diagnostics"];
+        assert_eq!(diag,&json!({"seen":11,"bound":1,"dispatched":0,"completed":0,"promoted":0,"cancelled":0,
+            "raw_missing_or_empty":3,"raw_non_string":2,"raw_invalid_id":2,"same_current":1,"disconnected":1,"context_unbound":1}));
+        assert!(!diag.to_string().contains("SECRET")&&!diag.to_string().contains("01234567890"));
+        drop(s);
+        let mut p=hint_player(false);ready_playback(&mut p);
+        p.event("autoplayUpNext",&json!({"videoId":"01234567890"}));p.refresh_statistics();
+        assert!(p.state.lock().unwrap().get("title_prefetch_diagnostics").is_none());
     }
     #[test]
     fn early_raw_hint_on_known_buffering_current_rechecks_only_after_positive_proof(){

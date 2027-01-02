@@ -32,6 +32,11 @@ impl Cached{
     fn fresh(&self)->bool{self.hint_until.is_none_or(|until|Instant::now()<until)&&self.at.elapsed()<if self.meta.is_some(){DISPLAY_TTL}else{RETRY}}
 }
 pub(super) struct Reply(pub Value,pub u64);
+// Exactly one outcome per raw receiver hint. Bound means associated with a
+// known context, not a network admission; all counters saturate independently.
+pub(super) enum HintReason{Bound,MissingOrEmpty,NonString,InvalidId,SameCurrent,Disconnected,ContextUnbound}
+const HINT_DIAG_KEYS:[&str;12]=["seen","bound","dispatched","completed","promoted","cancelled",
+    "raw_missing_or_empty","raw_non_string","raw_invalid_id","same_current","disconnected","context_unbound"];
 struct Request { generation:u64,id:String,rx:mpsc::Receiver<Reply>,hint_until:Option<Instant> }
 struct Job(Arc<AtomicBool>);
 impl Drop for Job {fn drop(&mut self){self.0.store(false,Ordering::Release);}}
@@ -42,7 +47,7 @@ pub(super) struct Lane {
     prefetch_enabled:bool,cache:Vec<Cached>,previous_id:String,
     targets:Vec<String>,attempted:Vec<String>,recent:Vec<(String,Instant)>,next_prefetch:Instant,
     hint_only:bool,hint_admitted:bool,hint_until:Option<Instant>,
-    hint_diag:[u32;6],
+    hint_diag:[u32;HINT_DIAG_KEYS.len()],
     prefetch:Option<Request>,prefetch_in_flight:Option<Arc<AtomicBool>>,
     #[cfg(any(test,feature="handoff-runtime"))] prefetch_task:Option<super::teardown_trial::Cancel>,
     #[cfg(any(test,feature="handoff-runtime"))] task:Option<super::teardown_trial::Cancel>,
@@ -77,7 +82,7 @@ impl Lane {
         let now=Instant::now();
         Self{generation:0,id:String::new(),since:now,retry:now,complete:false,request:None,in_flight:None,
             prefetch_enabled:false,cache:Vec::new(),previous_id:String::new(),targets:Vec::new(),attempted:Vec::new(),recent:Vec::new(),next_prefetch:now,
-            hint_only:false,hint_admitted:false,hint_until:None,hint_diag:[0;6],prefetch:None,prefetch_in_flight:None,
+            hint_only:false,hint_admitted:false,hint_until:None,hint_diag:[0;HINT_DIAG_KEYS.len()],prefetch:None,prefetch_in_flight:None,
             #[cfg(any(test,feature="handoff-runtime"))] prefetch_task:None,
             #[cfg(any(test,feature="handoff-runtime"))] task:None}
     }
@@ -90,8 +95,14 @@ impl Lane {
     pub(super) fn prefetch_enabled(&self)->bool{self.prefetch_enabled}
     pub(super) fn generation(&self)->u64{self.generation}
     fn bump_hint(&mut self,index:usize){self.hint_diag[index]=self.hint_diag[index].saturating_add(1);}
-    pub(super) fn observe_hint(&mut self,bound:bool){
-        if self.prefetch_enabled{self.bump_hint(0);if bound{self.bump_hint(1);}}
+    pub(super) fn observe_hint(&mut self,reason:HintReason){
+        if self.prefetch_enabled{
+            self.bump_hint(0);
+            self.bump_hint(match reason{
+                HintReason::Bound=>1,HintReason::MissingOrEmpty=>6,HintReason::NonString=>7,
+                HintReason::InvalidId=>8,HintReason::SameCurrent=>9,HintReason::Disconnected=>10,HintReason::ContextUnbound=>11,
+            });
+        }
     }
     /// Fixed-size per-worker aggregates; no IDs, titles or extra network work.
     pub(super) fn publish_hint_diagnostics(&self,s:&mut Value){
@@ -99,9 +110,9 @@ impl Lane {
             if let Some(o)=s.as_object_mut(){o.remove("title_prefetch_diagnostics");}
             return;
         }
-        let keys=["seen","bound","dispatched","completed","promoted","cancelled"];
-        if keys.iter().enumerate().all(|(i,k)|s["title_prefetch_diagnostics"][*k].as_u64()==Some(self.hint_diag[i] as u64)){return;}
-        s["title_prefetch_diagnostics"]=json!({"seen":self.hint_diag[0],"bound":self.hint_diag[1],"dispatched":self.hint_diag[2],"completed":self.hint_diag[3],"promoted":self.hint_diag[4],"cancelled":self.hint_diag[5]});
+        if HINT_DIAG_KEYS.iter().enumerate().all(|(i,k)|s["title_prefetch_diagnostics"][*k].as_u64()==Some(self.hint_diag[i] as u64)){return;}
+        s["title_prefetch_diagnostics"]=Value::Object(HINT_DIAG_KEYS.iter().zip(self.hint_diag.iter())
+            .map(|(key,count)|((*key).to_owned(),json!(count))).collect());
     }
     // Current runtime config is immutable for a Player, and ordinary config
     // reload replaces the worker. Keep disable semantics explicit in the lane.
@@ -571,17 +582,22 @@ mod tests{
     }
     #[test]fn hint_diagnostics_saturate_and_are_fixed_numeric_no_ids(){
         let mut lane=Lane::new();let mut s=state("abcdefghijk");
-        lane.observe_hint(true);lane.publish_hint_diagnostics(&mut s);
+        lane.observe_hint(HintReason::Bound);lane.publish_hint_diagnostics(&mut s);
         assert!(s.get("title_prefetch_diagnostics").is_none());
         ready(&mut lane,&mut s,"abcdefghijk","Current");
         lane.hint_diag[0]=u32::MAX;lane.hint_diag[1]=u32::MAX;
-        lane.observe_hint(true);s["ad_active"]=json!(false);
+        for i in 6..HINT_DIAG_KEYS.len(){lane.hint_diag[i]=u32::MAX;}
+        for reason in [HintReason::Bound,HintReason::MissingOrEmpty,HintReason::NonString,HintReason::InvalidId,
+            HintReason::SameCurrent,HintReason::Disconnected,HintReason::ContextUnbound]{lane.observe_hint(reason);}
+        s["ad_active"]=json!(false);
         lane.prefetch_hint("01234567890",Instant::now(),&s,None);
         let tx=lane.test_prefetch_pending("01234567890");
         tx.send(Reply(json!({"title":"Next"}),1)).map_err(|_|()).unwrap();lane.poll_prefetch();
         s=state("01234567890");lane.invalidate("01234567890",&mut s);lane.confirm_current_hint("01234567890",&mut s);
         lane.publish_hint_diagnostics(&mut s);
-        assert_eq!(s["title_prefetch_diagnostics"],json!({"seen":u32::MAX,"bound":u32::MAX,"dispatched":1,"completed":1,"promoted":1,"cancelled":0}));
+        assert_eq!(s["title_prefetch_diagnostics"],json!({"seen":u32::MAX,"bound":u32::MAX,"dispatched":1,"completed":1,"promoted":1,"cancelled":0,
+            "raw_missing_or_empty":u32::MAX,"raw_non_string":u32::MAX,"raw_invalid_id":u32::MAX,
+            "same_current":u32::MAX,"disconnected":u32::MAX,"context_unbound":u32::MAX}));
         lane.set_prefetch_enabled(false);lane.publish_hint_diagnostics(&mut s);assert!(s.get("title_prefetch_diagnostics").is_none());
     }
     #[test]fn invalid_and_disabled_hint_never_admit(){
