@@ -527,6 +527,10 @@ fn run() -> Result<()> {
     let managed=managed_runtime::Managed::open(&dir,&mut cfg).map_err(|_|"Backend runtime configuration unavailable")?;
     server.disable_config_writes();
     if let Some(m)=managed{server.attach_managed(m);}
+    // Managed::open has finished the only startup mutation of cfg. All
+    // workers share this immutable configuration; their live state and
+    // managed policy/whitelist overlays remain per-device.
+    let cfg=Arc::new(cfg);
     let seedpath = dir.join("controller-id");
     if !seedpath.exists() {
         let mut random = [0; 16];

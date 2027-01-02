@@ -734,7 +734,7 @@ impl Drop for AutomaticWriteTicket {
 pub struct Player {
     debug: rustwrt_cast_core::survey_diag::Handle,
     state: State,
-    pub cfg: Value,
+    pub cfg: Arc<Value>,
     pub last: Instant,
     screen_present: bool,
     roster_seen: bool,
@@ -840,7 +840,8 @@ pub struct Player {
     whitelists: WhitelistCache,
 }
 impl Player {
-    pub fn new(state: State, path: PathBuf, cfg: Value, offset: f64) -> Result<Self> {
+    pub fn new(state: State, path: PathBuf, cfg: impl Into<Arc<Value>>, offset: f64) -> Result<Self> {
+        let cfg=cfg.into();
         // Fail closed on malformed configured IDs before running a worker;
         // no policy load or parsing occurs on the receiver event path.
         let whitelists={let s=state.lock().map_err(|_|"invalid whitelist state")?;WhitelistCache::new(&cfg,&s)?};
@@ -3170,6 +3171,54 @@ fn channel(id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shared_global_config_keeps_independent_per_tv_runtime() {
+        // Allocation identity, not RSS: every TV uses one global config.
+        for count in [1usize,4,16] {
+            let devices=(0..count).map(|i|json!({"name":format!("TV {i}"),"screen_id":format!("Fixture_{i:04}")})).collect::<Vec<_>>();
+            let cfg=Arc::new(json!({"join_name":"Fixture controller","sponsorblock_api_url":"https://example.invalid/api/","devices":devices}));
+            let mut players=(0..count).map(|i| {
+                let state=Arc::new(Mutex::new(json!({
+                    "policy_overrides":{"skip_ads":if i%2==0 {"1"}else{"0"}},
+                    "_segment_policy_epoch":0,
+                    "_runtime_channel_whitelist":[],
+                    "_runtime_video_whitelist":["abcdefghijk"]
+                })));
+                Player::new(state,PathBuf::from(format!("/nonexistent/sbtv-shared-config-{i}")),cfg.clone(),i as f64).unwrap()
+            }).collect::<Vec<_>>();
+            assert_eq!(Arc::strong_count(&cfg),count+1);
+            for (i,p) in players.iter().enumerate() {
+                assert!(Arc::ptr_eq(&cfg,&p.cfg));
+                assert_eq!(p.offset,i as f64);
+                assert_eq!(p.cfg["join_name"].as_str().unwrap_or("SponsorBlockTV"),"Fixture controller");
+                assert_eq!(text(&p.cfg["sponsorblock_api_url"]),"https://example.invalid/api/");
+                assert_eq!(p.state.lock().unwrap()["policy_overrides"]["skip_ads"],if i%2==0 {"1"}else{"0"});
+                assert!(p.whitelists.videos.contains("abcdefghijk"));
+                if i>0 {assert!(!Arc::ptr_eq(&players[0].state,&p.state));}
+            }
+            let first_state=players[0].state.clone();
+            {
+                let mut state=first_state.lock().unwrap();
+                state["policy_overrides"]["skip_ads"]=json!("changed");
+                state["_runtime_video_whitelist"]=json!(["01234567890"]);
+                state["_segment_policy_epoch"]=json!(1);
+                players[0].whitelists.refresh(&state);
+            }
+            assert!(players[0].whitelists.videos.contains("01234567890"));
+            assert!(!players[0].whitelists.videos.contains("abcdefghijk"));
+            for (i,p) in players.iter().enumerate().skip(1) {
+                assert_eq!(p.state.lock().unwrap()["policy_overrides"]["skip_ads"],if i%2==0 {"1"}else{"0"});
+                assert!(p.whitelists.videos.contains("abcdefghijk"));
+                assert!(!p.whitelists.videos.contains("01234567890"));
+            }
+            drop(players);
+            assert_eq!(Arc::strong_count(&cfg),1);
+        }
+        // Existing callers can still supply a plain Value.
+        let p=Player::new(Arc::new(Mutex::new(json!({}))),PathBuf::from("/nonexistent/sbtv-shared-config-default"),json!({}),0.).unwrap();
+        assert_eq!(p.cfg["join_name"].as_str().unwrap_or("SponsorBlockTV"),"SponsorBlockTV");
+        assert_eq!(text(&p.cfg["sponsorblock_api_url"]),"");
+    }
     fn player() -> Player {
         let s = Arc::new(Mutex::new(
             json!({"policy_overrides":{"controller_mode":"cooperative","skip_ads":"1","mute_ads":"1","skip_sponsorblock":"1","skip_categories":"sponsor","minimum_skip_length":"1"}}),
