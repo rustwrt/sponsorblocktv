@@ -7609,3 +7609,96 @@ fn controller_mute_matrix_shared_wait_rejects_same_video_new_confirmed_cpn(){
         assert!(!matrix_is_volume(&p.tick(),false),"new known playback instance cannot resume old shared wait");
     }
 }
+
+
+// Characterize a confirmed owned non-ad Ended mute followed by a restore
+// POST accepted without a matching receiver ACK, then session replacement.
+#[cfg(test)]
+fn ended_restore_reconnect_fixture()->Player{
+    let mut p=matrix_player("cooperative","aggressive",1,false);
+    {
+        let mut s=p.state.lock().unwrap();
+        s["policy_overrides"]["early_audio_restore"]=json!("0");
+        s["policy_overrides"]["skip_sponsorblock"]=json!("0");
+        s["policy_overrides"]["auto_play"]=json!("0");
+    }
+    p.event_from_session("nowPlaying",&json!({"state":1,"videoId":"abcdefghijk","currentTime":119,"duration":120}),Some("matrix-0"));
+    p.event_from_session("nowPlaying",&json!({"state":0,"videoId":"abcdefghijk","currentTime":120,"duration":120}),Some("matrix-0"));
+    let (cmd,args)=p.tick().expect("Ended requires Aggressive mute");
+    assert_eq!(cmd,"setVolume");assert_eq!(args,json!({"volume":42,"muted":true}));
+    let ticket=p.take_control_write_ticket().unwrap();p.observe_auto_queued(&cmd,Some(true));drop(ticket);
+    p.observe_auto_transport(true,true);
+    p.event_from_session("onVolumeChanged",&json!({"volume":42,"muted":true}),Some("matrix-0"));
+    assert!(p.owned&&p.recovery_mute_confirmed);
+    assert_eq!(p.state.lock().unwrap()["auto_mute_confirm_scope"],"non_ad");
+    p.event_from_session("nowPlaying",&json!({"state":3,"videoId":"ABCDEFGHIJK","currentTime":0,"duration":120}),Some("matrix-0"));
+    assert!(!matrix_is_volume(&p.tick(),false));
+    p.event_from_session("nowPlaying",&json!({"state":1,"videoId":"ABCDEFGHIJK","currentTime":1,"duration":120}),Some("matrix-0"));
+    let (cmd,args)=p.tick().expect("valid Playing requests restore");
+    assert_eq!(cmd,"setVolume");assert_eq!(args,json!({"volume":42,"muted":false}));
+    let ticket=p.take_control_write_ticket().unwrap();p.observe_auto_queued(&cmd,Some(false));drop(ticket);
+    p.observe_auto_transport(true,true); // Transport is not a receiver ACK.
+    assert!(p.owned&&p.unmute_sent.is_some()&&p.restore.is_some());
+    assert_eq!(p.state.lock().unwrap()["muted"],true);
+    p.disconnect("network_error");p.reset();
+    assert!(p.owned&&p.restore.is_none()&&p.restore_until.is_some());
+    assert!(!p.recovery_mute_confirmed&&p.recovery_grace_until.is_none());
+    p
+}
+#[cfg(test)]
+fn ended_reconnect_main(p:&mut Player){
+    p.event_from_session("nowPlaying",&json!({"state":1,"videoId":"ABCDEFGHIJK","currentTime":2,"duration":120}),Some("matrix-0"));
+}
+#[test]
+fn ended_restore_reconnect_resumes_only_after_new_full_audio_and_playing(){
+    let mut p=ended_restore_reconnect_fixture();
+    let deadline=p.restore_until;
+    matrix_roster(&mut p,1);
+    p.event_from_session("onVolumeChanged",&json!({"muted":true}),Some("matrix-0"));
+    ended_reconnect_main(&mut p);
+    assert!(!matrix_is_volume(&p.tick(),false),"muted-only cannot authorize recovery");
+    p.event_from_session("onVolumeChanged",&json!({"volume":42}),Some("matrix-0"));
+    assert!(!matrix_is_volume(&p.tick(),false),"separate partial fields are not a complete report");
+    p.event_from_session("onVolumeChanged",&json!({"volume":42,"muted":true}),Some("matrix-0"));
+    let (cmd,args)=p.tick().expect("fresh complete same-volume proof allows restore");
+    assert_eq!(cmd,"setVolume");assert_eq!(args,json!({"volume":42,"muted":false}));
+    let ticket=p.take_control_write_ticket().unwrap();p.observe_auto_queued(&cmd,Some(false));drop(ticket);
+    p.observe_auto_transport(true,true);
+    assert_eq!(p.restore_until,deadline);
+    assert_eq!(p.restore_attempts_total,1);
+    assert!(!matrix_is_volume(&p.tick(),false),"no immediate duplicate");
+    p.event_from_session("onVolumeChanged",&json!({"volume":42,"muted":false}),Some("matrix-0"));
+    assert!(!p.owned&&p.restore.is_none()&&p.unmute_sent.is_none());
+    assert!(!matrix_is_volume(&p.tick(),false));
+}
+#[test]
+fn ended_restore_reconnect_actual_unmuted_needs_no_retry(){
+    let mut p=ended_restore_reconnect_fixture();
+    matrix_roster(&mut p,1);ended_reconnect_main(&mut p);
+    p.event_from_session("onVolumeChanged",&json!({"volume":42,"muted":false}),Some("matrix-0"));
+    assert!(!p.owned&&p.restore.is_none()&&p.unmute_sent.is_none());
+    assert!(!matrix_is_volume(&p.tick(),false));
+}
+#[test]
+fn ended_restore_reconnect_changed_volume_shared_and_expiry_fail_closed(){
+    let mut p=ended_restore_reconnect_fixture();
+    matrix_roster(&mut p,1);
+    p.event_from_session("onVolumeChanged",&json!({"volume":39,"muted":true}),Some("matrix-0"));
+    ended_reconnect_main(&mut p);
+    assert!(!p.owned);assert!(!matrix_is_volume(&p.tick(),false));
+    let mut p=ended_restore_reconnect_fixture();
+    matrix_roster(&mut p,2);
+    p.event_from_session("onVolumeChanged",&json!({"volume":42,"muted":true}),Some("matrix-0"));
+    ended_reconnect_main(&mut p);
+    assert!(p.owned);assert!(!matrix_is_volume(&p.tick(),false));
+    let mut p=ended_restore_reconnect_fixture();
+    let original=p.restore_until;
+    p.disconnect("network_error");p.reset();
+    assert_eq!(p.restore_until,original,"repeated reset cannot renew recovery");
+    p.restore_until=Some(Instant::now()-Duration::from_millis(1));
+    matrix_roster(&mut p,1);ended_reconnect_main(&mut p);
+    p.event_from_session("onVolumeChanged",&json!({"volume":42,"muted":true}),Some("matrix-0"));
+    assert!(!matrix_is_volume(&p.tick(),false));
+    assert!(!p.owned&&p.restore_until.is_none()&&p.recovery_grace_until.is_none());
+    assert_eq!(p.state.lock().unwrap()["audio_recovery_status"],"unresolved_after_reconnect");
+}
