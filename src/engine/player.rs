@@ -3324,6 +3324,58 @@ mod tests {
         p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1,"currentTime":12,"duration":60}));
         p.event("onVolumeChanged",&json!({"volume":42,"muted":false}));
     }
+    // Model the published Lounge event shapes: nowPlaying carries explicit
+    // videoId + CPN; onStateChange may carry CPN but omit videoId.
+    // This is a synthetic same-reader ordering fixture, not a captured TV
+    // trace or proof that every receiver supplies CPN.
+    fn cpn_same_reader_successive_titles() -> Player {
+        let mut p = player();
+        let controller = Some("fixture-controller");
+        p.event_from_session("nowPlaying", &json!({
+            "videoId":"abcdefghijk","cpn":"CPNfixture_A0001","state":"1",
+            "currentTime":"12","duration":"60"
+        }), controller);
+        p.event_from_session("onStateChange", &json!({
+            "cpn":"CPNfixture_A0001","state":"1","currentTime":"13","duration":"60"
+        }), controller);
+        assert_eq!(p.pos, 13.);
+        p.event_from_session("nowPlaying", &json!({
+            "videoId":"lmnopqrstuv","cpn":"CPNfixture_B0002","state":"1",
+            "currentTime":"5","duration":"120"
+        }), controller);
+        assert_eq!(p.state.lock().unwrap()["video_id"], "lmnopqrstuv");
+        assert_eq!(p.pos, 5.);
+        p
+    }
+    #[test]
+    fn cpn_same_reader_current_frame_updates_position() {
+        let mut p = cpn_same_reader_successive_titles();
+        let generation = p.lookup_generation;
+        p.event_from_session("onStateChange", &json!({
+            "cpn":"CPNfixture_B0002","state":"1","currentTime":"6","duration":"120"
+        }), Some("fixture-controller"));
+        assert_eq!(p.pos, 6.);
+        assert_eq!(p.lookup_generation, generation);
+        let state = p.state.lock().unwrap();
+        assert_eq!(state["video_id"], "lmnopqrstuv");
+        assert_eq!(state["duration"], 120.);
+        assert_eq!(state["playback"], 1);
+    }
+    #[test]
+    fn cpn_same_reader_retired_frame_must_not_mutate_current_playback() {
+        let mut p = cpn_same_reader_successive_titles();
+        let generation = p.lookup_generation;
+        p.event_from_session("onStateChange", &json!({
+            "cpn":"CPNfixture_A0001","state":"2","currentTime":"40","duration":"60"
+        }), Some("fixture-controller"));
+        let state = p.state.lock().unwrap();
+        assert_eq!(state["video_id"], "lmnopqrstuv");
+        // The old frame has no explicit videoId, but its previously observed
+        // nonce belongs to A. B must not inherit A's duration/state/position.
+        assert_eq!((p.pos, state["duration"].as_f64(), state["playback"].as_i64()),
+                   (5., Some(120.), Some(1)));
+        assert_eq!(p.lookup_generation, generation);
+    }
     #[test]
     fn automatic_admission_reason_not_inferred_from_later_status(){
         let mut p=player();ready_playback(&mut p);p.event("adPlaying",&json!({"adVideoId":"01234567890","adState":1,"isSkipEnabled":true}));
@@ -4172,6 +4224,45 @@ mod tests {
         let s=p.state.lock().unwrap();
         assert_eq!(command(&s,&json!({"action":"skip_segment","value":0})).unwrap().1["newTime"],30.);
         assert!(p.seek.is_none());
+    }
+    // Exercise exact-video response extraction, existing merge policy and
+    // generation-checked lookup delivery without requesting an actual API.
+    fn duration_response_fixture(rows:Vec<Value>,duration:f64)->(Player,Option<(String,Value)>){
+        let mut p=player(); // segment retry deliberately deferred by fixture
+        let id="abcdefghijk";
+        p.event("nowPlaying",&json!({"videoId":id,"state":1,"currentTime":12,"duration":duration}));
+        let title=p.title.test_pending(); // hold optional title worker offline
+        assert!(p.tick().is_none());
+        let key=p.lookup_diag_key.clone();
+        let generation=p.lookup_generation;
+        let data=json!([{"videoID":"01234567890","segments":[]},{"videoID":id,"segments":rows}]);
+        let items=segment_items(&data,id).unwrap().unwrap();
+        let plan=segment_modes::Plan::from_policy(&p.state.lock().unwrap()["policy_overrides"]);
+        let list=segment_modes::merge_items(&plan,items,1.);
+        let(tx,rx)=mpsc::channel();p.lookup=Some(rx);p.lookup_key=key.clone();
+        tx.send(LookupReply::Segments(generation,key,list,"ready",Some(1))).unwrap();
+        let action=p.tick();
+        drop(title);drop(tx);
+        (p,action)
+    }
+    #[test]
+    fn segment_submission_duration_mismatch_cannot_trigger_auto_seek(){
+        for submitted in [Value::Null,json!(0),json!(89.),json!(91.)] {
+            let mut row=json!({"category":"sponsor","segment":[10.,20.],"UUID":"fixture","actionType":"skip"});
+            if !submitted.is_null(){row["videoDuration"]=submitted;}
+            let(_,action)=duration_response_fixture(vec![row],90.);
+            assert_eq!(action,Some(("seekTo".into(),json!({"newTime":20.}))),"unknown or within one-second duration tolerance must remain eligible");
+        }
+        let row=json!({"category":"sponsor","segment":[10.,20.],"UUID":"stale","actionType":"skip","videoDuration":120.});
+        let(_,action)=duration_response_fixture(vec![row],90.);
+        assert!(action.is_none(),"same video ID but stale submission duration must not authorize seek: {action:?}");
+    }
+    #[test]
+    fn segment_duration_mismatch_cannot_extend_valid_overlap(){
+        let valid=json!({"category":"sponsor","segment":[10.,14.],"UUID":"valid","actionType":"skip","videoDuration":90.});
+        let stale=json!({"category":"sponsor","segment":[13.,20.],"UUID":"stale","actionType":"skip","videoDuration":120.});
+        let(_,action)=duration_response_fixture(vec![valid,stale],90.);
+        assert_eq!(action,Some(("seekTo".into(),json!({"newTime":14.}))),"stale source interval must not extend a valid automatic interval");
     }
     #[test]
     fn segments_once() {
