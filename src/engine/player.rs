@@ -7215,3 +7215,232 @@ fn reconnect_grace_pending_policy_reset_and_cap_are_fail_closed(){
     reconnect_grace_roster(&mut p,"exact");reconnect_grace_main(&mut p,42);
     assert!(p.tick().is_none());assert!(!p.owned);
 }
+
+
+// Independent controller x auto-mute behavior characterization.
+// Test-only: no production policy change, network, or real TV commands.
+#[cfg(test)]
+fn matrix_roster(p:&mut Player,count:usize){
+    let mut rows=vec![json!({"type":"LOUNGE_SCREEN"})];
+    for i in 0..count{rows.push(json!({"type":"REMOTE_CONTROL","id":format!("matrix-{i}"),"name":format!("Controller {i}")}));}
+    p.event("loungeStatus",&json!({"devices":rows}));
+}
+#[cfg(test)]
+fn matrix_player(controller:&str,mode:&str,count:usize,muted:bool)->Player{
+    let mut p=auto_mute_player();set_mode(&mut p,mode);
+    p.state.lock().unwrap()["policy_overrides"]["controller_mode"]=json!(controller);
+    matrix_roster(&mut p,count);
+    p.event("onVolumeChanged",&json!({"volume":42,"muted":muted}));
+    p
+}
+#[cfg(test)]
+fn matrix_ad(p:&mut Player,skip:bool,ad:&str){
+    p.event("adPlaying",&json!({"adState":1,"adVideoId":ad,"isSkipEnabled":skip,"isSkippable":skip,"adCurrentTime":1,"adDuration":30}));
+}
+#[cfg(test)]
+fn matrix_main(p:&mut Player,state:i64){
+    p.event("nowPlaying",&json!({"state":state,"videoId":"abcdefghijk","currentTime":2,"duration":120}));
+}
+#[cfg(test)]
+fn matrix_can_mute(controller:&str,mode:&str,count:usize)->bool{
+    controller!="passive"&&mode!="off"&&!(controller=="cooperative"&&count>1)&&
+        (mode!="aggressive"||count==1)
+}
+#[cfg(test)]
+fn matrix_is_volume(action:&Option<(String,Value)>,muted:bool)->bool{
+    action.as_ref().is_some_and(|(cmd,args)|cmd=="setVolume"&&args["muted"]==muted)
+}
+#[test]
+fn controller_mute_matrix_ad_startup_skip_restore(){
+    for controller in ["cooperative","standard","passive"]{
+        for mode in ["off","normal","aggressive"]{
+            for count in [1,2,3]{
+                let eligible=matrix_can_mute(controller,mode,count);
+                let context=format!("{controller}/{mode}/roster={count}");
+                let mut p=matrix_player(controller,mode,count,false);
+                matrix_main(&mut p,1);
+                matrix_ad(&mut p,false,"01234567890");
+                let action=p.tick();
+                assert_eq!(matrix_is_volume(&action,true),eligible,"ad mute {context}: {action:?}");
+                if eligible{
+                    assert!(p.owned);
+                    p.event("onVolumeChanged",&json!({"volume":42,"muted":true}));
+                    p.event("onAdStateChange",&json!({"adState":0}));
+                    matrix_main(&mut p,3);
+                    assert!(!matrix_is_volume(&p.tick(),false),"default no early restore {context}");
+                    matrix_main(&mut p,2);
+                    assert_eq!(matrix_is_volume(&p.tick(),false),mode=="normal","paused restore {context}");
+                    if mode=="normal"{p.event("onVolumeChanged",&json!({"volume":42,"muted":false}));}
+                    matrix_main(&mut p,1);
+                    assert_eq!(matrix_is_volume(&p.tick(),false),mode=="aggressive","playing restore {context}");
+                    if mode=="aggressive"{p.event("onVolumeChanged",&json!({"volume":42,"muted":false}));}
+                    assert!(!p.owned,"ownership released {context}");
+                }else{assert!(!p.owned,"never own blocked mute {context}");}
+                let mut p=matrix_player(controller,mode,count,false);
+                matrix_main(&mut p,3);
+                assert_eq!(matrix_is_volume(&p.tick(),true),eligible&&mode=="aggressive","starting {context}");
+                let mut p=matrix_player(controller,mode,count,false);
+                matrix_main(&mut p,1);matrix_ad(&mut p,true,"01234567890");
+                let action=p.tick();
+                assert_eq!(action.as_ref().is_some_and(|(cmd,_)|cmd=="skipAd"),controller!="passive","native skip independence {context}: {action:?}");
+            }
+        }
+    }
+}
+#[test]
+fn controller_mute_matrix_premute_and_manual_override(){
+    for controller in ["cooperative","standard","passive"]{
+        for mode in ["off","normal","aggressive"]{
+            for count in [1,2,3]{
+                let context=format!("{controller}/{mode}/roster={count}");
+                let mut p=matrix_player(controller,mode,count,true);
+                matrix_main(&mut p,1);matrix_ad(&mut p,false,"01234567890");
+                assert!(!matrix_is_volume(&p.tick(),true));assert!(!p.owned,"pre-muted ownership {context}");
+                p.event("onAdStateChange",&json!({"adState":0}));matrix_main(&mut p,1);
+                assert!(!matrix_is_volume(&p.tick(),false),"pre-muted restore {context}");
+                if !matrix_can_mute(controller,mode,count){continue;}
+                let mut p=matrix_player(controller,mode,count,false);
+                matrix_main(&mut p,1);matrix_ad(&mut p,false,"01234567890");
+                assert!(matrix_is_volume(&p.tick(),true));p.event("onVolumeChanged",&json!({"volume":42,"muted":true}));
+                p.event("onVolumeChanged",&json!({"volume":39,"muted":true}));
+                assert!(!p.owned,"external volume overrides ownership {context}");
+                p.event("onAdStateChange",&json!({"adState":0}));matrix_main(&mut p,1);
+                assert!(!matrix_is_volume(&p.tick(),false),"external volume respected {context}");
+                let mut p=matrix_player(controller,mode,count,false);
+                matrix_main(&mut p,1);matrix_ad(&mut p,false,"01234567890");
+                assert!(matrix_is_volume(&p.tick(),true));p.event("onVolumeChanged",&json!({"volume":42,"muted":true}));
+                p.event("onVolumeChanged",&json!({"volume":42,"muted":false}));
+                p.last_mute_at=Some(Instant::now()-Duration::from_secs(1));
+                assert!(!p.owned);assert!(!matrix_is_volume(&p.tick(),true),"external unmute respected in same ad {context}");
+            }
+        }
+    }
+}
+#[test]
+fn controller_mute_matrix_roster_join_leave_owned_restore(){
+    for controller in ["cooperative","standard"]{
+        for mode in ["normal","aggressive"]{
+            let context=format!("{controller}/{mode}");
+            let mut p=matrix_player(controller,mode,1,false);
+            matrix_main(&mut p,1);matrix_ad(&mut p,false,"01234567890");
+            assert!(matrix_is_volume(&p.tick(),true));p.event("onVolumeChanged",&json!({"volume":42,"muted":true}));
+            matrix_roster(&mut p,2);
+            p.event("onAdStateChange",&json!({"adState":0}));matrix_main(&mut p,1);
+            let allowed=controller=="standard"&&mode=="normal";
+            assert_eq!(matrix_is_volume(&p.tick(),false),allowed,"join before restore {context}");
+            if allowed{p.event("onVolumeChanged",&json!({"volume":42,"muted":false}));}
+            else{
+                assert!(p.owned,"blocked restore retains ownership {context}");
+                matrix_roster(&mut p,1);
+                p.event("onVolumeChanged",&json!({"volume":42,"muted":true}));
+                matrix_main(&mut p,1);
+                assert!(matrix_is_volume(&p.tick(),false),"leave permits outstanding owned restore {context}");
+                p.event("onVolumeChanged",&json!({"volume":42,"muted":false}));
+            }
+            assert!(!p.owned);
+        }
+    }
+}
+#[test]
+fn controller_mute_matrix_uncertain_ack_and_consecutive_ads(){
+    for controller in ["cooperative","standard"]{
+        for mode in ["normal","aggressive"]{
+            for count in [1,2]{
+                if !matrix_can_mute(controller,mode,count){continue;}
+                let context=format!("{controller}/{mode}/roster={count}");
+                let mut p=matrix_player(controller,mode,count,false);
+                matrix_main(&mut p,1);matrix_ad(&mut p,false,"01234567890");
+                assert!(matrix_is_volume(&p.tick(),true));
+                p.auto_command_failed("setVolume");assert!(p.owned);
+                assert_eq!(p.state.lock().unwrap()["ad_mute_reason"],"transport_failed");
+                p.event("onVolumeChanged",&json!({"volume":42,"muted":true}));
+                p.event("onAdStateChange",&json!({"adState":0}));matrix_main(&mut p,1);
+                assert!(matrix_is_volume(&p.tick(),false),"uncertain mute recovery {context}");
+                matrix_ad(&mut p,false,"11234567890");
+                assert!(!matrix_is_volume(&p.tick(),false),"no restore over second ad {context}");
+                p.event("onVolumeChanged",&json!({"volume":42,"muted":false}));
+                p.last_mute_at=Some(Instant::now()-Duration::from_secs(1));
+                assert!(matrix_is_volume(&p.tick(),true),"delayed ack re-mute in next ad {context}");
+                p.event("onVolumeChanged",&json!({"volume":42,"muted":true}));
+                p.event("onAdStateChange",&json!({"adState":0}));matrix_main(&mut p,1);
+                assert!(matrix_is_volume(&p.tick(),false));
+                p.event("onVolumeChanged",&json!({"volume":42,"muted":false}));assert!(!p.owned);
+            }
+        }
+    }
+}
+#[test]
+fn controller_mute_matrix_early_identity_ownership_and_shared_guard(){
+    for controller in ["cooperative","standard","passive"]{
+        for mode in ["off","normal","aggressive"]{
+            for count in [1,2]{
+                for expected in [None,Some("abcdefghijk"),Some("ABCDEFGHIJK")]{
+                    for marked in [false,true]{
+                        let mut p=matrix_player(controller,mode,count,false);
+                        p.state.lock().unwrap()["policy_overrides"]["early_audio_restore"]=json!("1");
+                        matrix_main(&mut p,1);
+                        p.event("adPlaying",&json!({"adState":1,"adVideoId":"12345678901","contentVideoId":expected,"isSkipEnabled":false}));
+                        let eligible=matrix_can_mute(controller,mode,count);
+                        assert_eq!(matrix_is_volume(&p.tick(),true),eligible);
+                        if eligible{p.event("onVolumeChanged",&json!({"volume":42,"muted":true}));}
+                        p.event("onAdStateChange",&json!({"adState":0}));
+                        early_content_start(&mut p,"abcdefghijk",marked);
+                        let expected_early=eligible&&count==1&&(!marked||expected==Some("abcdefghijk"));
+                        assert_eq!(matrix_is_volume(&p.tick(),false),expected_early,
+                            "early {controller}/{mode}/roster={count}/hint={expected:?}/marked={marked}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn controller_mute_matrix_reconnect_requires_complete_owned_volume(){
+    for controller in ["cooperative","standard"]{
+        for mode in ["normal","aggressive"]{
+            for count in [1,2]{
+                if !matrix_can_mute(controller,mode,count){continue;}
+                let context=format!("{controller}/{mode}/roster={count}");
+                for changed in [false,true]{
+                    let mut p=matrix_player(controller,mode,count,false);
+                    matrix_main(&mut p,1);matrix_ad(&mut p,false,"01234567890");
+                    assert!(matrix_is_volume(&p.tick(),true));p.event("onVolumeChanged",&json!({"volume":42,"muted":true}));
+                    p.disconnect("network_error");p.reset();
+                    matrix_roster(&mut p,count);
+                    p.event("onVolumeChanged",&json!({"muted":true}));
+                    p.event("onVolumeChanged",&json!({"volume":42}));
+                    matrix_main(&mut p,1);
+                    assert!(!matrix_is_volume(&p.tick(),false),"partial reconnect sample {context}");
+                    assert!(p.owned);
+                    p.event("onVolumeChanged",&json!({"volume":if changed{39}else{42},"muted":true}));
+                    assert_eq!(matrix_is_volume(&p.tick(),false),!changed,"complete reconnect sample {context}");
+                    if !changed{p.event("onVolumeChanged",&json!({"volume":42,"muted":false}));}
+                    assert!(!p.owned);
+                }
+            }
+        }
+    }
+}
+#[test]
+fn controller_mute_matrix_cooperative_join_during_restore_characterization(){
+    // Characterize the existing behavior, not a desired new policy:
+    // mere join while an owned restore is pending cancels the episode,
+    // then leaving while the same Playing frame continues does not
+    // immediately rearm. This may strand owned mute until next transition.
+    for mode in ["normal","aggressive"]{
+        let mut p=matrix_player("cooperative",mode,1,false);
+        matrix_main(&mut p,1);matrix_ad(&mut p,false,"01234567890");
+        assert!(matrix_is_volume(&p.tick(),true));p.event("onVolumeChanged",&json!({"volume":42,"muted":true}));
+        p.event("onAdStateChange",&json!({"adState":0}));matrix_main(&mut p,1);
+        assert!(matrix_is_volume(&p.tick(),false));assert!(p.restore.is_some());
+        matrix_roster(&mut p,2);
+        assert!(!matrix_is_volume(&p.tick(),false));
+        assert!(p.owned&&p.restore.is_none()&&p.audio_suppressed);
+        matrix_roster(&mut p,1);
+        p.event("onVolumeChanged",&json!({"volume":42,"muted":true}));
+        matrix_main(&mut p,1);
+        assert!(!matrix_is_volume(&p.tick(),false),"same-main restore remains suppressed");
+        assert!(p.owned);
+    }
+}
