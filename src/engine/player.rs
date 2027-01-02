@@ -811,6 +811,9 @@ pub struct Player {
     pending_video: String,
     // Optional playback-instance evidence, private to this receiver reader.
     playback_nonce: Option<(String,String)>,
+    // Display-only last accepted loaded position and its own freshness.
+    buffer_sample: Option<(Instant,f64)>,
+    buffer_nonce_ready: bool,
     retired_playback_nonces: std::collections::VecDeque<String>,
     nav: Value,
     pending: Option<(Value, Value, Value, Instant)>,
@@ -925,6 +928,8 @@ impl Player {
             offset,
             pending_video: String::new(),
             playback_nonce: None,
+            buffer_sample: None,
+            buffer_nonce_ready: false,
             retired_playback_nonces: Default::default(),
             nav: json!({}),
             pending: None,
@@ -1204,6 +1209,7 @@ impl Player {
         self.seek_write_active.as_ref().is_some_and(|active|active.load(Ordering::Acquire))
     }
     fn reserve_seek_write(&mut self,s:&mut Value){
+        self.clear_buffer(s);self.buffer_nonce_ready=false;
         let active=Arc::new(AtomicBool::new(true));
         self.seek_write_active=Some(active.clone());
         self.seek_write_ticket=Some(AutomaticWriteTicket(active));
@@ -1380,6 +1386,7 @@ impl Player {
     }
     pub fn disconnect(&mut self, reason: &str) {
         self.playback_nonce=None;self.retired_playback_nonces.clear();
+        self.buffer_sample=None;self.buffer_nonce_ready=false;
         self.invalidate_speed_anchor();
         self.recovery_volume_matching=false;
         self.recovery_grace_until=None;
@@ -1393,6 +1400,7 @@ impl Player {
         Self::clear_receiver_name(&mut s);
         super::current_channel::invalidate(&mut s);
         self.title.invalidate("",&mut s);
+        if let Some(o)=s.as_object_mut(){o.remove("buffered_fraction");}
         self.segment_duration=None;self.segment_source=None;
         s["segments"]=json!([]);
         if self.speed_projection_invalid{s["position_known"]=json!(false);}
@@ -1405,6 +1413,7 @@ impl Player {
     /// scheduled delay before the next attempt.
     pub fn set_retry(&mut self, count: u32, wait_ms: u64, reason: &str) {
         self.playback_nonce=None;self.retired_playback_nonces.clear();
+        self.buffer_sample=None;self.buffer_nonce_ready=false;
         self.invalidate_speed_anchor();
         self.recovery_volume_matching=false;
         self.recovery_grace_until=None;
@@ -1417,6 +1426,7 @@ impl Player {
         Self::clear_receiver_name(&mut s);
         super::current_channel::invalidate(&mut s);
         self.title.invalidate("",&mut s);
+        if let Some(o)=s.as_object_mut(){o.remove("buffered_fraction");}
         self.segment_duration=None;self.segment_source=None;
         s["segments"]=json!([]);
         if self.speed_projection_invalid{s["position_known"]=json!(false);}
@@ -1433,6 +1443,7 @@ impl Player {
     /// is due now. Auto Mute ownership handling is unchanged.
     pub fn reset(&mut self) {
         self.playback_nonce=None;self.retired_playback_nonces.clear();
+        self.buffer_sample=None;self.buffer_nonce_ready=false;
         self.speed_anchor=None;self.speed_projection_invalid=false;
         // A command outstanding at session replacement may have reached
         // the screen. Never erase that uncertainty by subsequently clearing
@@ -1512,6 +1523,7 @@ impl Player {
         }
         let mut s = self.state.lock().unwrap();
         self.title.invalidate("",&mut s);
+        if let Some(o)=s.as_object_mut(){o.remove("buffered_fraction");}
         Self::clear_receiver_name(&mut s);
         super::current_channel::invalidate(&mut s);
         let reset_action=if s["command_pending"] == true {
@@ -1658,6 +1670,61 @@ impl Player {
         self.retire_playback_nonce();
         self.playback_nonce=Some((n.into(),id.into()));
     }
+    fn clear_buffer(&mut self,s:&mut Value){
+        self.buffer_sample=None;
+        if let Some(o)=s.as_object_mut(){o.remove("buffered_fraction");}
+    }
+    fn buffer_ready(&self,s:&Value)->bool{
+        s["connection"]=="connected"&&s["playback"]==1&&s["position_known"]==true
+            &&self.ad.is_none()&&s["ad_active"]==false&&self.pending_video.is_empty()
+            &&self.pending.is_none()&&s["command_pending"]==false&&s["auto_seek_pending"]==false&&self.seek.is_none()&&!self.seek_write_pending()
+            &&self.playback_nonce.as_ref().is_some_and(|(_,id)|s["video_id"]==id.as_str())
+    }
+    fn observe_buffer(&mut self,name:&str,d:&Value){
+        // Only a complete accepted content sample can publish. Missing
+        // loadedTime/CPN never means that the video is fully buffered.
+        if !matches!(name,"nowPlaying"|"onStateChange"){return;}
+        let state=self.state.clone();let s=state.lock().unwrap();
+        if !matches!(num(&d["state"]),Some(1.|2.))||s["command_pending"]!=false||
+            s["auto_seek_pending"]!=false||self.pending.is_some()||self.seek.is_some()||
+            self.seek_write_pending()||self.speed_projection_invalid||!self.pending_video.is_empty()||
+            self.ad.is_some()||s["ad_active"]!=false{
+            self.buffer_nonce_ready=false;return;
+        }
+        drop(s);
+        let Some(nonce)=Self::content_playback_nonce(name,d)else{self.buffer_nonce_ready=false;return;};
+        let Some((active,id))=self.playback_nonce.as_ref()else{self.buffer_nonce_ready=false;return;};
+        if nonce!=active||d.get("videoId").is_some_and(|v|v.as_str()!=Some(id.as_str())){
+            self.buffer_nonce_ready=false;return;
+        }
+        // A new explicit current sample restores proof after ambiguous
+        // content or navigation. Never extend it from a stale idless nonce.
+        if d.get("videoId").is_some()&&matches!(num(&d["state"]),Some(1.|2.)){
+            let state=self.state.clone();let s=state.lock().unwrap();
+            self.buffer_nonce_ready=s["video_id"]==id.as_str()&&self.ad.is_none()&&s["ad_active"]==false
+                &&self.pending_video.is_empty()&&num(&d["currentTime"]).zip(num(&d["duration"]))
+                    .is_some_and(|(p,d)|p>=0.&&d>0.&&p<=d&&self.pos==p);
+        }
+        if !self.buffer_nonce_ready||num(&d["state"])!=Some(1.){return;}
+        let Some((pos,loaded,duration))=num(&d["currentTime"]).zip(num(&d["loadedTime"]))
+            .zip(num(&d["duration"])).map(|((p,l),d)|(p,l,d))else{return;};
+        if pos<0.||duration<=0.||loaded<pos||loaded>duration||self.pos!=pos{return;}
+        let state=self.state.clone();let mut s=state.lock().unwrap();
+        if !self.buffer_ready(&s)||self.sample.elapsed()>=Duration::from_secs(15)
+            ||num(&s["duration"])!=Some(duration){return;}
+        self.buffer_sample=Some((self.sample,loaded));
+        s["buffered_fraction"]=json!(loaded/duration);
+    }
+    fn expire_buffer(&mut self,s:&mut Value,now:Instant,pos:f64){
+        if s["command_pending"]!=false||s["auto_seek_pending"]!=false||self.pending.is_some()
+            ||self.seek.is_some()||self.seek_write_pending()||self.speed_projection_invalid
+            ||!self.pending_video.is_empty()||self.ad.is_some()||s["ad_active"]!=false
+            ||!matches!(num(&s["playback"]),Some(1.|2.)){self.buffer_nonce_ready=false;}
+        if self.buffer_sample.is_some_and(|(at,loaded)|
+            now.saturating_duration_since(at)>=Duration::from_secs(15)||!pos.is_finite()||pos>loaded)
+            ||(self.buffer_sample.is_some()&&(!self.buffer_ready(s)||s.get("buffered_fraction").is_none()))
+        {self.clear_buffer(s);}
+    }
     pub fn event(&mut self, name: &str, d: &Value){self.event_from_session(name,d,None)}
     pub fn event_from_session(&mut self,name:&str,d:&Value,controller:Option<&str>){
         if !valid_receiver_event(name, d) {
@@ -1667,6 +1734,7 @@ impl Player {
         if self.reject_playback_nonce(name,d){return;}
         self.apply_event(name, d,controller);
         self.observe_playback_nonce(name,d);
+        self.observe_buffer(name,d);
         self.confirm(name, d);
     }
     fn apply_event(&mut self, name: &str, d: &Value,controller:Option<&str>) {
@@ -1702,6 +1770,14 @@ impl Player {
                 // Playback-state evidence only; a currentTime-only,
                 // roster or heartbeat frame does not refresh this.
                 self.playback_at = Some(Instant::now());
+            }
+        }
+        // Clear in the same locked event update before any state transition.
+        // A complete current CPN sample may republish after nonce binding.
+        if matches!(name,"nowPlaying"|"onStateChange"|"adPlaying"|"onAdStateChange")||matches!(code,1081|1082){
+            self.clear_buffer(&mut s);
+            if matches!(name,"adPlaying"|"onAdStateChange")||!matches!(num(&d["state"]),Some(1.|2.)){
+                self.buffer_nonce_ready=false;
             }
         }
         let ad_code = num(&d["adState"]).unwrap_or(code as f64) as i32;
@@ -2321,6 +2397,7 @@ impl Player {
                         super::current_channel::invalidate(&mut s);
                     }
                     self.pending_video = id.into();
+                    self.clear_buffer(&mut s);self.buffer_nonce_ready=false;
                     self.title.cancel_next(Some(id));
                     self.invalidate_speed_anchor_in(&mut s);
                     self.nav = d.clone();
@@ -2336,6 +2413,7 @@ impl Player {
         {
             if self.pending_video!=id{super::current_channel::invalidate(&mut s);}
             self.pending_video = id.into();
+            self.clear_buffer(&mut s);self.buffer_nonce_ready=false;
             self.title.cancel_next(Some(id));
             self.invalidate_speed_anchor_in(&mut s);
             self.nav = d.clone();
@@ -2421,6 +2499,9 @@ impl Player {
             && r["_command_ticket"] != s["_command_ticket"] {
                 drop(s);self.debug_manual(action,"not_dispatched",Some("stale_request"),None);return None;
             }
+        // Once a matching admitted command reaches this worker, revoke
+        // the display proof even if dispatch subsequently fails.
+        self.clear_buffer(&mut s);self.buffer_nonce_ready=false;
         let mut failure="state_changed";
         if s["command_pending"] == true
             && s["connection"] == "connected"
@@ -2664,6 +2745,7 @@ impl Player {
     fn invalidate_speed_anchor_in(&mut self,s:&mut Value){
         self.invalidate_speed_anchor();
         if self.speed_projection_invalid{
+            self.clear_buffer(s);self.buffer_nonce_ready=false;
             if s["position_known"]==true{super::current_channel::invalidate(s);}
             s["position_known"]=json!(false);
         }
@@ -2699,6 +2781,7 @@ impl Player {
             self.speed_anchor=None;self.speed_projection_invalid=true;
             if s["position_known"]==true{super::current_channel::invalidate(s);}
             s["position_known"]=json!(false);
+            self.clear_buffer(s);self.buffer_nonce_ready=false;
         }
         s["speed"]=json!(new);
     }
@@ -2799,6 +2882,7 @@ impl Player {
         if s["position_known"] == true {
             s["position"] = json!(pos)
         }
+        self.expire_buffer(&mut s,now,pos);
         let undo_target=self.undo.target(super::segment_undo::Epoch(self.lookup_generation),text(&s["video_id"]),pos,super::segment_undo::now_ms(),self.sample.elapsed()<Duration::from_secs(5)&&self.ad.is_none()&&s["ad_active"]==false&&s["position_known"]==true);
         s["undo_segment_available"]=json!(undo_target.is_some());
         if let Some(target)=undo_target{s["_undo_segment_target"]=json!(target);}else if let Some(o)=s.as_object_mut(){o.remove("_undo_segment_target");}
@@ -3460,6 +3544,88 @@ mod tests {
     fn ready_playback(p:&mut Player){
         p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1,"currentTime":12,"duration":60}));
         p.event("onVolumeChanged",&json!({"volume":42,"muted":false}));
+    }
+    fn buffer_frame(p:&mut Player,pos:f64,loaded:f64,duration:f64){
+        p.event("nowPlaying",&json!({"videoId":"abcdefghijk","cpn":"CPNfixture_A0001","state":1,
+            "currentTime":pos,"loadedTime":loaded,"duration":duration}));
+    }
+    fn buffer_value(p:&Player)->Option<f64>{p.state.lock().unwrap().get("buffered_fraction").and_then(Value::as_f64)}
+    #[test]
+    fn buffer_accepts_only_complete_current_playing_samples(){
+        let mut p=player();buffer_frame(&mut p,12.,30.,60.);assert_eq!(buffer_value(&p),Some(0.5));
+        p.event("onStateChange",&json!({"cpn":"CPNfixture_A0001","state":"1","currentTime":"14","loadedTime":"31","duration":"60"}));
+        assert_eq!(buffer_value(&p),Some(31./60.));
+        for bad in [Value::Null,json!("NaN"),json!(-1.),json!(13.),json!(61.),json!({})] {
+            p.event("onStateChange",&json!({"cpn":"CPNfixture_A0001","state":1,"currentTime":14.,
+                "loadedTime":bad,"duration":60.}));assert_eq!(buffer_value(&p),None);
+            buffer_frame(&mut p,12.,30.,60.);assert_eq!(buffer_value(&p),Some(0.5));
+        }
+        p.event("onStateChange",&json!({"cpn":"CPNfixture_A0001","state":1,"currentTime":14.,"duration":60.}));
+        assert_eq!(buffer_value(&p),None);
+        buffer_frame(&mut p,0.,0.,60.);assert_eq!(buffer_value(&p),Some(0.));
+        p.event("nowPlaying",&json!({"videoId":"abcdefghijk","cpn":"CPNfixture_A0001","state":3,"currentTime":0,"loadedTime":0,"duration":0}));
+        assert_eq!(buffer_value(&p),None);
+        for loaded in [0,40] {
+            buffer_frame(&mut p,12.,30.,60.);
+            p.event("onStateChange",&json!({"cpn":"CPNfixture_A0001","state":0,"currentTime":12,"loadedTime":loaded,"duration":60}));
+            assert_eq!(buffer_value(&p),None);
+        }
+    }
+    #[test]
+    fn buffer_nonce_navigation_ad_and_reconnect_are_fail_closed(){
+        let mut p=player();buffer_frame(&mut p,12.,30.,60.);assert!(p.buffer_nonce_ready);
+        p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1,"currentTime":13,"loadedTime":40,"duration":60}));
+        assert_eq!(buffer_value(&p),None);assert!(!p.buffer_nonce_ready);
+        p.event("onStateChange",&json!({"cpn":"CPNfixture_A0001","state":1,"currentTime":14,"loadedTime":40,"duration":60}));
+        assert_eq!(buffer_value(&p),None);
+        buffer_frame(&mut p,12.,30.,60.);
+        p.event("nowPlaying",&json!({"videoId":"abcdefghijk","cpn":"CPNfixture_B0002","state":1,"currentTime":1,"loadedTime":20,"duration":60}));
+        assert_eq!(buffer_value(&p),Some(20./60.));
+        p.event("onStateChange",&json!({"cpn":"CPNfixture_A0001","state":1,"currentTime":15,"loadedTime":50,"duration":60}));
+        assert_eq!(buffer_value(&p),Some(20./60.)); // rejected retired frame cannot change fresh evidence
+        p.event("playlistModified",&json!({"videoId":"lmnopqrstuv"}));assert_eq!(buffer_value(&p),None);
+        p.event("nowPlaying",&json!({"videoId":"lmnopqrstuv","cpn":"CPNfixture_C0003","state":1,"currentTime":2,"loadedTime":30,"duration":60}));
+        assert_eq!(buffer_value(&p),Some(0.5));
+        p.event("adPlaying",&json!({"adVideoId":"01234567890","adState":1,"isSkipEnabled":false}));
+        assert_eq!(buffer_value(&p),None);
+        p.disconnect("network_error");p.reset();p.event("onVolumeChanged",&json!({"muted":false,"volume":42}));
+        p.event("onStateChange",&json!({"cpn":"CPNfixture_C0003","state":1,"currentTime":3,"loadedTime":30,"duration":60}));
+        assert_eq!(buffer_value(&p),None);
+    }
+    #[test]
+    fn buffer_expires_and_never_survives_seek_or_projection_past_loaded(){
+        let mut p=player();buffer_frame(&mut p,12.,30.,60.);
+        let state=p.state.clone();let now=Instant::now();
+        p.expire_buffer(&mut state.lock().unwrap(),now,30.);assert_eq!(buffer_value(&p),Some(0.5));
+        p.expire_buffer(&mut state.lock().unwrap(),now,30.1);assert_eq!(buffer_value(&p),None);
+        buffer_frame(&mut p,12.,30.,60.);
+        p.expire_buffer(&mut state.lock().unwrap(),now+Duration::from_secs(16),12.);assert_eq!(buffer_value(&p),None);
+        buffer_frame(&mut p,12.,30.,60.);
+        p.reserve_seek_write(&mut state.lock().unwrap());assert_eq!(buffer_value(&p),None);
+        p.event("onStateChange",&json!({"cpn":"CPNfixture_A0001","state":1,"currentTime":20,"loadedTime":40,"duration":60}));
+        assert_eq!(buffer_value(&p),None);assert!(!p.buffer_nonce_ready);
+        // Transport has really relinquished the automatic seek ticket.
+        drop(p.take_seek_write_ticket());
+        p.publish_seek_busy(&mut state.lock().unwrap());
+        p.event("onStateChange",&json!({"cpn":"CPNfixture_A0001","state":1,"currentTime":20,"loadedTime":40,"duration":60}));
+        assert_eq!(buffer_value(&p),None);
+        buffer_frame(&mut p,20.,40.,60.);
+        assert_eq!(buffer_value(&p),Some(40./60.));
+        // Stopped/buffering state invalidates even the same CPN proof.
+        for code in [0,3,-2]{
+            p.event("onStateChange",&json!({"cpn":"CPNfixture_A0001","state":code,"currentTime":20,"loadedTime":40,"duration":60}));
+            assert_eq!(buffer_value(&p),None);assert!(!p.buffer_nonce_ready);
+            p.event("onStateChange",&json!({"cpn":"CPNfixture_A0001","state":1,"currentTime":21,"loadedTime":41,"duration":60}));
+            assert_eq!(buffer_value(&p),None);buffer_frame(&mut p,20.,40.,60.);assert!(buffer_value(&p).is_some());
+        }
+        for key in ["command_pending","auto_seek_pending"]{
+            state.lock().unwrap()[key]=Value::Null;
+            buffer_frame(&mut p,20.,40.,60.);assert_eq!(buffer_value(&p),None);assert!(!p.buffer_nonce_ready);
+            state.lock().unwrap()[key]=json!(false);
+            p.event("onStateChange",&json!({"cpn":"CPNfixture_A0001","state":1,"currentTime":21,"loadedTime":41,"duration":60}));
+            assert_eq!(buffer_value(&p),None);
+            buffer_frame(&mut p,20.,40.,60.);assert!(buffer_value(&p).is_some());
+        }
     }
     // Model the published Lounge event shapes: nowPlaying carries explicit
     // videoId + CPN; onStateChange may carry CPN but omit videoId.

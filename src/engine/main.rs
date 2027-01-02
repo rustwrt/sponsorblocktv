@@ -218,6 +218,13 @@ struct Device {
 /// retrying, offline, auth, unknown) is "disconnected", with the
 /// reason/retry detail kept in their own sanitized fields.
 pub fn normalize_connection(s: &mut Value) {
+    // Display-only scalar: omit invalid or unsafe status, never synthesize it.
+    if s.get("buffered_fraction").is_some(){
+        let valid=s["connection"]=="connected"&&s["playback"]==1&&s["position_known"]==true
+            &&s["ad_active"]==false&&s["command_pending"]==false&&s["auto_seek_pending"]==false
+            &&s["buffered_fraction"].as_f64().is_some_and(|v|v.is_finite()&&(0. ..=1.).contains(&v));
+        if !valid{if let Some(o)=s.as_object_mut(){o.remove("buffered_fraction");}}
+    }
     if s.get("last_reported_name").is_some() || s.get("last_reported_name_source").is_some() {
         if player::valid_last_receiver_name(&s["last_reported_name"],&s["last_reported_name_source"],"").is_none(){
             s["last_reported_name"]=Value::Null;s["last_reported_name_source"]=Value::Null;
@@ -390,6 +397,7 @@ fn rpc(devices: &[Device], mut req: Value, server: &mut ipc_v1::Server) -> Resul
         s["command_action"] = action;
         s["command_status"] = json!("pending");
         s["command_pending"] = json!(true);
+        if let Some(o)=s.as_object_mut(){o.remove("buffered_fraction");}
         return Ok(json!({"accepted":true}));
     }
     Err("Unknown device".into())
