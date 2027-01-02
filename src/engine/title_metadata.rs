@@ -27,12 +27,12 @@ impl<'a> PrefetchPermit<'a>{
     }
 }
 impl Drop for PrefetchPermit<'_>{fn drop(&mut self){self.0.store(false,Ordering::Release);}}
-struct Cached {id:String,meta:Option<Value>,at:Instant}
+struct Cached {id:String,meta:Option<Value>,at:Instant,hint_until:Option<Instant>}
 impl Cached{
-    fn fresh(&self)->bool{self.at.elapsed()<if self.meta.is_some(){DISPLAY_TTL}else{RETRY}}
+    fn fresh(&self)->bool{self.hint_until.is_none_or(|until|Instant::now()<until)&&self.at.elapsed()<if self.meta.is_some(){DISPLAY_TTL}else{RETRY}}
 }
 pub(super) struct Reply(pub Value,pub u64);
-struct Request { generation:u64,id:String,rx:mpsc::Receiver<Reply> }
+struct Request { generation:u64,id:String,rx:mpsc::Receiver<Reply>,hint_until:Option<Instant> }
 struct Job(Arc<AtomicBool>);
 impl Drop for Job {fn drop(&mut self){self.0.store(false,Ordering::Release);}}
 
@@ -41,6 +41,7 @@ pub(super) struct Lane {
     request:Option<Request>,in_flight:Option<Arc<AtomicBool>>,
     prefetch_enabled:bool,cache:Vec<Cached>,previous_id:String,
     targets:Vec<String>,attempted:Vec<String>,recent:Vec<(String,Instant)>,next_prefetch:Instant,
+    hint_only:bool,hint_admitted:bool,hint_until:Option<Instant>,
     prefetch:Option<Request>,prefetch_in_flight:Option<Arc<AtomicBool>>,
     #[cfg(any(test,feature="handoff-runtime"))] prefetch_task:Option<super::teardown_trial::Cancel>,
     #[cfg(any(test,feature="handoff-runtime"))] task:Option<super::teardown_trial::Cancel>,
@@ -75,7 +76,7 @@ impl Lane {
         let now=Instant::now();
         Self{generation:0,id:String::new(),since:now,retry:now,complete:false,request:None,in_flight:None,
             prefetch_enabled:false,cache:Vec::new(),previous_id:String::new(),targets:Vec::new(),attempted:Vec::new(),recent:Vec::new(),next_prefetch:now,
-            prefetch:None,prefetch_in_flight:None,
+            hint_only:false,hint_admitted:false,hint_until:None,prefetch:None,prefetch_in_flight:None,
             #[cfg(any(test,feature="handoff-runtime"))] prefetch_task:None,
             #[cfg(any(test,feature="handoff-runtime"))] task:None}
     }
@@ -86,6 +87,7 @@ impl Lane {
         lane
     }
     pub(super) fn prefetch_enabled(&self)->bool{self.prefetch_enabled}
+    pub(super) fn generation(&self)->u64{self.generation}
     // Current runtime config is immutable for a Player, and ordinary config
     // reload replaces the worker. Keep disable semantics explicit in the lane.
     fn set_prefetch_enabled(&mut self,enabled:bool){
@@ -94,7 +96,7 @@ impl Lane {
         if !enabled{
             self.cancel_prefetch();
             self.cache.clear();self.previous_id.clear();self.targets.clear();self.attempted.clear();self.recent.clear();
-            self.next_prefetch=Instant::now();
+            self.next_prefetch=Instant::now();self.hint_only=false;self.hint_admitted=false;self.hint_until=None;
         }
     }
     pub(super) fn busy(&self)->bool {
@@ -116,18 +118,33 @@ impl Lane {
     }
     // Cache retains only bounded display records (never control/segment or
     // receiver identity proof). A successful current title also warms Previous.
-    fn remember(&mut self,id:&str,meta:Option<Value>){
-        if !self.prefetch_enabled{return;}
+    fn remember(&mut self,id:&str,meta:Option<Value>){self.remember_until(id,meta,None);}
+    fn remember_until(&mut self,id:&str,meta:Option<Value>,hint_until:Option<Instant>){
+        if !self.prefetch_enabled||hint_until.is_some_and(|until|Instant::now()>=until){return;}
         self.cache.retain(|e|e.fresh()&&e.id!=id);
         if self.cache.len()>=MAX_RECORDS{
             let victim=self.cache.iter().position(|e|e.id!=self.id).unwrap_or(0);
             self.cache.remove(victim);
         }
-        self.cache.push(Cached{id:id.into(),meta,at:Instant::now()});
+        self.cache.push(Cached{id:id.into(),meta,at:Instant::now(),hint_until});
     }
     fn cache_hit(&self,id:&str)->Option<Value>{
         if !self.prefetch_enabled{return None;}
         self.cache.iter().find(|e|e.id==id&&e.fresh()).and_then(|e|e.meta.clone())
+    }
+    fn unconfirmed_hint(&self,id:&str)->bool{
+        self.prefetch_enabled&&self.cache.iter().any(|e|e.id==id&&e.hint_until.is_some()&&e.meta.is_some()&&e.fresh())
+    }
+    /// Only a positive receiver report for this exact new current ID promotes
+    /// a provisional hinted cache entry. Buffering/partial frames do not.
+    pub(super) fn confirm_current_hint(&mut self,id:&str,s:&mut Value){
+        if self.complete||self.id!=id||s["connection"]!="connected"||s["video_id"]!=id||!self.unconfirmed_hint(id){return;}
+        if let Some(meta)=self.cache_hit(id){
+            self.request=None;
+            #[cfg(any(test,feature="handoff-runtime"))]
+            if let Some(task)=self.task.as_ref(){task.stop();}
+            self.apply_ready(s,&meta);self.remember(id,Some(meta));
+        }
     }
     fn apply_ready(&mut self,s:&mut Value,meta:&Value){
         if let Some(title)=bounded(&meta["title"],2048){
@@ -148,10 +165,15 @@ impl Lane {
         self.targets.clear();
         // Only a new confirmed current-video generation resets its two-fetch
         // budget; incidental queue changes cannot open more admissions.
-        if self.id!=id||!valid_id(id){self.attempted.clear();}
+        if self.id!=id||!valid_id(id){self.attempted.clear();self.hint_admitted=false;}
+        self.hint_only=false;self.hint_until=None;
         if self.prefetch_enabled&&valid_id(id)&&s["connection"]=="connected"&&s["video_id"]==id{
             let previous=&self.id;
-            self.cache.retain(|e|e.fresh()&&(e.id==id||e.id==*previous));
+            self.cache.retain(|e|e.fresh()&&if e.hint_until.is_some(){
+                // A provisional entry can cross exactly one transition, to
+                // its own ID only; never preserve it as unconfirmed Previous.
+                e.id==id&&e.id!=*previous
+            }else{e.id==id||e.id==*previous});
             if previous!=id{self.previous_id=previous.clone();}
         }else{self.cache.clear();self.previous_id.clear();self.recent.clear();}
         let now=Instant::now();self.generation=self.generation.wrapping_add(1);self.id=id.into();
@@ -166,7 +188,7 @@ impl Lane {
         for k in ["title_fetch_ms","title_queue_ms","title_ready_ms"]{s[k]=Value::Null;}
         // Only a confirmed new current ID can consume cached display metadata.
         if self.prefetch_enabled&&s["connection"]=="connected"&&s["video_id"]==id{
-            if let Some(meta)=self.cache_hit(id){self.apply_ready(s,&meta);}
+            if !self.unconfirmed_hint(id){if let Some(meta)=self.cache_hit(id){self.apply_ready(s,&meta);}}
         }
     }
     fn can_start(&self)->bool{
@@ -207,12 +229,14 @@ impl Lane {
         #[cfg(any(test,feature="handoff-runtime"))] group:Option<&Arc<super::teardown_trial::TaskGroup>>){
         if self.id!=id{self.invalidate(id,s);}
         self.poll(s);
-        if !self.can_start(){return;}
+        // Briefly defer an unnecessary current lookup during a partial
+        // transition, but never starve the normal current metadata lane.
+        if !self.can_start()||(self.unconfirmed_hint(id)&&self.since.elapsed()<PREFETCH_INTERVAL){return;}
         // Host fixtures explicitly inject deterministic replies; never
         // trigger external requests while running unit tests.
         if cfg!(test){return;}
         let(tx,rx)=mpsc::channel();let id=self.id.clone();let generation=self.generation;
-        self.request=Some(Request{generation,id:id.clone(),rx});
+        self.request=Some(Request{generation,id:id.clone(),rx,hint_until:None});
         s["title_fetch_status"]=json!("pending");s["title_queue_ms"]=json!(millis(self.since));s["title_fetch_ms"]=Value::Null;
         let active=Arc::new(AtomicBool::new(true));self.in_flight=Some(active.clone());
         let job=Job(active);
@@ -260,24 +284,26 @@ impl Lane {
         let req=self.prefetch.take().unwrap();
         if req.generation!=self.generation||!self.targets.contains(&req.id){return;}
         let meta=result.and_then(|Reply(v,_)|bounded(&v["title"],2048).map(|_|display_meta(&v)));
-        self.remember(&req.id,meta);
+        self.remember_until(&req.id,meta,req.hint_until);
     }
-    fn set_targets(&mut self,ids:&[&str]){
+    fn set_targets(&mut self,ids:&[&str]){self.set_targets_mode(ids,None);}
+    fn set_targets_mode(&mut self,ids:&[&str],hint_until:Option<Instant>){
+        let hint_only=hint_until.is_some();
         if !self.prefetch_enabled{return;}
         let mut targets:Vec<String>=Vec::new();
-        for &id in ids.iter().take(2){
+        for &id in ids.iter().take(if hint_only{1}else{2}){
             if valid_id(id)&&id!=self.id&&!targets.iter().any(|t|t==id){targets.push(id.to_owned());}
         }
-        if targets==self.targets{return;}
+        if targets==self.targets&&hint_only==self.hint_only{self.hint_until=hint_until;return;}
         if self.prefetch.as_ref().is_some_and(|r|!targets.contains(&r.id)){self.cancel_prefetch();}
         // Preserve attempted IDs and recent cooldown across transient target
         // lists, even when the queue becomes incomplete and cached rows drop.
         // Keep the current and verified adjacent cache only, not an unbounded
-        // viewing history. Incomplete queues never start new speculative work.
+        // viewing history. A single receiver hint may keep the known previous cache.
         let current=&self.id;let previous=&self.previous_id;
         self.cache.retain(|e|e.fresh()&&(e.id==*current||
-            (if targets.is_empty(){e.id==*previous}else{targets.contains(&e.id)})));
-        self.targets=targets;
+            (if targets.is_empty(){e.id==*previous}else{targets.contains(&e.id)||(hint_only&&e.id==*previous)})));
+        self.targets=targets;self.hint_only=hint_only;self.hint_until=hint_until;
     }
     fn recent_admission(&mut self,id:&str){
         self.recent.retain(|(old,at)|old!=id&&at.elapsed()<RETRY);
@@ -286,26 +312,55 @@ impl Lane {
     }
     fn prefetch_candidate(&self)->Option<String>{
         if !self.prefetch_enabled||!self.complete||self.current_busy()||self.prefetch_busy()||
-            self.attempted.len()>=2||Instant::now()<self.next_prefetch{return None;}
+            self.attempted.len()>=2||(self.hint_only&&(self.hint_admitted||self.hint_until.is_none_or(|until|Instant::now()>=until)))||Instant::now()<self.next_prefetch{return None;}
         self.targets.iter().find(|id|!self.attempted.contains(id)&&
             !self.recent.iter().any(|(old,at)|old==*id&&at.elapsed()<RETRY)&&
             !self.cache.iter().any(|e|e.id==**id&&e.fresh())).cloned()
     }
     pub(super) fn prefetch_tick(&mut self,ids:&[&str],s:&Value,
         #[cfg(any(test,feature="handoff-runtime"))] group:Option<&Arc<super::teardown_trial::TaskGroup>>){
+        self.prefetch_tick_mode(ids,None,s,#[cfg(any(test,feature="handoff-runtime"))] group);
+    }
+    pub(super) fn prefetch_hint(&mut self,id:&str,observed:Instant,s:&Value,
+        #[cfg(any(test,feature="handoff-runtime"))] group:Option<&Arc<super::teardown_trial::TaskGroup>>){
+        self.prefetch_tick_mode(&[id],Some(observed+DISPLAY_TTL),s,#[cfg(any(test,feature="handoff-runtime"))] group);
+    }
+    /// A changed/withdrawn receiver hint must not retain its unverified result.
+    /// A complete verified queue remains independently authoritative.
+    pub(super) fn discard_hint(&mut self){
+        if self.hint_only{self.set_targets(&[]);}
+        // A partial transition may have left hint_only=false, while the
+        // cache entry itself is still provisional. Explicit receiver
+        // withdrawal always revokes it, never ordinary confirmed metadata.
+        self.cache.retain(|e|e.hint_until.is_none());
+        // Queue verification can change target mode while the original
+        // hinted request is still running; withdrawal revokes the origin.
+        if self.prefetch.as_ref().is_some_and(|r|r.hint_until.is_some()){self.cancel_prefetch();}
+    }
+    /// A temporary loss of main proof is not authorization to fetch. Retain
+    /// only an already completed fresh hint across the transition; expiry
+    /// and explicit withdrawal still discard it, with no new admission.
+    pub(super) fn hold_completed_hint(&mut self)->bool{
+        if !self.hint_only{return false;}
+        self.cancel_prefetch();self.reap_prefetch();
+        if self.cache.iter().any(|e|self.targets.contains(&e.id)&&e.hint_until.is_some()&&e.meta.is_some()&&e.fresh()){return true;}
+        self.discard_hint();false
+    }
+    fn prefetch_tick_mode(&mut self,ids:&[&str],hint_until:Option<Instant>,s:&Value,
+        #[cfg(any(test,feature="handoff-runtime"))] group:Option<&Arc<super::teardown_trial::TaskGroup>>){
         // Called after current display and all higher-priority action selection.
         // A speculative reply never receives mutable state and cannot publish.
         if !self.prefetch_enabled||s["connection"]!="connected"||s["video_id"]!=self.id||s["ad_active"]!=false{
             self.cancel_prefetch();self.reap_prefetch();return;
         }
-        self.set_targets(ids);
+        self.set_targets_mode(ids,hint_until);
         self.poll_prefetch();
         let Some(id)=self.prefetch_candidate()else{return;};
         if cfg!(test){return;}
         let Some(permit)=PrefetchPermit::try_get(&PREFETCH_ACTIVE)else{return;};
         if !reserve_interval(&PREFETCH_LAST,Instant::now()){return;}
         let(tx,rx)=mpsc::channel();let generation=self.generation;
-        self.prefetch=Some(Request{generation,id:id.clone(),rx});
+        self.prefetch=Some(Request{generation,id:id.clone(),rx,hint_until});
         let active=Arc::new(AtomicBool::new(true));self.prefetch_in_flight=Some(active.clone());
         let job=Job(active);
         let target=id.clone();
@@ -334,17 +389,20 @@ impl Lane {
         }else{thread::Builder::new().name("title-prefetch".into()).spawn(move ||fetch(None)).is_ok()};
         // Failed admission is not a network failure; defer without hot polling.
         self.next_prefetch=Instant::now()+PREFETCH_INTERVAL;
-        if admitted{self.recent_admission(&id);self.attempted.push(id);}else{self.prefetch=None;}
+        if admitted{if hint_until.is_some(){self.hint_admitted=true;}self.recent_admission(&id);self.attempted.push(id);}else{self.prefetch=None;}
     }
     #[cfg(test)]
-    fn test_prefetch_pending(&mut self,id:&str)->mpsc::Sender<Reply>{
-        let(tx,rx)=mpsc::channel();self.prefetch=Some(Request{generation:self.generation,id:id.into(),rx});
+    pub(super) fn test_prefetch_pending(&mut self,id:&str)->mpsc::Sender<Reply>{
+        let(tx,rx)=mpsc::channel();self.prefetch=Some(Request{generation:self.generation,id:id.into(),rx,hint_until:self.hint_until});
         if !self.attempted.iter().any(|v|v==id){self.attempted.push(id.into());}
+        if self.hint_only{self.hint_admitted=true;}
         self.recent_admission(id);tx
     }
     #[cfg(test)]
+    pub(super) fn test_candidate(&self)->Option<String>{self.prefetch_candidate()}
+    #[cfg(test)]
     pub(super) fn test_pending(&mut self)->mpsc::Sender<Reply>{
-        let(tx,rx)=mpsc::channel();self.request=Some(Request{generation:self.generation,id:self.id.clone(),rx});tx
+        let(tx,rx)=mpsc::channel();self.request=Some(Request{generation:self.generation,id:self.id.clone(),rx,hint_until:None});tx
     }
 }
 #[cfg(test)]
@@ -379,7 +437,7 @@ mod tests{
     #[test]fn stale_generation_cannot_set_title_or_retry(){
         let mut s=state("abcdefghijk");let mut lane=Lane::new();lane.invalidate("abcdefghijk",&mut s);
         let old=lane.generation;s=state("01234567890");lane.invalidate("01234567890",&mut s);
-        let(tx,rx)=mpsc::channel();lane.request=Some(Request{generation:old,id:"abcdefghijk".into(),rx});
+        let(tx,rx)=mpsc::channel();lane.request=Some(Request{generation:old,id:"abcdefghijk".into(),rx,hint_until:None});
         tx.send(Reply(json!({"title":"old"}),7)).map_err(|_|()).unwrap();
         lane.poll(&mut s);assert_eq!(s["title"],"");assert_eq!(s["title_fetch_status"],"queued");assert!(lane.can_start());
     }
@@ -412,6 +470,82 @@ mod tests{
         assert!(lane.complete);assert!(!lane.can_start());
         s=state("abcdefghijk");lane.invalidate("abcdefghijk",&mut s);
         assert_eq!(s["title"],"Current");assert!(!lane.can_start(),"Previous was already a current title");
+    }
+    #[test]fn hinted_next_preserves_previous_and_only_exact_id_reuses_display(){
+        let mut lane=Lane::new();let mut s=state("abcdefghijk");
+        ready(&mut lane,&mut s,"abcdefghijk","Previous");
+        s=state("01234567890");ready(&mut lane,&mut s,"01234567890","Current");
+        s["ad_active"]=json!(false);
+        lane.prefetch_hint("ABCDEFGHIJK",Instant::now(),&s,None);
+        assert_eq!(lane.prefetch_candidate().as_deref(),Some("ABCDEFGHIJK"));
+        assert_eq!(lane.cache_hit("abcdefghijk").unwrap()["title"],"Previous");
+        let tx=lane.test_prefetch_pending("ABCDEFGHIJK");
+        tx.send(Reply(json!({"title":"Hinted","author_name":"Hint Author"}),10)).map_err(|_|()).unwrap();
+        let before=s.clone();lane.prefetch_hint("ABCDEFGHIJK",Instant::now(),&s,None);assert_eq!(s,before);
+        assert!(lane.prefetch_candidate().is_none());
+        s=state("ABCDEFGHIJK");lane.invalidate("ABCDEFGHIJK",&mut s);
+        assert_eq!(s["title"],"");lane.confirm_current_hint("ABCDEFGHIJK",&mut s);
+        assert_eq!(s["title"],"Hinted");assert_eq!(s["author"],"Hint Author");assert!(s["title_fetch_ms"].is_null());
+        s=state("01234567890");lane.invalidate("01234567890",&mut s);assert_eq!(s["title"],"Current");
+    }
+    #[test]fn hinted_cache_deadline_survives_proof_reset_and_unconfirmed_other_generation_never_reuses(){
+        let mut lane=Lane::new();let mut s=state("abcdefghijk");s["ad_active"]=json!(false);
+        ready(&mut lane,&mut s,"abcdefghijk","Current");
+        lane.prefetch_hint("01234567890",Instant::now(),&s,None);
+        let tx=lane.test_prefetch_pending("01234567890");
+        tx.send(Reply(json!({"title":"Hinted"}),1)).map_err(|_|()).unwrap();lane.poll_prefetch();
+        lane.cancel_prefetch(); // ad/buffering/pending navigation drops private proof independently
+        lane.cache.iter_mut().find(|e|e.id=="01234567890").unwrap().hint_until=Some(Instant::now()-Duration::from_secs(1));
+        assert!(lane.cache_hit("01234567890").is_none());
+        s=state("01234567890");lane.invalidate("01234567890",&mut s);lane.confirm_current_hint("01234567890",&mut s);
+        assert_eq!(s["title"],"");assert!(lane.can_start());
+
+        let mut lane=Lane::new();let mut s=state("abcdefghijk");s["ad_active"]=json!(false);
+        ready(&mut lane,&mut s,"abcdefghijk","Current");
+        lane.prefetch_hint("01234567890",Instant::now(),&s,None);
+        let tx=lane.test_prefetch_pending("01234567890");
+        tx.send(Reply(json!({"title":"Hinted"}),1)).map_err(|_|()).unwrap();lane.poll_prefetch();
+        s=state("01234567890");lane.invalidate("01234567890",&mut s);
+        assert_eq!(s["title"],""); // partial state only
+        s=state("ABCDEFGHIJK");lane.invalidate("ABCDEFGHIJK",&mut s);lane.confirm_current_hint("ABCDEFGHIJK",&mut s);
+        s=state("01234567890");lane.invalidate("01234567890",&mut s);lane.confirm_current_hint("01234567890",&mut s);
+        assert_eq!(s["title"],"","unconfirmed previous generation cannot retain hinted cache");
+    }
+    #[test]fn hint_change_discards_stale_reply_and_cannot_overrun_single_hint_budget(){
+        let mut lane=Lane::new();let mut s=state("abcdefghijk");s["ad_active"]=json!(false);
+        ready(&mut lane,&mut s,"abcdefghijk","Current");
+        lane.prefetch_hint("01234567890",Instant::now(),&s,None);
+        let tx=lane.test_prefetch_pending("01234567890");
+        lane.discard_hint();assert!(tx.send(Reply(json!({"title":"Obsolete"}),1)).is_err());
+        lane.prefetch_hint("ABCDEFGHIJK",Instant::now(),&s,None);assert!(lane.prefetch_candidate().is_none());
+        assert!(lane.cache_hit("01234567890").is_none());
+        lane.set_targets(&["ABCDEFGHIJK"]);assert_eq!(lane.prefetch_candidate().as_deref(),Some("ABCDEFGHIJK"),"verified full queue retains two-fetch budget");
+        let tx=lane.test_prefetch_pending("ABCDEFGHIJK");tx.send(Reply(json!({"title":"Verified"}),1)).map_err(|_|()).unwrap();lane.poll_prefetch();
+        lane.set_targets(&["ZYXWVUTSRQP"]);assert!(lane.prefetch_candidate().is_none());
+        s=state("other123456");lane.invalidate("other123456",&mut s);assert_eq!(s["title"],"");
+    }
+    #[test]fn withdrawal_cancels_hint_origin_even_if_full_queue_now_contains_same_target(){
+        let mut lane=Lane::new();let mut s=state("abcdefghijk");s["ad_active"]=json!(false);
+        ready(&mut lane,&mut s,"abcdefghijk","Current");
+        lane.prefetch_hint("01234567890",Instant::now(),&s,None);
+        let tx=lane.test_prefetch_pending("01234567890");
+        lane.set_targets(&["01234567890"]);assert!(!lane.hint_only);
+        lane.discard_hint();
+        assert!(tx.send(Reply(json!({"title":"Withdrawn"}),1)).is_err());
+        assert!(lane.cache_hit("01234567890").is_none());
+        assert!(lane.prefetch_candidate().is_none(),"no duplicate admission after withdrawal");
+
+        lane.set_targets(&["ABCDEFGHIJK"]);
+        let tx=lane.test_prefetch_pending("ABCDEFGHIJK"); // independent complete queue origin
+        lane.discard_hint();assert!(tx.send(Reply(json!({"title":"Verified"}),1)).is_ok());
+        lane.poll_prefetch();assert_eq!(lane.cache_hit("ABCDEFGHIJK").unwrap()["title"],"Verified");
+    }
+    #[test]fn invalid_and_disabled_hint_never_admit(){
+        let mut lane=Lane::new();let mut s=state("abcdefghijk");s["ad_active"]=json!(false);
+        ready(&mut lane,&mut s,"abcdefghijk","Current");
+        for id in ["bad","abcdefghijk",""]{lane.prefetch_hint(id,Instant::now(),&s,None);assert!(lane.prefetch_candidate().is_none());}
+        lane.set_prefetch_enabled(false);lane.prefetch_hint("01234567890",Instant::now(),&s,None);
+        assert!(lane.prefetch_candidate().is_none()&&lane.targets.is_empty());
     }
     #[test]fn warm_title_has_no_current_fetch_wait_while_cold_waits_for_reply(){
         let mut cold=Lane::new();let mut c=state("01234567890");
@@ -466,7 +600,7 @@ mod tests{
         assert!(lane.cache.is_empty());assert!(lane.targets.is_empty());
         let stale_generation=lane.generation.wrapping_sub(1);
         let(tx,rx)=mpsc::channel();lane.targets=vec!["ABCDEFGHIJK".into()];
-        lane.prefetch=Some(Request{generation:stale_generation,id:"ABCDEFGHIJK".into(),rx});
+        lane.prefetch=Some(Request{generation:stale_generation,id:"ABCDEFGHIJK".into(),rx,hint_until:None});
         tx.send(Reply(json!({"title":"Wrong generation"}),0)).map_err(|_|()).unwrap();
         lane.poll_prefetch();assert!(lane.cache_hit("ABCDEFGHIJK").is_none());
     }

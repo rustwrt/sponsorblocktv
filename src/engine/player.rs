@@ -190,10 +190,13 @@ fn cached_queue(s: &Value) -> Option<Vec<&str>> {
     queue_list(&s["queue"])
 }
 // Adjacent metadata candidates require a unique current ID and complete,
-// validated queue; booleans and unbound autoplay hints are not ID evidence.
+// validated queue. The separate fallback accepts only a live bound receiver hint.
+fn title_neighbor_safe(s:&Value)->bool{
+    s["connection"]=="connected"&&s["ad_active"]==false&&matches!(s["playback"].as_i64(),Some(1|2))&&
+        s["position_known"]==true&&s["command_pending"]==false&&s["auto_seek_pending"]==false&&s["ad_skip_pending"]==false
+}
 fn title_neighbors(s:&Value)->Vec<&str>{
-    if s["connection"]!="connected"||s["ad_active"]!=false||!matches!(s["playback"].as_i64(),Some(1|2))||
-        s["position_known"]!=true||s["command_pending"]!=false||s["auto_seek_pending"]!=false||s["ad_skip_pending"]!=false{return Vec::new();}
+    if !title_neighbor_safe(s){return Vec::new();}
     let current=text(&s["video_id"]);
     let Some(q)=cached_queue(s)else{return Vec::new();};
     if !video(current)||q.iter().filter(|id|**id==current).count()!=1{return Vec::new();}
@@ -201,6 +204,11 @@ fn title_neighbors(s:&Value)->Vec<&str>{
     [(s["has_next"]==true).then(||q.get(i+1).copied()).flatten(),
         (s["has_previous"]==true).then(||i.checked_sub(1).and_then(|j|q.get(j).copied())).flatten()].into_iter().flatten()
         .filter(|id|q.iter().filter(|q_id|**q_id==*id).count()==1).collect()
+}
+fn hinted_title_neighbor<'a>(s:&Value,generation:u64,confirmed:Option<u64>,hint:&'a Option<(u64,String,Instant)>)->Option<(&'a str,Instant)>{
+    if s["queue_complete"]==true||!title_neighbor_safe(s)||confirmed!=Some(generation)||!video(text(&s["video_id"])){return None;}
+    let (epoch,id,observed)=hint.as_ref()?;
+    (*epoch==generation&&observed.elapsed()<Duration::from_secs(300)&&video(id)&&s["up_next"]==id.as_str()&&s["video_id"]!=id.as_str()).then_some((id.as_str(),*observed))
 }
 pub fn command(s: &Value, r: &Value) -> Result<(String, Value)> {
     let op = text(&r["action"]);
@@ -824,6 +832,8 @@ pub struct Player {
     undo_policy_epoch:u64,
     lookup: Option<mpsc::Receiver<LookupReply>>,
     title:super::title_metadata::Lane,
+    title_confirmed_generation:Option<u64>,
+    title_up_next_hint:Option<(u64,String,Instant)>,
     lookup_generation:u64,
     lookup_request_generation:u64,
     lookup_diag_key:String,
@@ -931,6 +941,7 @@ impl Player {
             undo_policy_epoch:0,
             lookup: None,
             title,
+            title_confirmed_generation:None,title_up_next_hint:None,
             lookup_generation:0,
             lookup_request_generation:0,
             lookup_diag_key:String::new(),
@@ -1483,6 +1494,7 @@ impl Player {
         }
         let mut s = self.state.lock().unwrap();
         self.title.invalidate("",&mut s);
+        self.title_confirmed_generation=None;self.title_up_next_hint=None;
         Self::clear_receiver_name(&mut s);
         super::current_channel::invalidate(&mut s);
         let reset_action=if s["command_pending"] == true {
@@ -1761,6 +1773,7 @@ impl Player {
             }
             Self::ad_snapshot(&mut s, a);
             s["ad_active"] = json!(true);
+            if self.title.prefetch_enabled(){self.title.cancel_prefetch();self.title_confirmed_generation=None;self.title_up_next_hint=None;}
             self.credit_muted_ad(&mut s);
             s["playback"] = json!(1081);
             s["position_known"] = json!(false);
@@ -1798,7 +1811,9 @@ impl Player {
                     s["video_id"] = json!(id);
                     s["title"] = json!("");
                     s["author"] = json!("");
+                    if self.title_up_next_hint.as_ref().is_some_and(|(_,_,at)|at.elapsed()>=Duration::from_secs(300)){self.title.discard_hint();}
                     self.title.invalidate(id,&mut s);
+                    self.title_confirmed_generation=None;self.title_up_next_hint=None;
                     s["segments"] = json!([]);
                     s["position_known"] = json!(false);
                     s["duration"] = json!(0);
@@ -1838,7 +1853,10 @@ impl Player {
                     s["position_known"] = json!(true);
                 }
                 if code != -99 {
-                    s["playback"] = json!(code)
+                    s["playback"] = json!(code);
+                    if !matches!(code,1|2)&&self.title.prefetch_enabled(){
+                        self.title.cancel_prefetch();self.title_confirmed_generation=None;self.title_up_next_hint=None;
+                    }
                 }
                 // Current-channel proof must be tied to an explicit, positive
                 // non-ad receiver frame, not title/author or position alone.
@@ -1847,6 +1865,7 @@ impl Player {
                     // A delayed report of the previously playing video
                     // cannot renew either quick-add proof during navigation.
                     super::current_channel::confirm(&mut s);
+                    if self.title.prefetch_enabled(){self.title_confirmed_generation=Some(self.title.generation());self.title.confirm_current_hint(id,&mut s);}
                 }
                 // Only an explicit same-frame main video identity, valid
                 // position and duration can qualify early restore. Never
@@ -2128,7 +2147,19 @@ impl Player {
             }
             "onPlaybackSpeedChanged" => s["speed"] = json!(num(&d["playbackSpeed"]).unwrap_or(1.)),
             "onVideoQualityChanged" => s["quality"] = d["qualityLevel"].clone(),
-            "autoplayUpNext" => s["up_next"] = json!(id),
+            "autoplayUpNext" => {
+                s["up_next"]=json!(id);
+                if self.title.prefetch_enabled(){
+                    let generation=self.title.generation();
+                    // This auxiliary event never proves liveness/current media.
+                    // Bind only an exact raw videoId to prior positive same-generation main evidence.
+                    let valid=d.is_object()&&video(id)&&video(text(&s["video_id"]))&&s["video_id"]!=id&&
+                        self.title_confirmed_generation==Some(generation)&&title_neighbor_safe(&s)&&self.pending_video.is_empty();
+                    let same=self.title_up_next_hint.as_ref().is_some_and(|(epoch,old,_)|*epoch==generation&&old==id);
+                    if !valid || !same{self.title.discard_hint();}
+                    self.title_up_next_hint=valid.then(||(generation,id.to_owned(),Instant::now()));
+                }
+            },
             "onAutoplayModeChanged" => s["autoplay"] = d["autoplayMode"].clone(),
             "loungeStatus" => {
                 let roster = serde_json::from_str::<Value>(text(&d["devices"]))
@@ -2188,6 +2219,7 @@ impl Player {
                         super::current_channel::invalidate(&mut s);
                     }
                     self.pending_video = id.into();
+                    if self.title.prefetch_enabled(){self.title_confirmed_generation=None;self.title_up_next_hint=None;self.title.cancel_prefetch();}
                     self.nav = d.clone();
                 }
                 s["queue_complete"] = json!(false);
@@ -2201,6 +2233,7 @@ impl Player {
         {
             if self.pending_video!=id{super::current_channel::invalidate(&mut s);}
             self.pending_video = id.into();
+            if self.title.prefetch_enabled(){self.title_confirmed_generation=None;self.title_up_next_hint=None;self.title.cancel_prefetch();}
             self.nav = d.clone();
         }
         if let Some(list) = queue_list(&d["videoIds"]) {
@@ -2497,8 +2530,13 @@ impl Player {
                 #[cfg(any(test,feature="handoff-runtime"))] self.trial_metadata_group.as_ref());
             if self.title.prefetch_enabled(){
                 let targets=title_neighbors(s);
-                self.title.prefetch_tick(&targets,s,
-                    #[cfg(any(test,feature="handoff-runtime"))] self.trial_metadata_group.as_ref());
+                if let Some((id,observed))=hinted_title_neighbor(s,self.title.generation(),self.title_confirmed_generation,&self.title_up_next_hint){
+                    self.title.prefetch_hint(id,observed,s,
+                        #[cfg(any(test,feature="handoff-runtime"))] self.trial_metadata_group.as_ref());
+                }else if !(s["queue_complete"]!=true&&self.title_up_next_hint.is_none()&&self.title.hold_completed_hint()){
+                    self.title.prefetch_tick(&targets,s,
+                        #[cfg(any(test,feature="handoff-runtime"))] self.trial_metadata_group.as_ref());
+                }
             }
         }else if self.title.prefetch_enabled(){self.title.cancel_prefetch();}
     }
@@ -3936,6 +3974,118 @@ mod tests {
         p.event("nowPlaying",&json!({"state":1,"videoIds":["abcdefghijk","01234567890"]}));
         assert_eq!(p.state.lock().unwrap()["command_pending"],true);
         assert!(p.state.lock().unwrap()["command_confirm_ms"].is_null());
+    }
+    fn hint_player(enabled:bool)->Player{
+        let mut p=Player::new(Arc::new(Mutex::new(json!({}))),PathBuf::from("/nonexistent/sbtv-hint-test"),json!({"prefetch_video_metadata":enabled}),0.).unwrap();
+        p.reset();p.retry=Instant::now()+Duration::from_secs(300);p
+    }
+    fn hint_target(p:&Player)->Option<String>{
+        hinted_title_neighbor(&p.state.lock().unwrap(),p.title.generation(),p.title_confirmed_generation,&p.title_up_next_hint).map(|(id,_)|id.to_owned())
+    }
+    #[test]
+    fn up_next_hint_requires_receiver_video_id_and_positive_current_generation(){
+        let mut p=hint_player(true);
+        p.event("autoplayUpNext",&json!({"videoId":"01234567890"}));assert_eq!(hint_target(&p),None);
+        ready_playback(&mut p);assert_eq!(p.state.lock().unwrap()["queue_complete"],false);
+        p.state.lock().unwrap()["up_next"]=json!("ABCDEFGHIJK");
+        assert_eq!(hint_target(&p),None,"public value alone is not evidence");
+        p.event("autoplayUpNext",&json!({"videoId":"01234567890"}));assert_eq!(hint_target(&p).as_deref(),Some("01234567890"));
+        p.event("autoplayUpNext",&json!({"videoId":"ABCDEFGHIJK"}));assert_eq!(hint_target(&p).as_deref(),Some("ABCDEFGHIJK"));
+        for bad in [json!({"title":"ABCDEFGHIJK"}),json!({"videoId":"bad"}),json!({"videoId":"abcdefghijk"}),json!({"videoId":123}),json!(null)]{
+            p.event("autoplayUpNext",&json!({"videoId":"01234567890"}));assert!(hint_target(&p).is_some());
+            p.event("autoplayUpNext",&bad);assert_eq!(hint_target(&p),None);
+        }
+        p.event("autoplayUpNext",&json!({"videoId":"01234567890"}));
+        p.title_up_next_hint.as_mut().unwrap().2=Instant::now()-Duration::from_secs(301);
+        assert_eq!(hint_target(&p),None);
+        p.event("autoplayUpNext",&json!({"videoId":"01234567890"}));
+        p.event("nowPlaying",&json!({"videoId":"other123456","state":1,"currentTime":1,"duration":60}));
+        assert_eq!(hint_target(&p),None);p.reset();assert_eq!(hint_target(&p),None);
+    }
+    #[test]
+    fn incomplete_queue_hint_reaches_lane_and_changed_hint_cannot_paint_wrong_video(){
+        let mut p=hint_player(true);ready_playback(&mut p);
+        let tx=p.title.test_pending();
+        tx.send(super::super::title_metadata::Reply(json!({"title":"Current"}),1)).unwrap_or_else(|_|panic!("current fixture"));
+        {let state=p.state.clone();let mut s=state.lock().unwrap();p.refresh_display_title("abcdefghijk",&mut s);}
+        p.event("autoplayUpNext",&json!({"videoId":"01234567890"}));
+        {let state=p.state.clone();let mut s=state.lock().unwrap();p.refresh_display_title("abcdefghijk",&mut s);}
+        assert_eq!(p.title.test_candidate().as_deref(),Some("01234567890"));
+        let tx=p.title.test_prefetch_pending("01234567890");
+        tx.send(super::super::title_metadata::Reply(json!({"title":"Obsolete"}),1)).unwrap_or_else(|_|panic!("hint fixture"));
+        {let state=p.state.clone();let mut s=state.lock().unwrap();p.refresh_display_title("abcdefghijk",&mut s);assert_eq!(s["title"],"Current");}
+        p.event("autoplayUpNext",&json!({"videoId":"ABCDEFGHIJK"}));
+        p.event("nowPlaying",&json!({"videoId":"01234567890","state":1,"currentTime":1,"duration":60}));
+        assert_eq!(p.state.lock().unwrap()["title"],"","changed hint result must not warm a later old ID");
+    }
+    fn warm_hint_fixture()->Player{
+        let mut p=hint_player(true);ready_playback(&mut p);
+        let tx=p.title.test_pending();
+        tx.send(super::super::title_metadata::Reply(json!({"title":"Current"}),1)).unwrap_or_else(|_|panic!("title fixture"));
+        {let state=p.state.clone();let mut s=state.lock().unwrap();p.refresh_display_title("abcdefghijk",&mut s);}
+        p.event("autoplayUpNext",&json!({"videoId":"01234567890"}));
+        {let state=p.state.clone();let mut s=state.lock().unwrap();p.refresh_display_title("abcdefghijk",&mut s);}
+        let tx=p.title.test_prefetch_pending("01234567890");
+        tx.send(super::super::title_metadata::Reply(json!({"title":"Next","author_name":"Next Author"}),1)).unwrap_or_else(|_|panic!("hint fixture"));
+        {let state=p.state.clone();let mut s=state.lock().unwrap();p.refresh_display_title("abcdefghijk",&mut s);assert_eq!(s["title"],"Current");}
+        p
+    }
+    #[test]
+    fn hinted_cache_waits_for_positive_exact_next_through_pending_buffer_and_ad(){
+        for interrupt in ["direct","pending","buffer","ad"]{
+            let mut p=warm_hint_fixture();
+            if interrupt=="pending"{
+                p.event("playlistModified",&json!({"videoId":"01234567890"}));
+                assert_eq!(p.state.lock().unwrap()["title"],"Current");
+                assert_eq!(hint_target(&p),None);
+            }
+            if interrupt=="ad"{
+                p.event("adPlaying",&json!({"adVideoId":"ABCDEFGHIJK","adState":1,"isSkipEnabled":false}));
+                assert_eq!(p.state.lock().unwrap()["title"],"Current");
+                p.event("onAdStateChange",&json!({"adState":0}));
+            }
+            if interrupt!="direct"{
+                // Optional display ticks before and after the transition are
+                // allowed but may not consume a hint without main evidence.
+                {let state=p.state.clone();let mut s=state.lock().unwrap();p.refresh_display_title("abcdefghijk",&mut s);}
+                p.event("nowPlaying",&json!({"videoId":"01234567890","state":3,"currentTime":0,"duration":60}));
+                {let state=p.state.clone();let mut s=state.lock().unwrap();p.refresh_display_title("01234567890",&mut s);assert_eq!(s["title"],"","{interrupt} must not paint before main proof");}
+            }
+            p.event("nowPlaying",&json!({"videoId":"01234567890","state":1,"currentTime":1,"duration":60}));
+            let s=p.state.lock().unwrap();
+            assert_eq!(s["title"],"Next","{interrupt}");assert_eq!(s["author"],"Next Author");assert!(s["title_fetch_ms"].is_null());assert!(s["title_queue_ms"].is_null());
+        }
+    }
+    #[test]
+    fn hinted_cache_explicit_withdrawal_and_different_next_do_not_reuse(){
+        let mut p=warm_hint_fixture();p.event("autoplayUpNext",&json!({"videoId":""}));
+        p.event("nowPlaying",&json!({"videoId":"01234567890","state":1,"currentTime":1,"duration":60}));
+        assert_eq!(p.state.lock().unwrap()["title"],"");
+        let mut p=warm_hint_fixture();
+        p.event("nowPlaying",&json!({"videoId":"01234567890","state":3,"currentTime":0,"duration":60}));
+        assert_eq!(p.state.lock().unwrap()["title"],"");
+        p.event("autoplayUpNext",&json!({"videoId":""}));
+        p.event("nowPlaying",&json!({"videoId":"01234567890","state":1,"currentTime":1,"duration":60}));
+        assert_eq!(p.state.lock().unwrap()["title"],"","withdrawal during partial transition revokes provisional cache");
+        let mut p=warm_hint_fixture();
+        p.event("nowPlaying",&json!({"videoId":"ABCDEFGHIJK","state":1,"currentTime":1,"duration":60}));
+        assert_eq!(p.state.lock().unwrap()["title"],"");
+        p.event("nowPlaying",&json!({"videoId":"01234567890","state":1,"currentTime":1,"duration":60}));
+        assert_eq!(p.state.lock().unwrap()["title"],"");
+    }
+    #[test]
+    fn up_next_hint_off_and_complete_queue_do_not_change_original_behavior(){
+        let mut p=hint_player(false);ready_playback(&mut p);
+        p.event("autoplayUpNext",&json!({"videoId":"01234567890"}));
+        assert_eq!(p.state.lock().unwrap()["up_next"],"01234567890");
+        assert!(p.title_up_next_hint.is_none()&&p.title_confirmed_generation.is_none());
+        assert_eq!(hint_target(&p),None);
+        let mut p=hint_player(true);ready_playback(&mut p);
+        p.event("autoplayUpNext",&json!({"videoId":"01234567890"}));
+        p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1,"currentTime":12,"duration":60,
+            "videoIds":["01234567890","abcdefghijk","ABCDEFGHIJK"]}));
+        assert_eq!(hint_target(&p),None);
+        assert_eq!(title_neighbors(&p.state.lock().unwrap()),vec!["ABCDEFGHIJK","01234567890"]);
     }
     #[test]
     fn title_prefetch_neighbors_need_complete_unique_confirmed_queue(){
