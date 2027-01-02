@@ -394,6 +394,8 @@ struct Ad {
     skip_sent_at: Option<Instant>,
     skip_measure_at: Option<Instant>,
     main_video_id: String,
+    // Receiver-reported ad content identity; display corroboration only.
+    content_hint: Option<String>,
     block_reason: &'static str,
     pos: f64,
     duration: f64,
@@ -1589,6 +1591,7 @@ impl Player {
     fn finish_ad(&mut self, s: &mut Value, skipped: bool) {
         self.restore = None;
         if let Some(a) = self.ad.take() {
+            self.title.finish_ad_content(a.epoch_started,a.content_hint.as_deref());
             if skipped && a.attempts > 0 {
                 if let Some(at)=a.skip_measure_at.filter(|t|t.elapsed()<Duration::from_secs(7)){s["ad_skip_confirm_ms"]=json!(at.elapsed().as_millis() as u64);}
                 self.record(
@@ -1818,6 +1821,7 @@ impl Player {
                 .is_none_or(|a| !aid.is_empty() && !a.id.is_empty() && a.id != aid)
             {
                 super::current_channel::invalidate(&mut s);
+                self.title.begin_ad_content();
                 // A new ad epoch cancels any pending restore; the
                 // owned mute itself is re-evaluated for this ad.
                 self.restore = None;
@@ -1852,6 +1856,7 @@ impl Player {
                     skip_sent_at: None,
                     skip_measure_at: None,
                     main_video_id: text(&s["video_id"]).into(),
+                    content_hint: None,
                     block_reason: "eligible",
                     pos: 0.,
                     duration: 0.,
@@ -1924,7 +1929,22 @@ impl Player {
             }
             Self::ad_snapshot(&mut s, a);
             s["ad_active"] = json!(true);
-            self.title.cancel_next(None);
+            // Never substitute this field for current video identity or
+            // the ad's own ID. Only explicit positive adPlaying can spend
+            // the existing optional metadata budget. Unknown/stopped
+            // observations may corroborate identity, never timing.
+            if name=="adPlaying"{
+                let hint=d["contentVideoId"].as_str().filter(|v|video(v)&&*v!=aid)
+                    .filter(|v|!aid.is_empty()&&a.id==aid&&(self.pending_video.is_empty()||self.pending_video==*v));
+                if hint!=a.content_hint.as_deref(){self.title.cancel_ad_content();a.content_hint=hint.map(str::to_owned);}
+                let positive=receiver_evidence(name,d)&&!contradicts_positive&&
+                    matches!(explicit_ad_state,Some(1.|1081.))&&a.positive_ad_at.is_some_and(|t|t.elapsed()<Duration::from_secs(15));
+                if let Some(hint)=hint.filter(|_|positive&&self.pending.is_none()&&s["command_pending"]==false){
+                    self.title.observe_ad_content(hint,&s,a.epoch_started,true,
+                        #[cfg(any(test,feature="handoff-runtime"))] self.trial_metadata_group.as_ref());
+                    self.title.poll_ad_content(&s,a.epoch_started,true);
+                }else{self.title.cancel_ad_content();}
+            }else if contradicts_positive{self.title.cancel_ad_content();a.content_hint=None;}
             self.credit_muted_ad(&mut s);
             s["playback"] = json!(1081);
             s["position_known"] = json!(false);
@@ -1953,6 +1973,7 @@ impl Player {
                     }
                     self.finish_ad(&mut s, false)
                 }
+                self.title.reconcile_ad_current(id);
                 if video(id) && s["video_id"] == id && self.pending_video == id {
                     self.pending_video.clear();
                     self.nav = json!({});
@@ -2014,6 +2035,16 @@ impl Player {
                 if code != -99 {
                     if code!=1{self.invalidate_speed_anchor_in(&mut s);}
                     s["playback"] = json!(code);
+                }
+                // Accepted explicit main buffering can identify the
+                // exact ad-content display candidate, never playback or
+                // an ad-end, channel, SponsorBlock or audio permission.
+                if num(&d["state"])==Some(3.)&&receiver_evidence(name,d)&&video(id)&&s["video_id"]==id&&
+                    self.ad.is_none()&&s["ad_active"]==false&&self.pending_video.is_empty()&&
+                    (d["adState"].is_null()||num(&d["adState"])==Some(0.))&&
+                    d["adCurrentTime"].is_null()&&d["adDuration"].is_null()&&
+                    (d["adVideoId"].is_null()||d["adVideoId"]=="")&&(d["adId"].is_null()||d["adId"]==""){
+                    self.title.confirm_ad_buffering(id,&mut s);
                 }
                 // Current-channel proof must be tied to an explicit, positive
                 // non-ad receiver frame, not title/author or position alone.
@@ -2398,6 +2429,7 @@ impl Player {
                     }
                     self.pending_video = id.into();
                     self.clear_buffer(&mut s);self.buffer_nonce_ready=false;
+                    self.title.cancel_ad_content();if let Some(a)=self.ad.as_mut(){a.content_hint=None;}
                     self.title.cancel_next(Some(id));
                     self.invalidate_speed_anchor_in(&mut s);
                     self.nav = d.clone();
@@ -2414,6 +2446,7 @@ impl Player {
             if self.pending_video!=id{super::current_channel::invalidate(&mut s);}
             self.pending_video = id.into();
             self.clear_buffer(&mut s);self.buffer_nonce_ready=false;
+            self.title.cancel_ad_content();if let Some(a)=self.ad.as_mut(){a.content_hint=None;}
             self.title.cancel_next(Some(id));
             self.invalidate_speed_anchor_in(&mut s);
             self.nav = d.clone();
@@ -2502,6 +2535,9 @@ impl Player {
         // Once a matching admitted command reaches this worker, revoke
         // the display proof even if dispatch subsequently fails.
         self.clear_buffer(&mut s);self.buffer_nonce_ready=false;
+        if matches!(text(&r["action"]),"next"|"previous"|"play_video"|"dpad"){
+            self.title.cancel_ad_content();if let Some(a)=self.ad.as_mut(){a.content_hint=None;}
+        }
         let mut failure="state_changed";
         if s["command_pending"] == true
             && s["connection"] == "connected"
@@ -3085,6 +3121,12 @@ impl Player {
                 ));
             }
             Self::set_ad_mute_reason(&mut s, a, block_reason);
+            // Existing tick, never a network request. All control selection
+            // above retains priority; consume only a bounded completed reply.
+            let positive=a.positive_ad_at.is_some_and(|t|t.elapsed()<Duration::from_secs(15))&&
+                a.content_hint.as_ref().is_some_and(|id|self.pending_video.is_empty()||self.pending_video==*id)&&
+                self.pending.is_none()&&s["command_pending"]==false;
+            self.title.poll_ad_content(&s,a.epoch_started,positive);
             return None;
         }
         // Aggressive: mute confirmed non-main playback (idle, paused,
@@ -3544,6 +3586,106 @@ mod tests {
     fn ready_playback(p:&mut Player){
         p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1,"currentTime":12,"duration":60}));
         p.event("onVolumeChanged",&json!({"volume":42,"muted":false}));
+    }
+    fn ad_content_event(p:&mut Player,ad:&str,content:Value,state:i64){
+        p.event("adPlaying",&json!({"adVideoId":ad,"contentVideoId":content,"adState":state,"adCurrentTime":1,"adDuration":20}));
+    }
+    #[test]
+    fn ad_content_metadata_promotes_only_after_independent_exact_current(){
+        let mut p=player();
+        ad_content_event(&mut p,"01234567890",json!("abcdefghijk"),1);
+        assert_eq!(p.state.lock().unwrap()["video_id"],"");
+        assert_eq!(p.ad.as_ref().unwrap().main_video_id,"");
+        let tx=p.title.test_next_pending().expect("positive explicit ad content hint");
+        tx.send(super::super::title_metadata::Reply(json!({"title":"Content","author_name":"Author"}),5)).map_err(|_|()).unwrap();
+        ad_content_event(&mut p,"01234567890",json!("abcdefghijk"),1);
+        assert_eq!(p.state.lock().unwrap()["title"],"");
+        p.event("onAdStateChange",&json!({"adState":0}));
+        p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":3,"currentTime":0,"duration":60}));
+        assert_eq!(p.state.lock().unwrap()["title"],"Content");
+        assert!(!super::super::current_channel::ready(&p.state.lock().unwrap()));
+        p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1,"currentTime":1,"duration":60}));
+        let s=p.state.lock().unwrap();
+        assert_eq!(s["title"],"Content");assert!(s["title_fetch_ms"].is_null());assert_eq!(s["video_id"],"abcdefghijk");
+    }
+    #[test]
+    fn ad_content_identity_cannot_accelerate_unconfirmed_ad_exit(){
+        // An actual positive hint may identify the requested content,
+        // but the existing skip-sent timestamp is not an ad-end ACK.
+        // A matching Playing frame before the reorder guard must remain
+        // identical to the no-hint path (main ID not previously known).
+        for hint in [Value::Null,json!("abcdefghijk")]{
+            let mut p=player();
+            p.event("onVolumeChanged",&json!({"volume":42,"muted":false}));
+            ad_content_event(&mut p,"01234567890",hint,1);
+            p.ad.as_mut().unwrap().skip_sent_at=Some(Instant::now());
+            p.owned=true;
+            p.event("onVolumeChanged",&json!({"volume":42,"muted":true}));
+            p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1,"currentTime":0,"duration":60}));
+            assert!(p.ad.is_some());assert_eq!(p.state.lock().unwrap()["ad_active"],true);
+            assert_eq!(p.state.lock().unwrap()["video_id"],"");
+            if let Some((cmd,args))=p.tick(){assert!(cmd!="setVolume"||args["muted"]!=false);}
+        }
+    }
+    #[test]
+    fn ad_content_buffering_does_not_end_active_ad_or_promote_wrong_id(){
+        for wrong in [false,true]{
+            let mut p=player();
+            ad_content_event(&mut p,"01234567890",json!("abcdefghijk"),1);
+            let tx=p.title.test_next_pending().unwrap();
+            tx.send(super::super::title_metadata::Reply(json!({"title":"Content"}),5)).map_err(|_|()).unwrap();
+            ad_content_event(&mut p,"01234567890",json!("abcdefghijk"),1);
+            p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":3,"adState":1,"adVideoId":"01234567890","adCurrentTime":2,"duration":60}));
+            assert!(p.ad.is_some());assert_eq!(p.state.lock().unwrap()["title"],"");
+            p.event("onAdStateChange",&json!({"adState":0}));
+            let id=if wrong{"ABCDEFGHIJK"}else{"abcdefghijk"};
+            p.event("nowPlaying",&json!({"videoId":id,"state":3,"currentTime":0,"duration":60}));
+            assert_eq!(p.state.lock().unwrap()["title"],if wrong{""}else{"Content"});
+            assert!(!super::super::current_channel::ready(&p.state.lock().unwrap()));
+        }
+    }
+    #[test]
+    fn ad_content_hint_nonpositive_conflicts_withdrawal_and_new_epoch_fail_closed(){
+        let mut p=player();
+        for bad in [Value::Null,json!("bad"),json!({}),json!("01234567890")]{
+            ad_content_event(&mut p,"01234567890",bad,1);
+            assert!(p.title.test_next_pending().is_none());
+        }
+        ad_content_event(&mut p,"01234567890",json!("abcdefghijk"),0);
+        assert_eq!(p.ad.as_ref().unwrap().content_hint.as_deref(),Some("abcdefghijk"));
+        assert!(p.title.test_next_pending().is_none());
+        ad_content_event(&mut p,"01234567890",json!("abcdefghijk"),1);
+        let old=p.title.test_next_pending().unwrap();
+        ad_content_event(&mut p,"01234567890",json!("ABCDEFGHIJK"),1);
+        assert!(old.send(super::super::title_metadata::Reply(json!({"title":"Old"}),5)).is_err());
+        assert!(p.title.test_next_pending().is_none()); // no same-epoch retry
+        ad_content_event(&mut p,"11111111111",json!("ABCDEFGHIJK"),1);
+        let second=p.title.test_next_pending().unwrap();
+        second.send(super::super::title_metadata::Reply(json!({"title":"Second"}),5)).map_err(|_|()).unwrap();
+        ad_content_event(&mut p,"11111111111",json!("ABCDEFGHIJK"),1);
+        ad_content_event(&mut p,"22222222222",json!("abcdefghijk"),1); // new ad retires completed candidate
+        assert!(p.title.test_next_pending().is_some());
+        ad_content_event(&mut p,"22222222222",Value::Null,1);
+        p.event("onAdStateChange",&json!({"adState":0}));
+        p.event("nowPlaying",&json!({"videoId":"ABCDEFGHIJK","state":1,"currentTime":1,"duration":60}));
+        assert_eq!(p.state.lock().unwrap()["title"],"");
+    }
+    #[test]
+    fn ad_content_navigation_disconnect_and_foreground_priority(){
+        let mut p=player();
+        p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1,"currentTime":12,"duration":60}));
+        let foreground=p.title.test_pending();
+        ad_content_event(&mut p,"01234567890",json!("ABCDEFGHIJK"),1);
+        assert!(p.title.test_next_pending().is_none());
+        assert!(foreground.send(super::super::title_metadata::Reply(json!({"title":"Current"}),5)).is_ok());
+        p.reset();
+        ad_content_event(&mut p,"01234567890",json!("ABCDEFGHIJK"),1);
+        let old=p.title.test_next_pending().unwrap();
+        p.event("playlistModified",&json!({"videoId":"abcdefghijk"}));
+        assert!(old.send(super::super::title_metadata::Reply(json!({"title":"Old"}),5)).is_err());
+        p.disconnect("network_error");p.reset();
+        p.event("nowPlaying",&json!({"videoId":"ABCDEFGHIJK","state":1,"currentTime":1,"duration":60}));
+        assert_eq!(p.state.lock().unwrap()["title"],"");
     }
     fn buffer_frame(p:&mut Player,pos:f64,loaded:f64,duration:f64){
         p.event("nowPlaying",&json!({"videoId":"abcdefghijk","cpn":"CPNfixture_A0001","state":1,

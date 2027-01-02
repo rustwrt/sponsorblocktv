@@ -8,7 +8,7 @@ use std::{sync::{Arc,mpsc,atomic::{AtomicBool,Ordering}},time::{Duration,Instant
 const RETRY:Duration=Duration::from_secs(30);
 const DISPLAY_TTL:Duration=Duration::from_secs(300);
 const MAX_RECORDS:usize=3;
-struct Cached {id:String,meta:Value,at:Instant,provisional:bool}
+struct Cached {id:String,meta:Value,at:Instant,provisional:bool,ad_origin:bool}
 impl Cached{fn fresh(&self)->bool{self.at.elapsed()<DISPLAY_TTL}}
 pub(super) struct Reply(pub Value,pub u64);
 struct Request{generation:u64,id:String,rx:mpsc::Receiver<Reply>}
@@ -19,7 +19,7 @@ pub(super) struct Lane{
     generation:u64,id:String,since:Instant,retry:Instant,complete:bool,
     request:Option<Request>,in_flight:Option<Arc<AtomicBool>>,
     confirmed:bool,pending_cache_at:Option<Instant>,cache:Vec<Cached>,
-    next_attempted:bool,next_target:Option<String>,next_at:Option<Instant>,next_request:Option<Request>,
+    upnext_attempted:bool,ad_attempted:bool,next_target:Option<String>,next_at:Option<Instant>,next_ad_epoch:Option<Instant>,next_request:Option<Request>,
     #[cfg(any(test,feature="handoff-runtime"))] next_task:Option<super::teardown_trial::Cancel>,
     #[cfg(any(test,feature="handoff-runtime"))] task:Option<super::teardown_trial::Cancel>,
 }
@@ -42,7 +42,7 @@ impl Lane{
         let now=Instant::now();
         Self{generation:0,id:String::new(),since:now,retry:now,complete:false,request:None,in_flight:None,
             confirmed:false,pending_cache_at:None,cache:Vec::new(),
-            next_attempted:false,next_target:None,next_at:None,next_request:None,
+            upnext_attempted:false,ad_attempted:false,next_target:None,next_at:None,next_ad_epoch:None,next_request:None,
             #[cfg(any(test,feature="handoff-runtime"))] next_task:None,
             #[cfg(any(test,feature="handoff-runtime"))] task:None}
     }
@@ -62,7 +62,7 @@ impl Lane{
     // Drop in-flight results immediately; retain the task token until join.
     // Only a completed exact candidate may survive a known video transition.
     pub(super) fn cancel_next(&mut self,keep:Option<&str>){
-        self.next_request=None;self.next_target=None;self.next_at=None;
+        self.next_request=None;self.next_target=None;self.next_at=None;self.next_ad_epoch=None;
         #[cfg(any(test,feature="handoff-runtime"))]
         if let Some(t)=self.next_task.as_ref(){t.stop();}
         self.cache.retain(|e|!e.provisional||keep==Some(e.id.as_str()));
@@ -71,7 +71,7 @@ impl Lane{
         if !valid_id(id)||at.elapsed()>=DISPLAY_TTL||bounded(&meta["title"],2048).is_none(){return;}
         self.cache.retain(|e|e.fresh()&&e.id!=id);
         if self.cache.len()>=MAX_RECORDS{self.cache.remove(0);}
-        self.cache.push(Cached{id:id.into(),meta,at,provisional:false});
+        self.cache.push(Cached{id:id.into(),meta,at,provisional:false,ad_origin:false});
     }
     fn cache_hit(&self,id:&str)->Option<Value>{
         self.cache.iter().find(|e|e.id==id&&e.fresh()&&!e.provisional).map(|e|e.meta.clone())
@@ -95,12 +95,23 @@ impl Lane{
             self.remember(id,meta,at);
         }else if !self.complete&&!self.current_busy(){
             if let Some(i)=self.cache.iter().position(|e|e.provisional&&e.id==id&&e.fresh()){
-                self.cache[i].provisional=false;
+                self.cache[i].provisional=false;self.cache[i].ad_origin=false;
                 let meta=self.cache[i].meta.clone();self.apply_ready(s,&meta);
             }
         }
         // A current foreground request is never postponed for optional data.
         self.cache.retain(|e|!e.provisional||e.id!=id);
+    }
+    // An independently accepted explicit current buffering frame can
+    // identify an exact ad-content candidate for display only. It is not
+    // Playing confirmation, and never enables UpNext or any policy gate.
+    pub(super) fn confirm_ad_buffering(&mut self,id:&str,s:&mut Value){
+        if !valid_id(id)||s["connection"]!="connected"||s["video_id"]!=id||
+            s["ad_active"]!=false||s["playback"]!=3||self.id!=id||self.complete||self.current_busy(){return;}
+        if let Some(i)=self.cache.iter().position(|e|e.provisional&&e.ad_origin&&e.id==id&&e.fresh()){
+            self.cache[i].provisional=false;self.cache[i].ad_origin=false;
+            let meta=self.cache[i].meta.clone();self.apply_ready(s,&meta);
+        }
     }
     fn apply_ready(&mut self,s:&mut Value,meta:&Value){
         if let Some(title)=bounded(&meta["title"],2048){
@@ -113,7 +124,7 @@ impl Lane{
     pub(super) fn invalidate(&mut self,id:&str,s:&mut Value){
         let connected=valid_id(id)&&s["connection"]=="connected"&&s["video_id"]==id;
         self.cancel_next(if connected{Some(id)}else{None});
-        self.next_attempted=false;
+        self.upnext_attempted=false;self.ad_attempted=false;
         if connected{self.cache.retain(Cached::fresh);}
         else{self.cache.clear();}
         let now=Instant::now();self.generation=self.generation.wrapping_add(1);self.id=id.into();
@@ -131,21 +142,56 @@ impl Lane{
     // One real receiver event, no pending target/retry/predictive queue.
     pub(super) fn observe_upnext(&mut self,id:&str,s:&Value,allowed:bool,
         #[cfg(any(test,feature="handoff-runtime"))] group:Option<&Arc<super::teardown_trial::TaskGroup>>){
+        if s["ad_active"]==true{return;}
         if self.next_target.as_deref().is_some_and(|old|old!=id)||!valid_id(id)
             ||self.cache.iter().any(|e|e.provisional&&e.id!=id){
             self.cancel_next(None);
         }
         if !allowed||!self.confirmed||!self.complete||self.current_busy()||self.next_busy()
-            ||self.next_attempted||!valid_id(id)||self.id==id||s["video_id"]!=self.id
+            ||self.upnext_attempted||!valid_id(id)||self.id==id||s["video_id"]!=self.id
             ||s["connection"]!="connected"||s["ad_active"]!=false{return;}
         self.cache.retain(Cached::fresh);
         if self.cache.iter().any(|e|e.id==id)||self.cache.len()>=MAX_RECORDS{return;}
-        self.next_attempted=true;
+        self.start_extra(id,None,
+            #[cfg(any(test,feature="handoff-runtime"))] group);
+    }
+    // Shared optional slot: new ad epochs retire old evidence and may
+    // make one fresh event-driven attempt, never a periodic retry.
+    pub(super) fn begin_ad_content(&mut self){
+        self.cancel_next(None);self.ad_attempted=false;
+    }
+    pub(super) fn cancel_ad_content(&mut self){
+        if self.next_ad_epoch.is_some(){self.cancel_next(None);}
+        self.cache.retain(|e|!e.ad_origin||!e.provisional);
+    }
+    pub(super) fn finish_ad_content(&mut self,epoch:Instant,hint:Option<&str>){
+        if self.next_ad_epoch==Some(epoch){self.cancel_next(hint);}
+        else{self.cancel_ad_content();}
+    }
+    pub(super) fn reconcile_ad_current(&mut self,id:&str){
+        self.cache.retain(|e|!e.ad_origin||!e.provisional||e.id==id);
+    }
+    pub(super) fn observe_ad_content(&mut self,id:&str,s:&Value,epoch:Instant,allowed:bool,
+        #[cfg(any(test,feature="handoff-runtime"))] group:Option<&Arc<super::teardown_trial::TaskGroup>>){
+        if !allowed||!valid_id(id)||self.id==id||self.current_busy()||self.next_busy()||
+            self.ad_attempted||s["connection"]!="connected"||s["ad_active"]!=true||
+            // Never compete with an eligible foreground lookup. A preroll
+            // from Home may have no known current ID yet.
+            (valid_id(&self.id)&&(!self.confirmed||!self.complete))||
+            s["video_id"].as_str().unwrap_or("")!=self.id{return;}
+        self.cache.retain(Cached::fresh);
+        if self.cache.iter().any(|e|e.id==id)||self.cache.len()>=MAX_RECORDS{return;}
+        self.start_extra(id,Some(epoch),
+            #[cfg(any(test,feature="handoff-runtime"))] group);
+    }
+    fn start_extra(&mut self,id:&str,ad_epoch:Option<Instant>,
+        #[cfg(any(test,feature="handoff-runtime"))] group:Option<&Arc<super::teardown_trial::TaskGroup>>){
+        if ad_epoch.is_some(){self.ad_attempted=true;}else{self.upnext_attempted=true;}
         // The ordinary foreground task group remains unchanged. No untracked
         // or detached optional worker on non-handoff builds.
         #[cfg(any(test,feature="handoff-runtime"))]
         {
-            self.next_target=Some(id.into());self.next_at=Some(Instant::now());
+            self.next_target=Some(id.into());self.next_at=Some(Instant::now());self.next_ad_epoch=ad_epoch;
             if cfg!(test){return;}
             let Some(group)=group else{return;};
             let(tx,rx)=mpsc::channel();let target=id.to_owned();let generation=self.generation;
@@ -166,7 +212,13 @@ impl Lane{
             }
         }
     }
-    fn poll_next(&mut self,s:&Value){
+    fn poll_next(&mut self,s:&Value){self.poll_extra(s,None);}
+    pub(super) fn poll_ad_content(&mut self,s:&Value,epoch:Instant,positive:bool){
+        if self.next_ad_epoch!=Some(epoch){return;}
+        if !positive{self.cancel_ad_content();return;}
+        self.poll_extra(s,Some(epoch));
+    }
+    fn poll_extra(&mut self,s:&Value,ad_epoch:Option<Instant>){
         #[cfg(any(test,feature="handoff-runtime"))]
         if self.next_task.as_ref().is_some_and(|t|t.joined()){self.next_task=None;}
         let Some(req)=self.next_request.as_ref()else{return;};
@@ -175,11 +227,14 @@ impl Lane{
         };
         let req=self.next_request.take().unwrap();
         if req.generation!=self.generation||self.next_target.as_deref()!=Some(req.id.as_str())||
-            self.next_at.is_none_or(|at|at.elapsed()>=DISPLAY_TTL)||!self.confirmed||!self.complete||s["connection"]!="connected"||s["ad_active"]!=false||s["video_id"]!=self.id{return;}
+            self.next_at.is_none_or(|at|at.elapsed()>=DISPLAY_TTL)||self.next_ad_epoch!=ad_epoch||
+            s["connection"]!="connected"||s["video_id"].as_str().unwrap_or("")!=self.id||
+            (ad_epoch.is_none()&&(!self.confirmed||!self.complete||s["ad_active"]!=false))||
+            (ad_epoch.is_some()&&(s["ad_active"]!=true||self.current_busy())){return;}
         if let Some(Reply(meta,_))=result{
             self.cache.retain(Cached::fresh);
             if bounded(&meta["title"],2048).is_some()&&self.cache.len()<MAX_RECORDS&&!self.cache.iter().any(|e|e.id==req.id){
-                self.cache.push(Cached{id:req.id,meta:display_meta(&meta),at:Instant::now(),provisional:true});
+                self.cache.push(Cached{id:req.id,meta:display_meta(&meta),at:Instant::now(),provisional:true,ad_origin:ad_epoch.is_some()});
             }
         }
     }
@@ -371,6 +426,51 @@ mod tests{
         foreground(&mut lane,&mut s,"abcdefghijk","Current",true);
         (lane,s)
     }
+    #[test]fn ad_epoch_and_upnext_have_independent_once_budgets(){
+        let(mut lane,mut s)=next_fixture();
+        lane.observe_upnext("01234567890",&s,true,None);
+        let old=lane.test_next_pending().unwrap();
+        assert!(lane.upnext_attempted&&!lane.ad_attempted);
+        lane.begin_ad_content();assert!(old.send(Reply(json!({"title":"Old"}),0)).is_err());
+        s["ad_active"]=json!(true);let epoch=Instant::now();
+        // Same-video midroll with no eligible ad content. Ending it
+        // must not reopen the already-used per-video UpNext budget.
+        lane.finish_ad_content(epoch,None);s["ad_active"]=json!(false);
+        lane.confirm_current("abcdefghijk",&mut s);
+        lane.observe_upnext("01234567890",&s,true,None);
+        assert!(lane.upnext_attempted&&lane.next_target.is_none());
+        let(mut lane,mut s)=next_fixture();
+        lane.begin_ad_content();s["ad_active"]=json!(true);
+        lane.observe_ad_content("ABCDEFGHIJK",&s,epoch,true,None);
+        let old=lane.test_next_pending().unwrap();
+        assert!(lane.ad_attempted&&!lane.upnext_attempted);
+        lane.finish_ad_content(epoch,Some("ABCDEFGHIJK"));
+        assert!(old.send(Reply(json!({"title":"Late"}),0)).is_err());
+        s["ad_active"]=json!(false);lane.confirm_current("abcdefghijk",&mut s);
+        lane.observe_upnext("01234567890",&s,true,None);
+        assert!(lane.upnext_attempted&&lane.next_target.as_deref()==Some("01234567890"));
+    }
+    #[test]fn ad_content_shares_optional_slot_and_expiry_and_cache_budget(){
+        let(mut lane,mut s)=next_fixture();
+        lane.observe_upnext("01234567890",&s,true,None);
+        let old=lane.test_next_pending().unwrap();
+        lane.begin_ad_content();assert!(old.send(Reply(json!({"title":"Old"}),0)).is_err());
+        s["ad_active"]=json!(true);let epoch=Instant::now();
+        lane.observe_ad_content("ABCDEFGHIJK",&s,epoch,true,None);
+        let tx=lane.test_next_pending().unwrap();
+        lane.observe_upnext("01234567890",&s,false,None); // not allowed to replace ad origin
+        assert_eq!(lane.next_target.as_deref(),Some("ABCDEFGHIJK"));
+        tx.send(Reply(json!({"title":"Content"}),0)).map_err(|_|()).unwrap();
+        lane.poll_ad_content(&s,epoch,true);
+        assert!(lane.cache.iter().any(|c|c.ad_origin&&c.provisional));
+        lane.finish_ad_content(epoch,Some("ABCDEFGHIJK"));
+        lane.reconcile_ad_current("01234567890");assert!(!lane.cache.iter().any(|c|c.ad_origin));
+        // Expired result cannot become a provisional cache entry.
+        lane.begin_ad_content();lane.observe_ad_content("ABCDEFGHIJK",&s,epoch,true,None);
+        let tx=lane.test_next_pending().unwrap();lane.next_at=Some(Instant::now()-Duration::from_secs(301));
+        tx.send(Reply(json!({"title":"Expired"}),0)).map_err(|_|()).unwrap();lane.poll_ad_content(&s,epoch,true);
+        assert!(!lane.cache.iter().any(|c|c.ad_origin));assert!(lane.cache.len()<=MAX_RECORDS);
+    }
     #[test]fn upnext_only_after_ready_and_once_per_generation(){
         let mut lane=Lane::new();let mut s=state("abcdefghijk");s["ad_active"]=json!(false);
         lane.invalidate("abcdefghijk",&mut s);lane.confirm_current("abcdefghijk",&mut s);
@@ -395,7 +495,7 @@ mod tests{
             let(mut lane,s)=next_fixture();
             lane.observe_upnext("01234567890",&s,true,None);let tx=lane.test_next_pending().unwrap();
             lane.observe_upnext(changed,&s,true,None);assert!(tx.send(Reply(json!({"title":"Stale"}),1)).is_err());
-            assert!(lane.next_target.is_none()&&lane.next_attempted);
+            assert!(lane.next_target.is_none()&&lane.upnext_attempted);
         }
         for disconnect in [false,true]{
             let(mut lane,mut s)=next_fixture();lane.observe_upnext("01234567890",&s,true,None);
@@ -403,7 +503,7 @@ mod tests{
             if disconnect{s["connection"]=json!("disconnected");lane.invalidate("",&mut s);}
             else{s["video_id"]=json!("ABCDEFGHIJK");lane.invalidate("ABCDEFGHIJK",&mut s);}
             assert!(tx.send(Reply(json!({"title":"Stale"}),1)).is_err());
-            assert!(!lane.cache.iter().any(|e|e.provisional));assert!(!lane.next_attempted);
+            assert!(!lane.cache.iter().any(|e|e.provisional));assert!(!lane.upnext_attempted);
             if !disconnect{assert!(lane.can_start(),"new foreground priority");}
         }
     }
