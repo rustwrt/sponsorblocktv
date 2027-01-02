@@ -316,7 +316,7 @@ fn segment_items<'a>(data:&'a Value,id:&str)->Result<Option<&'a Vec<Value>>>{
         None=>Ok(None)
     }
 }
-fn segments(api_url: &str, id: &str, cats: &str, plan:&segment_modes::Plan, minimum: f64) -> Result<Value> {
+fn segments(api_url: &str, id: &str, cats: &str, plan:&segment_modes::Plan, minimum: f64) -> Result<Vec<segment_modes::SourceRow>> {
     let base = api_url.trim_end_matches('/');
     let hash = openssl::sha::sha256(id.as_bytes())
         .iter()
@@ -337,13 +337,12 @@ fn segments(api_url: &str, id: &str, cats: &str, plan:&segment_modes::Plan, mini
         &hash[..prefix]
     );
     let data = match net::json(&url, None) {
-        Err(e) if e.to_string() == "HTTP 404" => return Ok(json!([])),
+        Err(e) if e.to_string() == "HTTP 404" => return Ok(Vec::new()),
         v => v?,
     };
     let items=segment_items(&data,id)?.map(|v|v.as_slice()).unwrap_or(&[]);
-    let list=segment_modes::merge_items(plan,items,minimum);
-    if !list.is_array(){return Err("invalid segment minimum".into())}
-    Ok(list)
+    if !segment_modes::valid_minimum(minimum){return Err("invalid segment minimum".into())}
+    Ok(segment_modes::source_rows(plan,items))
 }
 // A required whitelist lookup is a safety gate: unknown must not
 // authorize a skip, but it must not permanently cache an empty result.
@@ -382,6 +381,7 @@ fn restore_retry_delay(attempts: u8) -> Duration {
 // Required segment result only; optional title metadata has its own lane.
 enum LookupReply {
     Segments(u64,String,Value,&'static str,Option<u64>),
+    Source(u64,String,Vec<segment_modes::SourceRow>,f64,Option<u64>),
 }
 struct Ad {
     id: String,
@@ -809,6 +809,9 @@ pub struct Player {
     speed_projection_invalid: bool,
     offset: f64,
     pending_video: String,
+    // Optional playback-instance evidence, private to this receiver reader.
+    playback_nonce: Option<(String,String)>,
+    retired_playback_nonces: std::collections::VecDeque<String>,
     nav: Value,
     pending: Option<(Value, Value, Value, Instant)>,
     command_measure_valid: bool,
@@ -826,6 +829,9 @@ pub struct Player {
     selected_reason:Option<super::observability::Reason>,
     undo_policy_epoch:u64,
     lookup: Option<mpsc::Receiver<LookupReply>>,
+    // Private confirmed duration and retained source from this lookup only.
+    segment_duration:Option<f64>,
+    segment_source:Option<(Vec<segment_modes::SourceRow>,f64,u64)>,
     title:super::title_metadata::Lane,
     lookup_generation:u64,
     lookup_request_generation:u64,
@@ -918,6 +924,8 @@ impl Player {
             speed_projection_invalid: false,
             offset,
             pending_video: String::new(),
+            playback_nonce: None,
+            retired_playback_nonces: Default::default(),
             nav: json!({}),
             pending: None,
             command_measure_valid: false,
@@ -935,6 +943,7 @@ impl Player {
             selected_reason:None,
             undo_policy_epoch:0,
             lookup: None,
+            segment_duration:None,segment_source:None,
             title,
             lookup_generation:0,
             lookup_request_generation:0,
@@ -1102,7 +1111,7 @@ impl Player {
     /// Receiver proof is independent of the diagnostic capture. A confirmed current receiver
     /// stream: valid receiver evidence, connected, screen in roster.
     pub fn debug_confirmed(&self, name: &str, v: &Value) -> bool {
-        receiver_evidence(name, v) && self.connected() && !self.waiting_for_screen()
+        !self.reject_playback_nonce(name,v) && receiver_evidence(name, v) && self.connected() && !self.waiting_for_screen()
     }
     fn main_playing(&self, s: &Value) -> bool {
         self.ad.is_none() && s["playback"] == 1 && video(text(&s["video_id"]))
@@ -1370,6 +1379,7 @@ impl Player {
         s["undo_segment_available"]=json!(false);if let Some(o)=s.as_object_mut(){o.remove("_undo_segment_target");}
     }
     pub fn disconnect(&mut self, reason: &str) {
+        self.playback_nonce=None;self.retired_playback_nonces.clear();
         self.invalidate_speed_anchor();
         self.recovery_volume_matching=false;
         self.recovery_grace_until=None;
@@ -1383,6 +1393,8 @@ impl Player {
         Self::clear_receiver_name(&mut s);
         super::current_channel::invalidate(&mut s);
         self.title.invalidate("",&mut s);
+        self.segment_duration=None;self.segment_source=None;
+        s["segments"]=json!([]);
         if self.speed_projection_invalid{s["position_known"]=json!(false);}
         s["connection"] = json!("disconnected");
         s["connection_reason"] = json!(reason);
@@ -1392,6 +1404,7 @@ impl Player {
     /// consecutive attempts since the last proven connection and the
     /// scheduled delay before the next attempt.
     pub fn set_retry(&mut self, count: u32, wait_ms: u64, reason: &str) {
+        self.playback_nonce=None;self.retired_playback_nonces.clear();
         self.invalidate_speed_anchor();
         self.recovery_volume_matching=false;
         self.recovery_grace_until=None;
@@ -1404,6 +1417,8 @@ impl Player {
         Self::clear_receiver_name(&mut s);
         super::current_channel::invalidate(&mut s);
         self.title.invalidate("",&mut s);
+        self.segment_duration=None;self.segment_source=None;
+        s["segments"]=json!([]);
         if self.speed_projection_invalid{s["position_known"]=json!(false);}
         s["connection"] = json!("disconnected");
         s["connection_reason"] = json!(reason);
@@ -1417,6 +1432,7 @@ impl Player {
     /// can explain the disconnect; `retry_in_ms` 0 means an attempt
     /// is due now. Auto Mute ownership handling is unchanged.
     pub fn reset(&mut self) {
+        self.playback_nonce=None;self.retired_playback_nonces.clear();
         self.speed_anchor=None;self.speed_projection_invalid=false;
         // A command outstanding at session replacement may have reached
         // the screen. Never erase that uncertainty by subsequently clearing
@@ -1439,6 +1455,7 @@ impl Player {
         self.receiver_name = None;
         self.invalidate_command_timing();
         self.lookup_generation=self.lookup_generation.wrapping_add(1);
+        self.segment_duration=None;self.segment_source=None;
         self.lookup_diag_key.clear();
         // Reader/session replacement invalidates receiver proof but keeps an explicitly started capture.
         if let Ok(mut c) = self.debug.lock() {
@@ -1586,13 +1603,70 @@ impl Player {
         self.invalidate_speed_anchor_in(s);
         s["playback"] = json!(0);
     }
+    // Only the well-known URL-safe 16-character CPN form is recognized.
+    // Other, absent and malformed values keep the legacy event path.
+    // Never inspect CPN on ad, volume, roster or other non-content events.
+    fn content_playback_nonce<'a>(name:&str,d:&'a Value)->Option<&'a str>{
+        if !matches!(name,"nowPlaying"|"onStateChange") ||
+            num(&d["state"]).is_some_and(|n|(1080. ..=1085.).contains(&n)) ||
+            (!d["adState"].is_null()&&num(&d["adState"])!=Some(0.)) ||
+            !d["adCurrentTime"].is_null() || !d["adDuration"].is_null() ||
+            !(d["adVideoId"].is_null()||d["adVideoId"]=="") ||
+            !(d["adId"].is_null()||d["adId"]=="") {return None;}
+        d["cpn"].as_str().filter(|v|v.len()==16&&v.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_'))
+    }
+    fn reject_playback_nonce(&self,name:&str,d:&Value)->bool{
+        let Some(n)=Self::content_playback_nonce(name,d) else{return false;};
+        if self.retired_playback_nonces.iter().any(|v|v==n){return true;}
+        let Some((active,id))=self.playback_nonce.as_ref() else{return false;};
+        let reported=text(&d["videoId"]);
+        if active==n {video(reported)&&reported!=id}
+        else {
+            // An idless different nonce cannot positively identify the
+            // current playback instance. Wait for an explicit media sample.
+            !video(reported)
+        }
+    }
+    fn retire_playback_nonce(&mut self){
+        if let Some((n,_))=self.playback_nonce.take(){
+            const MAX_RETIRED:usize=16;
+            self.retired_playback_nonces.push_back(n);
+            while self.retired_playback_nonces.len()>MAX_RETIRED{self.retired_playback_nonces.pop_front();}
+        }
+    }
+    fn observe_playback_nonce(&mut self,name:&str,d:&Value){
+        if !matches!(name,"nowPlaying"|"onStateChange"){return;}
+        let state=self.state.clone();
+        let s=state.lock().unwrap();
+        let id=text(&s["video_id"]);
+        // Actual accepted media changes retire prior proof even when
+        // the new receiver notification has no usable nonce.
+        if self.playback_nonce.as_ref().is_some_and(|(_,old)|old!=id){self.retire_playback_nonce();}
+        let Some(n)=Self::content_playback_nonce(name,d) else{return;};
+        let reported=text(&d["videoId"]);
+        let code=num(&d["state"]);
+        // No binding on a playlist-only, incomplete, ad, or otherwise
+        // unaccepted receiver event. Only an explicit accepted main-video
+        // sample can establish a new playback instance.
+        if name!="nowPlaying" || !video(reported) || reported!=id ||
+            !matches!(code,Some(1.)|Some(2.)) || num(&s["playback"])!=code ||
+            self.ad.is_some() || s["ad_active"]!=false ||
+            s["position_known"]!=true || !self.pending_video.is_empty() ||
+            !num(&d["currentTime"]).zip(num(&d["duration"])).is_some_and(|(pos,dur)|
+                pos>=0.&&dur>0.&&pos<=dur&&self.pos==pos) {return;}
+        if self.playback_nonce.as_ref().is_some_and(|(old,old_id)|old==n&&old_id==id){return;}
+        self.retire_playback_nonce();
+        self.playback_nonce=Some((n.into(),id.into()));
+    }
     pub fn event(&mut self, name: &str, d: &Value){self.event_from_session(name,d,None)}
     pub fn event_from_session(&mut self,name:&str,d:&Value,controller:Option<&str>){
         if !valid_receiver_event(name, d) {
             if name=="onVolumeChanged" {self.veto_reconnect_grace();}
             return;
         }
+        if self.reject_playback_nonce(name,d){return;}
         self.apply_event(name, d,controller);
+        self.observe_playback_nonce(name,d);
         self.confirm(name, d);
     }
     fn apply_event(&mut self, name: &str, d: &Value,controller:Option<&str>) {
@@ -1774,6 +1848,7 @@ impl Player {
             }
             Self::ad_snapshot(&mut s, a);
             s["ad_active"] = json!(true);
+            self.title.cancel_next(None);
             self.credit_muted_ad(&mut s);
             s["playback"] = json!(1081);
             s["position_known"] = json!(false);
@@ -1829,6 +1904,7 @@ impl Player {
                     self.nav = json!({});
                     self.lookup_key.clear();self.lookup_diag_key.clear();
                     self.lookup_generation=self.lookup_generation.wrapping_add(1);
+                    self.segment_duration=None;self.segment_source=None;
                     s["segment_fetch_status"]=Value::Null;s["segment_fetch_ms"]=Value::Null;
                     s["seek_confirm_ms"]=Value::Null;s["ad_skip_confirm_ms"]=Value::Null;s["command_confirm_ms"]=Value::Null;
                     if !self.pending.as_ref().is_some_and(|(r,_,_,_)|matches!(text(&r["action"]),"next"|"previous"|"play_video")){self.command_measure_valid=false;}
@@ -1905,7 +1981,16 @@ impl Player {
                 }
                 if let Some(n) = num(&d["duration"]) {
                     s["duration"] = json!(n);
-                    s["seek_end"] = json!(n)
+                    s["seek_end"] = json!(n);
+                    // Only an explicit positive main-video frame of this
+                    // exact identity may establish duration compatibility.
+                    // Missing/zero/malformed duration does not revoke an
+                    // already confirmed sample for the same generation.
+                    if n>0.&&matches!(num(&d["state"]),Some(1.|2.))&&receiver_evidence(name,d)
+                        &&video(id)&&s["video_id"]==id&&self.pending_video.is_empty()
+                        &&self.ad.is_none()&&s["ad_active"]==false
+                        &&(d.get("currentTime").is_none()||num(&d["currentTime"]).is_some_and(|v|v>=0.&&v<=n))
+                    {self.observe_segment_duration(&mut s,n);}
                 }
                 for (k, key) in [
                     ("seek_start", "seekableStartTime"),
@@ -2152,7 +2237,12 @@ impl Player {
             }
             "onPlaybackSpeedChanged" => self.observe_speed(&mut s,&d["playbackSpeed"],Instant::now()),
             "onVideoQualityChanged" => s["quality"] = d["qualityLevel"].clone(),
-            "autoplayUpNext" => s["up_next"]=json!(id),
+            "autoplayUpNext" => {
+                s["up_next"]=json!(id);
+                let allowed=self.pending_video.is_empty()&&self.ad.is_none()&&super::current_channel::ready(&s);
+                self.title.observe_upnext(id,&s,allowed,
+                    #[cfg(any(test,feature="handoff-runtime"))] self.trial_metadata_group.as_ref());
+            },
             "onAutoplayModeChanged" => s["autoplay"] = d["autoplayMode"].clone(),
             "loungeStatus" => {
                 let roster = serde_json::from_str::<Value>(text(&d["devices"]))
@@ -2231,6 +2321,7 @@ impl Player {
                         super::current_channel::invalidate(&mut s);
                     }
                     self.pending_video = id.into();
+                    self.title.cancel_next(Some(id));
                     self.invalidate_speed_anchor_in(&mut s);
                     self.nav = d.clone();
                 }
@@ -2245,6 +2336,7 @@ impl Player {
         {
             if self.pending_video!=id{super::current_channel::invalidate(&mut s);}
             self.pending_video = id.into();
+            self.title.cancel_next(Some(id));
             self.invalidate_speed_anchor_in(&mut s);
             self.nav = d.clone();
         }
@@ -2335,6 +2427,11 @@ impl Player {
             && s["policy_overrides"]["controller_mode"] != "passive"
         {
             let mut prepared=command(&s,&r);
+            // An index accepted before duration reprojection must not
+            // silently select some other segment at dispatch.
+            if r["action"]=="skip_segment"&&r.get("_command_ticket").is_some()
+                && prepared.as_ref().is_ok_and(|cmd|r["_segment_target"]!=json!([s["video_id"],cmd.1["newTime"]]))
+            {prepared=Err("segment changed".into());}
             if prepared.is_ok() {
                 if r["action"]=="undo_segment"{
                     let valid=self.undo.take(super::segment_undo::Epoch(self.lookup_generation),text(&s["video_id"]),num(&s["position"]).unwrap_or(-1.),super::segment_undo::now_ms(),self.sample.elapsed()<Duration::from_secs(5)&&self.ad.is_none()&&s["ad_active"]==false&&self.undo_policy_epoch==s["_segment_policy_epoch"].as_u64().unwrap_or(0),num(&s["seek_start"]).unwrap_or(0.),num(&s["seek_end"]).unwrap_or(0.));
@@ -2534,6 +2631,25 @@ impl Player {
     pub fn refresh_ad(&self) {
         if let Some(a) = &self.ad {
             Self::ad_snapshot(&mut self.state.lock().unwrap(), a);
+        }
+    }
+    fn observe_segment_duration(&mut self,s:&mut Value,duration:f64){
+        if !duration.is_finite()||duration<=0.||self.segment_duration==Some(duration){return;}
+        let old=self.segment_duration.replace(duration);
+        let Some((rows,minimum,epoch))=self.segment_source.as_ref()else{return;};
+        if *epoch!=s["_segment_policy_epoch"].as_u64().unwrap_or(0)||self.lookup_key!=self.lookup_diag_key{
+            self.segment_source=None;return;
+        }
+        if !segment_modes::duration_filter_changed(rows,old,duration){return;}
+        let list=segment_modes::merge_source(rows,*minimum,Some(duration));
+        if list!=s["segments"]{
+            // A removed or changed interval cannot leave an old undo
+            // offer/bypass active. Already dispatched seek accounting
+            // remains with its independent transport/receiver proof.
+            self.undo.invalidate();s["undo_segment_available"]=json!(false);
+            if let Some(o)=s.as_object_mut(){o.remove("_undo_segment_target");}
+            s["segment_fetch_status"]=json!(if list.as_array().is_some_and(|a|a.is_empty()){"empty"}else{"ready"});
+            s["segments"]=list;
         }
     }
     fn refresh_display_title(&mut self,id:&str,s:&mut Value){
@@ -3081,6 +3197,7 @@ impl Player {
             key.push_str(&format!(":{}:{}",plan.encode(),s["_segment_policy_epoch"].as_u64().unwrap_or(0)));
         }
         if self.lookup_diag_key!=key {
+            self.segment_source=None;
             self.lookup_diag_key=key.clone();
             self.lookup_generation=self.lookup_generation.wrapping_add(1);
             self.undo.invalidate();s["undo_segment_available"]=json!(false);if let Some(o)=s.as_object_mut(){o.remove("_undo_segment_target");}
@@ -3112,27 +3229,31 @@ impl Player {
             let lookup=move |#[cfg(any(test, feature = "handoff-runtime"))] stop:Option<super::teardown_trial::Cancel>|{
                 #[cfg(any(test, feature = "handoff-runtime"))]
                 if stop.as_ref().is_some_and(|t|t.stopped()){return;}
-                let (mut data,mut status,ms)=if fetch{
-                    let at=Instant::now();let result=segments(&api_url,&id,&cats,&plan,minimum);
-                    let ms=Some(at.elapsed().as_millis() as u64);
-                    match result{
-                        Ok(v)=>{let status=if v.as_array().is_some_and(|a|a.is_empty()){"empty"}else if v.is_array(){"ready"}else{"failed"};(v,status,ms)},
-                        Err(_)=>(Value::Null,"failed",ms)
-                    }
-                }else{(json!([]),"disabled",None)};
+                if !fetch{
+                    let _=tx.send(LookupReply::Segments(generation,key,json!([]),"disabled",None));return;
+                }
+                let at=Instant::now();let result=segments(&api_url,&id,&cats,&plan,minimum);
+                let ms=Some(at.elapsed().as_millis() as u64);
                 #[cfg(any(test, feature = "handoff-runtime"))]
                 if stop.as_ref().is_some_and(|t|t.stopped()){return;}
-                // If segment retrieval already failed, preserve Null and
-                // retry; no channel lookup could convert it to success.
-                if fetch && data.is_array() {
-                    if !channel_whitelist.is_empty(){
-                        let chan=channel(&id);
-                        (data,status)=channel_gate(data,status,channel_whitelist.as_slice(),&chan);
+                let rows=match result{
+                    Ok(rows)=>rows,
+                    Err(_)=>{let _=tx.send(LookupReply::Segments(generation,key,Value::Null,"failed",ms));return;}
+                };
+                // Same required channel gate even for an empty result;
+                // never retain unauthorized source rows for reprojection.
+                if !channel_whitelist.is_empty(){
+                    let chan=channel(&id);
+                    let(data,status)=channel_gate(json!([]),"ready",channel_whitelist.as_slice(),&chan);
+                    #[cfg(any(test, feature = "handoff-runtime"))]
+                    if stop.as_ref().is_some_and(|t|t.stopped()){return;}
+                    if status!="ready"{
+                        let _=tx.send(LookupReply::Segments(generation,key,data,status,ms));return;
                     }
                 }
                 #[cfg(any(test, feature = "handoff-runtime"))]
                 if stop.as_ref().is_some_and(|t|t.stopped()){return;}
-                let _=tx.send(LookupReply::Segments(generation,key,data,status,ms));
+                let _=tx.send(LookupReply::Source(generation,key,rows,minimum,ms));
             };
             #[cfg(not(any(test, feature = "handoff-runtime")))]
             let _=thread::Builder::new().name("metadata".into()).spawn(lookup);
@@ -3152,9 +3273,25 @@ impl Player {
         }
         if let Some(rx) = &self.lookup {
             match rx.try_recv() {
+                Ok(LookupReply::Source(g,k,rows,minimum,ms)) => {
+                    self.lookup=None;
+                    if g==self.lookup_generation && k==key{
+                        let list=segment_modes::merge_source(&rows,minimum,self.segment_duration);
+                        if list.is_array(){
+                            self.segment_source=segment_modes::duration_sensitive(&rows)
+                                .then(||(rows,minimum,s["_segment_policy_epoch"].as_u64().unwrap_or(0)));
+                            s["segment_fetch_status"]=json!(if list.as_array().unwrap().is_empty(){"empty"}else{"ready"});
+                            s["segment_fetch_ms"]=json!(ms);s["segments"]=list;self.lookup_key=k;
+                        }else{
+                            self.segment_source=None;self.lookup_key.clear();self.retry=Instant::now()+Duration::from_secs(30);
+                            s["segment_fetch_status"]=json!("failed");s["segment_fetch_ms"]=json!(ms);
+                        }
+                    }else{self.lookup_key.clear();}
+                }
                 Ok(LookupReply::Segments(g,k,list,status,ms)) => {
                     self.lookup=None;
                     if g==self.lookup_generation && k == key {
+                        self.segment_source=None;
                         s["segment_fetch_status"]=json!(status);s["segment_fetch_ms"]=json!(ms);
                         if list.is_array() {
                             s["segments"] = list;
@@ -3323,6 +3460,115 @@ mod tests {
     fn ready_playback(p:&mut Player){
         p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1,"currentTime":12,"duration":60}));
         p.event("onVolumeChanged",&json!({"volume":42,"muted":false}));
+    }
+    // Model the published Lounge event shapes: nowPlaying carries explicit
+    // videoId + CPN; onStateChange may carry CPN but omit videoId.
+    // This is a synthetic same-reader ordering fixture, not a captured TV
+    // trace or proof that every receiver supplies CPN.
+    fn cpn_same_reader_successive_titles() -> Player {
+        let mut p = player();
+        let controller = Some("fixture-controller");
+        p.event_from_session("nowPlaying", &json!({
+            "videoId":"abcdefghijk","cpn":"CPNfixture_A0001","state":"1",
+            "currentTime":"12","duration":"60"
+        }), controller);
+        p.event_from_session("onStateChange", &json!({
+            "cpn":"CPNfixture_A0001","state":"1","currentTime":"13","duration":"60"
+        }), controller);
+        assert_eq!(p.pos, 13.);
+        p.event_from_session("nowPlaying", &json!({
+            "videoId":"lmnopqrstuv","cpn":"CPNfixture_B0002","state":"1",
+            "currentTime":"5","duration":"120"
+        }), controller);
+        assert_eq!(p.state.lock().unwrap()["video_id"], "lmnopqrstuv");
+        assert_eq!(p.pos, 5.);
+        p
+    }
+    #[test]
+    fn cpn_same_reader_current_frame_updates_position() {
+        let mut p = cpn_same_reader_successive_titles();
+        let generation = p.lookup_generation;
+        p.event_from_session("onStateChange", &json!({
+            "cpn":"CPNfixture_B0002","state":"1","currentTime":"6","duration":"120"
+        }), Some("fixture-controller"));
+        assert_eq!(p.pos, 6.);
+        assert_eq!(p.lookup_generation, generation);
+        let state = p.state.lock().unwrap();
+        assert_eq!(state["video_id"], "lmnopqrstuv");
+        assert_eq!(state["duration"], 120.);
+        assert_eq!(state["playback"], 1);
+    }
+    #[test]
+    fn cpn_same_reader_retired_frame_must_not_mutate_current_playback() {
+        let mut p = cpn_same_reader_successive_titles();
+        let generation = p.lookup_generation;
+        p.event_from_session("onStateChange", &json!({
+            "cpn":"CPNfixture_A0001","state":"2","currentTime":"40","duration":"60"
+        }), Some("fixture-controller"));
+        let state = p.state.lock().unwrap();
+        assert_eq!(state["video_id"], "lmnopqrstuv");
+        // The old frame has no explicit videoId, but its previously observed
+        // nonce belongs to A. B must not inherit A's duration/state/position.
+        assert_eq!((p.pos, state["duration"].as_f64(), state["playback"].as_i64()),
+                   (5., Some(120.), Some(1)));
+        assert_eq!(p.lookup_generation, generation);
+    }
+    #[test]
+    fn cpn_same_reader_stale_and_unknown_cannot_confirm_or_refresh() {
+        let mut p=cpn_same_reader_successive_titles();
+        p.screen_present=true;p.roster_seen=true;
+        p.pending=Some((json!({"action":"pause"}),json!({}),json!("lmnopqrstuv"),Instant::now()));
+        p.state.lock().unwrap()["command_pending"]=json!(true);
+        let before=(p.last,p.playback_at,p.content_at,p.sample,p.lookup_generation);
+        for nonce in ["CPNfixture_A0001","CPNfixture_C0003"] {
+            let d=json!({"cpn":nonce,"state":"2","currentTime":"40","duration":"60"});
+            assert!(!p.debug_confirmed("onStateChange",&d));
+            p.event_from_session("onStateChange",&d,Some("fixture-controller"));
+            assert_eq!((p.last,p.playback_at,p.content_at,p.sample,p.lookup_generation),before);
+            assert_eq!(p.pos,5.);assert!(p.pending.is_some());
+            assert_eq!(p.state.lock().unwrap()["command_pending"],true);
+        }
+        // Explicit fresh sample for the same video/user restart establishes
+        // the new nonce; an unknown nonce alone never does so.
+        p.event_from_session("nowPlaying",&json!({"videoId":"lmnopqrstuv","cpn":"CPNfixture_C0003","state":"2","currentTime":"6","duration":"120"}),Some("fixture-controller"));
+        assert!(p.pending.is_none());assert_eq!(p.pos,6.);
+        assert_eq!(p.playback_nonce.as_ref().map(|(n,_)|n.as_str()),Some("CPNfixture_C0003"));
+        assert!(p.retired_playback_nonces.iter().any(|n|n=="CPNfixture_B0002"));
+    }
+    #[test]
+    fn cpn_same_reader_contradiction_legacy_and_reset() {
+        let mut p=cpn_same_reader_successive_titles();
+        // Current nonce cannot describe a different explicit video.
+        p.event("nowPlaying",&json!({"videoId":"abcdefghijk","cpn":"CPNfixture_B0002","state":1,"currentTime":8,"duration":60}));
+        assert_eq!(p.state.lock().unwrap()["video_id"],"lmnopqrstuv");assert_eq!(p.pos,5.);
+        // Missing and unsupported/malformed nonce formats remain legacy.
+        p.event("onStateChange",&json!({"state":1,"currentTime":7,"duration":120}));
+        assert_eq!(p.pos,7.);
+        p.event("onStateChange",&json!({"cpn":"unsupported","state":1,"currentTime":8,"duration":120}));
+        assert_eq!(p.pos,8.);
+        // A valid explicit new video without CPN changes media normally,
+        // but retires the old proven binding.
+        p.event("nowPlaying",&json!({"videoId":"01234567890","state":1,"currentTime":9,"duration":90}));
+        assert!(p.playback_nonce.is_none());assert_eq!(p.pos,9.);
+        p.event("onStateChange",&json!({"cpn":"CPNfixture_B0002","state":2,"currentTime":40,"duration":120}));
+        assert_eq!(p.pos,9.);
+        p.reset();
+        assert!(p.playback_nonce.is_none());assert!(p.retired_playback_nonces.is_empty());
+        p.event("nowPlaying",&json!({"videoId":"abcdefghijk","cpn":"CPNfixture_A0001","state":1,"currentTime":3,"duration":60}));
+        assert_eq!(p.pos,3.);
+    }
+    #[test]
+    fn cpn_same_reader_bounded_history_and_ad_volume_parity(){
+        let mut p=cpn_same_reader_successive_titles();
+        for i in 0..20 {
+            p.event("nowPlaying",&json!({"videoId":"lmnopqrstuv","cpn":format!("CPNfixture_{:05}",i),"state":1,"currentTime":5,"duration":120}));
+        }
+        assert_eq!(p.retired_playback_nonces.len(),16);
+        assert_eq!(p.playback_nonce.as_ref().map(|(n,_)|n.as_str()),Some("CPNfixture_00019"));
+        p.event("onVolumeChanged",&json!({"cpn":"CPNfixture_00018","volume":42,"muted":false}));
+        assert_eq!(p.state.lock().unwrap()["volume"],42);
+        p.event("adPlaying",&json!({"cpn":"CPNfixture_00018","adVideoId":"01234567890","adState":1,"isSkipEnabled":false}));
+        assert!(p.ad.is_some());assert_eq!(p.state.lock().unwrap()["ad_active"],true);
     }
     #[test]
     fn automatic_admission_reason_not_inferred_from_later_status(){
@@ -4044,6 +4290,21 @@ mod tests {
         p.disconnect("network_error");assert_eq!(p.state.lock().unwrap()["title"],"");
     }
     #[test]
+    fn real_upnext_event_can_seed_exact_next_only_without_queue_inference(){
+        let mut p=player();ready_playback(&mut p);
+        let tx=p.title.test_pending();
+        tx.send(super::super::title_metadata::Reply(json!({"title":"Current"}),4)).unwrap_or_else(|_|panic!("foreground fixture"));
+        {let state=p.state.clone();let mut s=state.lock().unwrap();p.refresh_display_title("abcdefghijk",&mut s);assert_eq!(s["title"],"Current");}
+        p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1,"currentTime":12,"duration":60,"videoIds":["abcdefghijk","01234567890"]}));
+        assert!(p.title.test_next_pending().is_none(),"queue alone never admits");
+        p.event("autoplayUpNext",&json!({"videoId":"01234567890"}));
+        let tx=p.title.test_next_pending().expect("actual receiver event");
+        tx.send(super::super::title_metadata::Reply(json!({"title":"Next"}),4)).unwrap_or_else(|_|panic!("optional fixture"));
+        {let state=p.state.clone();let mut s=state.lock().unwrap();p.refresh_display_title("abcdefghijk",&mut s);assert_eq!(s["title"],"Current");}
+        p.event("nowPlaying",&json!({"videoId":"01234567890","state":1,"currentTime":1,"duration":60}));
+        assert_eq!(p.state.lock().unwrap()["title"],"Next");
+    }
+    #[test]
     fn volume_only_reconnect_does_not_fetch_stale_public_title(){
         let mut p=player();ready_playback(&mut p);
         let tx=p.title.test_pending();
@@ -4172,6 +4433,91 @@ mod tests {
         let s=p.state.lock().unwrap();
         assert_eq!(command(&s,&json!({"action":"skip_segment","value":0})).unwrap().1["newTime"],30.);
         assert!(p.seek.is_none());
+    }
+    // Exercise exact-video response extraction, existing merge policy and
+    // generation-checked lookup delivery without requesting an actual API.
+    fn duration_response_fixture(rows:Vec<Value>,duration:f64)->(Player,Option<(String,Value)>){
+        let mut p=player(); // segment retry deliberately deferred by fixture
+        let id="abcdefghijk";
+        p.event("nowPlaying",&json!({"videoId":id,"state":1,"currentTime":12,"duration":duration}));
+        let title=p.title.test_pending(); // hold optional title worker offline
+        assert!(p.tick().is_none());
+        let key=p.lookup_diag_key.clone();
+        let generation=p.lookup_generation;
+        let data=json!([{"videoID":"01234567890","segments":[]},{"videoID":id,"segments":rows}]);
+        let items=segment_items(&data,id).unwrap().unwrap();
+        let plan=segment_modes::Plan::from_policy(&p.state.lock().unwrap()["policy_overrides"]);
+        let rows=segment_modes::source_rows(&plan,items);
+        let(tx,rx)=mpsc::channel();p.lookup=Some(rx);p.lookup_key=key.clone();
+        tx.send(LookupReply::Source(generation,key,rows,1.,Some(1))).unwrap();
+        let action=p.tick();
+        drop(title);drop(tx);
+        (p,action)
+    }
+    #[test]
+    fn segment_submission_duration_mismatch_cannot_trigger_auto_seek(){
+        for submitted in [Value::Null,json!(0),json!(89.),json!(91.)] {
+            let mut row=json!({"category":"sponsor","segment":[10.,20.],"UUID":"fixture","actionType":"skip"});
+            if !submitted.is_null(){row["videoDuration"]=submitted;}
+            let(_,action)=duration_response_fixture(vec![row],90.);
+            assert_eq!(action,Some(("seekTo".into(),json!({"newTime":20.}))),"unknown or within one-second duration tolerance must remain eligible");
+        }
+        let row=json!({"category":"sponsor","segment":[10.,20.],"UUID":"stale","actionType":"skip","videoDuration":120.});
+        let(_,action)=duration_response_fixture(vec![row],90.);
+        assert!(action.is_none(),"same video ID but stale submission duration must not authorize seek: {action:?}");
+    }
+    #[test]
+    fn segment_duration_mismatch_cannot_extend_valid_overlap(){
+        let valid=json!({"category":"sponsor","segment":[10.,14.],"UUID":"valid","actionType":"skip","videoDuration":90.});
+        let stale=json!({"category":"sponsor","segment":[13.,20.],"UUID":"stale","actionType":"skip","videoDuration":120.});
+        let(_,action)=duration_response_fixture(vec![valid,stale],90.);
+        assert_eq!(action,Some(("seekTo".into(),json!({"newTime":14.}))),"stale source interval must not extend a valid automatic interval");
+    }
+    #[test]
+    fn segment_duration_late_sample_and_same_id_edit_reproject_without_lookup(){
+        let row=json!({"category":"sponsor","segment":[10.,20.],"UUID":"old","actionType":"skip","videoDuration":120.});
+        let(mut p,action)=duration_response_fixture(vec![row],0.);
+        assert!(action.is_none());assert_eq!(p.segment_duration,None);
+        {let s=p.state.lock().unwrap();assert_eq!(s["segments"][0]["end"],20.);}
+        let gen=p.lookup_generation;let key=p.lookup_key.clone();
+        p.event("onStateChange",&json!({"state":1,"currentTime":12,"duration":90.})); // no exact ID
+        assert_eq!(p.segment_duration,None);
+        p.event("onStateChange",&json!({"videoId":"abcdefghijk","state":1,"currentTime":12,"duration":90.}));
+        {let s=p.state.lock().unwrap();assert_eq!(s["segments"],json!([]));assert_eq!(s["segment_fetch_status"],"empty");
+            assert!(command(&s,&json!({"action":"skip_segment","value":0})).is_err());}
+        p.event("onStateChange",&json!({"videoId":"abcdefghijk","state":1,"currentTime":12,"duration":0.}));
+        assert_eq!(p.segment_duration,Some(90.));assert_eq!(p.state.lock().unwrap()["segments"],json!([]));
+        p.event("onStateChange",&json!({"videoId":"abcdefghijk","state":1,"currentTime":12,"duration":119.}));
+        {let s=p.state.lock().unwrap();assert_eq!(s["segments"][0]["UUID"],json!(["old"]));assert_eq!(s["segment_fetch_status"],"ready");}
+        assert_eq!(p.lookup_generation,gen);assert_eq!(p.lookup_key,key);assert!(p.lookup.is_none());
+        p.event("nowPlaying",&json!({"videoId":"01234567890","state":1,"currentTime":2,"duration":90.}));
+        assert!(p.segment_source.is_none());assert_eq!(p.segment_duration,Some(90.));
+        assert_eq!(p.state.lock().unwrap()["segments"],json!([]));
+        p.disconnect("network_error");assert_eq!(p.segment_duration,None);
+    }
+    #[test]
+    fn queued_manual_segment_index_cannot_change_target_after_duration_update(){
+        let row=json!({"category":"sponsor","segment":[10.,20.],"UUID":"old","actionType":"skip","videoDuration":120.});
+        let valid=json!({"category":"sponsor","segment":[10.,14.],"UUID":"new","actionType":"skip","videoDuration":90.});
+        let(mut p,_)=duration_response_fixture(vec![row,valid],0.);
+        // First confirmed duration makes only the old interval eligible.
+        p.event("onStateChange",&json!({"videoId":"abcdefghijk","state":1,"currentTime":12,"duration":120.}));
+        {let mut s=p.state.lock().unwrap();s["position"]=json!(12.);s["command_pending"]=json!(true);
+            s["_command_ticket"]=json!(1);s["command_action"]=json!("skip_segment");
+            assert_eq!(command(&s,&json!({"action":"skip_segment","value":0})).unwrap().1["newTime"],20.);}
+        p.event("onStateChange",&json!({"videoId":"abcdefghijk","state":1,"currentTime":12,"duration":90.}));
+        assert!(p.manual(json!({"action":"skip_segment","value":0,"_command_ticket":1,"_segment_target":["abcdefghijk",20.]})).is_none());
+        let s=p.state.lock().unwrap();assert_eq!(s["command_status"],"failed");
+        assert_eq!(s["segments"][0]["end"],14.);
+        assert_eq!(command(&s,&json!({"action":"skip_segment","value":0})).unwrap().1["newTime"],14.);
+    }
+    #[test]
+    fn duration_reprojection_does_not_republish_after_policy_epoch_change(){
+        let row=json!({"category":"sponsor","segment":[10.,20.],"UUID":"old","actionType":"skip","videoDuration":120.});
+        let(mut p,_)=duration_response_fixture(vec![row],90.);
+        {let mut s=p.state.lock().unwrap();s["_segment_policy_epoch"]=json!(1);s["segments"]=json!([]);}
+        p.event("onStateChange",&json!({"videoId":"abcdefghijk","state":1,"currentTime":12,"duration":120.}));
+        assert!(p.segment_source.is_none());assert_eq!(p.state.lock().unwrap()["segments"],json!([]));
     }
     #[test]
     fn segments_once() {

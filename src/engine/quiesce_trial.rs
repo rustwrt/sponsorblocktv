@@ -354,7 +354,9 @@ impl Worker {
         let deadline=Instant::now()+wait;
         loop {
             self.tasks.reap_finished();
-            if self.tasks.drained(){return true;}
+            // The independently tracked read-only oEmbed task must not
+            // delay Lounge transport admission or current metadata.
+            if self.tasks.regular_drained(){return true;}
             if self.requested_generation().is_some() || Instant::now()>=deadline{return false;}
             std::thread::sleep(Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now())));
         }

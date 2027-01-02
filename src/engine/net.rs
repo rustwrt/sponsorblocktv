@@ -284,9 +284,7 @@ fn candidates(mut list: Vec<SocketAddr>, recent: Option<SocketAddr>) -> Vec<Sock
     }
     selected
 }
-fn open_tls(host: &str, lounge: bool) -> Result<Transport> {
-    #[cfg(any(test, feature = "handoff-runtime"))]
-    if trial_cancelled() { return Err("cancelled".into()); }
+fn tls_connector()->Result<&'static SslConnector>{
     static TLS: OnceLock<SslConnector> = OnceLock::new();
     if TLS.get().is_none() {
         let mut tls = SslConnector::builder(SslMethod::tls())?;
@@ -296,7 +294,109 @@ fn open_tls(host: &str, lounge: bool) -> Result<Transport> {
         }
         let _ = TLS.set(tls.build());
     }
-    let tls = TLS.get().ok_or("TLS")?;
+    TLS.get().ok_or_else(||"TLS".into())
+}
+// Only the optional read-only display request uses this raw-socket
+// adapter. OpenSSL sees it below TLS, so each handshake/application socket
+// read/write receives the remaining wall budget, not a renewed timeout.
+// Resolution remains the OS's synchronous resolver; check again after it.
+#[cfg(any(test,feature="handoff-runtime"))]
+struct DeadlineSocket{
+    socket:TcpStream,
+    deadline:Instant,
+    stop:super::teardown_trial::Cancel,
+}
+#[cfg(any(test,feature="handoff-runtime"))]
+fn optional_remaining(deadline:Instant,stop:&super::teardown_trial::Cancel)->std::io::Result<Duration>{
+    if stop.stopped(){return Err(std::io::Error::new(std::io::ErrorKind::TimedOut,"optional display cancelled"));}
+    let remaining=deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero(){return Err(std::io::Error::new(std::io::ErrorKind::TimedOut,"optional display deadline"));}
+    Ok(remaining)
+}
+#[cfg(any(test,feature="handoff-runtime"))]
+impl Read for DeadlineSocket{
+    fn read(&mut self,buf:&mut[u8])->std::io::Result<usize>{
+        self.socket.set_read_timeout(Some(optional_remaining(self.deadline,&self.stop)?))?;
+        let n=self.socket.read(buf)?;
+        optional_remaining(self.deadline,&self.stop)?;
+        Ok(n)
+    }
+}
+#[cfg(any(test,feature="handoff-runtime"))]
+impl Write for DeadlineSocket{
+    fn write(&mut self,buf:&[u8])->std::io::Result<usize>{
+        self.socket.set_write_timeout(Some(optional_remaining(self.deadline,&self.stop)?))?;
+        let n=self.socket.write(buf)?;
+        optional_remaining(self.deadline,&self.stop)?;
+        Ok(n)
+    }
+    fn flush(&mut self)->std::io::Result<()>{
+        optional_remaining(self.deadline,&self.stop)?;
+        self.socket.flush()
+    }
+}
+#[cfg(any(test,feature="handoff-runtime"))]
+pub(super) fn optional_display_request(id:&str,stop:super::teardown_trial::Cancel,
+    receive:impl FnMut(&[u8])->Result<()>)->Result<()>{
+    if id.len()!=11||!id.bytes().all(|b|b.is_ascii_alphanumeric()||b"-_".contains(&b)){return Err("invalid optional display ID".into());}
+    let deadline=Instant::now()+Duration::from_secs(5);
+    optional_remaining(deadline,&stop)?;
+    let tls=tls_connector()?;
+    let host="www.youtube.com";
+    let list=(host,443).to_socket_addrs().map(|v|v.collect()).unwrap_or_default();
+    optional_remaining(deadline,&stop)?;
+    let mut conn=None;
+    for addr in candidates(list,None){
+        let wait=optional_remaining(deadline,&stop)?.min(Duration::from_secs(2));
+        if let Ok(socket)=TcpStream::connect_timeout(&addr,wait){
+            optional_remaining(deadline,&stop)?;
+            conn=Some(tls.connect(host,DeadlineSocket{socket,deadline,stop:stop.clone()}).map_err(|_|"optional TLS handshake")?);
+            break;
+        }
+    }
+    let mut conn=conn.ok_or("optional connect")?;
+    optional_remaining(deadline,&stop)?;
+    let path=format!("oembed?url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3D{id}&format=json");
+    let req=format!("GET /{path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Mozilla/5.0\r\nAccept-Encoding: identity\r\nConnection: close\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 0\r\n\r\n");
+    conn.write_all(req.as_bytes())?;
+    response(BufReader::new(conn),false,receive)?;
+    optional_remaining(deadline,&stop)?;
+    Ok(())
+}
+#[cfg(test)]
+#[test]
+fn optional_socket_rejects_trickle_after_deadline(){
+    let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let client=TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (mut peer,_)=listener.accept().unwrap();
+    let writer=std::thread::spawn(move||{
+        // Header bytes arrive continuously, always inside the normal
+        // per-read timeout. A wall budget must still end the read.
+        for _ in 0..100{
+            if peer.write_all(b"x").is_err(){break;}
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+    let stop=super::teardown_trial::Cancel::default();
+    let deadline=Instant::now()+Duration::from_millis(60);
+    let mut r=BufReader::new(DeadlineSocket{socket:client,deadline,stop});
+    let start=Instant::now();let result=line(&mut r);let elapsed=start.elapsed();
+    drop(r);writer.join().unwrap();
+    assert!(result.is_err()&&elapsed<Duration::from_millis(700), "trickle outlived optional deadline: {elapsed:?}");
+}
+#[cfg(test)]
+#[test]
+fn optional_deadline_and_cancel_are_not_renewed(){
+    let stop=super::teardown_trial::Cancel::default();
+    let now=Instant::now();
+    assert!(optional_remaining(now,&stop).is_err());
+    assert!(optional_remaining(now+Duration::from_secs(1),&stop).is_ok());
+    stop.stop();assert!(optional_remaining(now+Duration::from_secs(1),&stop).is_err());
+}
+fn open_tls(host: &str, lounge: bool) -> Result<Transport> {
+    #[cfg(any(test, feature = "handoff-runtime"))]
+    if trial_cancelled() { return Err("cancelled".into()); }
+    let tls=tls_connector()?;
     let cached = if lounge {
         (*RECENT.lock().unwrap())
             .filter(|(t, _)| t.elapsed().as_secs() < 90)

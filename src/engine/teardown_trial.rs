@@ -2,7 +2,7 @@
 //! Test-only retained task ownership. No exec, socket creation, or production
 //! activation. Completion means actual join, not a result, timeout or epoch.
 use std::io;
-use std::sync::{Arc, Condvar, Mutex, mpsc::{SyncSender, TrySendError}};
+use std::sync::{Arc, Condvar, Mutex, atomic::{AtomicBool,Ordering}, mpsc::{SyncSender, TrySendError}};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -55,8 +55,15 @@ impl Cancel {
 }
 
 struct Task { token: Cancel, handle: JoinHandle<()> }
+// The opportunistic oEmbed task has one separate global transient slot.
+// A cloned lease stays with the worker as well as the retained handle.
+static DISPLAY_EXTRA:AtomicBool=AtomicBool::new(false);
+struct ExtraPermit;
+impl Drop for ExtraPermit{fn drop(&mut self){DISPLAY_EXTRA.store(false,Ordering::Release);}}
+struct ExtraTask{task:Task,_permit:Arc<ExtraPermit>}
 #[derive(Default)]
-struct State { reserved: Vec<Cancel>, joining: usize, tasks: Vec<Task>, poisoned: bool, write_serial: u64 }
+struct State { reserved: Vec<Cancel>, joining: usize, tasks: Vec<Task>, poisoned: bool, write_serial: u64,
+    extra_reserved:Option<Cancel>,extra_task:Option<ExtraTask>,extra_joining:bool }
 pub(super) struct TaskGroup { limit: usize, state: Mutex<State> }
 
 impl TaskGroup {
@@ -99,10 +106,34 @@ impl TaskGroup {
             Err(e) => Err(e),
         }
     }
+    // A single read-only display task cannot consume the regular cap or
+    // foreground headroom. Never wait for capacity or retry admission.
+    pub(super) fn spawn_extra_display(&self,run:impl FnOnce(Cancel)+Send+'static)->io::Result<Cancel>{
+        let token=Cancel::default();
+        let permit={
+            let mut s=self.state.lock().unwrap();
+            if s.poisoned||s.extra_reserved.is_some()||s.extra_task.is_some()||s.extra_joining||
+                s.reserved.len()+s.joining+s.tasks.len()>=self.limit.saturating_sub(4)||
+                DISPLAY_EXTRA.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_err(){
+                return Err(io::Error::new(io::ErrorKind::WouldBlock,"optional display capacity"));
+            }
+            s.extra_reserved=Some(token.clone());Arc::new(ExtraPermit)
+        };
+        let child=token.clone();let worker_permit=permit.clone();
+        let result=thread::Builder::new().name("title-upnext".into()).spawn(move ||{
+            let _permit=worker_permit;run(child)
+        });
+        let mut s=self.state.lock().unwrap();s.extra_reserved=None;
+        match result{
+            Ok(handle)=>{s.extra_task=Some(ExtraTask{task:Task{token:token.clone(),handle},_permit:permit});Ok(token)}
+            Err(e)=>Err(e)
+        }
+    }
     pub(super) fn stop_all(&self) {
         let tokens:Vec<_>={
             let s=self.state.lock().unwrap();
-            s.tasks.iter().map(|t|t.token.clone()).chain(s.reserved.iter().cloned()).collect()
+            s.tasks.iter().map(|t|t.token.clone()).chain(s.reserved.iter().cloned())
+                .chain(s.extra_reserved.iter().cloned()).chain(s.extra_task.iter().map(|t|t.task.token.clone())).collect()
         };
         for token in tokens { token.stop(); }
     }
@@ -111,6 +142,12 @@ impl TaskGroup {
     // proof is only awarded after join has actually returned.
     pub(super) fn reap_finished(&self) {
         let mut completed=Vec::new();
+        let extra={
+            let mut s=self.state.lock().unwrap();
+            if s.extra_task.as_ref().is_some_and(|t|t.task.handle.is_finished()){
+                s.extra_joining=true;s.extra_task.take()
+            }else{None}
+        };
         {
             let mut s=self.state.lock().unwrap();
             let mut i=0;
@@ -128,6 +165,14 @@ impl TaskGroup {
             s.joining-=1;
             s.poisoned|=failed;
         }
+        if let Some(extra)=extra{
+            // A read-only optional display task cannot poison normal actor
+            // admission; join still precedes releasing its global permit.
+            let _=extra.task.handle.join();
+            extra.task.token.mark_joined();
+            self.state.lock().unwrap().extra_joining=false;
+            drop(extra._permit);
+        }
     }
     // Monotonic admission evidence; even a canceled or failed admitted
     // request invalidates a prior audio sample. It never proves delivery.
@@ -139,9 +184,14 @@ impl TaskGroup {
         let s=self.state.lock().unwrap();
         (!s.poisoned).then_some(s.write_serial)
     }
+    pub(super) fn regular_drained(&self)->bool{
+        let s=self.state.lock().unwrap();
+        s.reserved.is_empty()&&s.joining==0&&s.tasks.is_empty()&&!s.poisoned
+    }
     pub(super) fn drained(&self) -> bool {
         let s=self.state.lock().unwrap();
         s.reserved.is_empty() && s.joining==0 && s.tasks.is_empty() && !s.poisoned
+            &&s.extra_reserved.is_none()&&s.extra_task.is_none()&&!s.extra_joining
     }
 }
 /// Every exit of the real optional test session cancels writer and retired
@@ -241,6 +291,61 @@ mod tests {
 #[cfg(test)]
 mod optional_capacity_tests{
     use super::*;
+    #[test]
+    fn extra_optional_slot_can_displace_foreground_under_existing_cap(){
+        let group=TaskGroup::new(8);let mut releases=Vec::new();
+        for _ in 0..3{
+            let (tx,rx)=std::sync::mpsc::channel::<()>();
+            group.spawn("normal",move |_|{let _=rx.recv();}).unwrap();releases.push(tx);
+        }
+        let (optional_release,optional_wait)=std::sync::mpsc::channel::<()>();
+        let optional=group.spawn_optional("upnext",4,move |_|{let _=optional_wait.recv();}).unwrap();
+        for _ in 0..2{
+            let (tx,rx)=std::sync::mpsc::channel::<()>();
+            group.spawn("normal",move |_|{let _=rx.recv();}).unwrap();releases.push(tx);
+        }
+        // Without this extra optional slot occupancy would be five and the
+        // ordinary foreground headroom-two admission would succeed.
+        assert!(group.spawn_optional("foreground",2, |_|{}).is_err());
+        optional.stop();
+        // Stop is not join; real transport may still be blocked.
+        assert!(group.spawn_optional("foreground-after-stop",2, |_|{}).is_err());
+        optional_release.send(()).unwrap();
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(2);
+        while !optional.joined(){group.reap_finished();assert!(std::time::Instant::now()<deadline);std::thread::yield_now();}
+        group.spawn_optional("foreground-after-join",2, |_|{}).unwrap();
+        for tx in releases{tx.send(()).unwrap();}
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(2);
+        while !group.drained(){group.reap_finished();assert!(std::time::Instant::now()<deadline);std::thread::yield_now();}
+    }
+    #[test]
+    fn extra_display_does_not_consume_foreground_or_other_group_capacity(){
+        let group=TaskGroup::new(8);let other=TaskGroup::new(8);
+        let (finish,wait)=std::sync::mpsc::channel::<()>();
+        let extra=group.spawn_extra_display(move |_|{let _=wait.recv();}).unwrap();
+        assert!(group.regular_drained()&&!group.drained());
+        assert!(other.spawn_extra_display(|_|panic!("global cap")).is_err());
+        let mut releases=Vec::new();
+        for _ in 0..5{
+            let (tx,rx)=std::sync::mpsc::channel::<()>();
+            group.spawn("normal",move |_|{let _=rx.recv();}).unwrap();releases.push(tx);
+        }
+        let (tx,rx)=std::sync::mpsc::channel::<()>();
+        group.spawn_optional("foreground",2,move |_|{let _=rx.recv();}).unwrap();releases.push(tx);
+        for _ in 0..2{
+            let (tx,rx)=std::sync::mpsc::channel::<()>();
+            group.spawn("normal",move |_|{let _=rx.recv();}).unwrap();releases.push(tx);
+        }
+        assert!(group.spawn("over-cap",|_|{}).is_err());
+        group.stop_all();assert!(extra.stopped());
+        assert!(other.spawn_extra_display(|_|{}).is_err()); // stop is not join
+        finish.send(()).unwrap();
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(2);
+        while !extra.joined(){group.reap_finished();assert!(std::time::Instant::now()<deadline);std::thread::yield_now();}
+        for tx in releases{tx.send(()).unwrap();}
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(2);
+        while !group.drained(){group.reap_finished();assert!(std::time::Instant::now()<deadline);std::thread::yield_now();}
+    }
     #[test]
     fn optional_title_preserves_two_normal_slots(){
         let group=TaskGroup::new(4);

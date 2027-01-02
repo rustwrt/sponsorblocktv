@@ -92,20 +92,58 @@ fn merge(mut rows:Vec<(f64,f64,Value)>,minimum:f64,mark:bool)->Vec<Value>{
     }
     out.retain(|v|v["end"].as_f64().unwrap()-v["start"].as_f64().unwrap()>=minimum);out
 }
-pub fn merge_items(plan:&Plan,items:&[Value],minimum:f64)->Value{
-    if !minimum.is_finite()||!(0.0..=604800.0).contains(&minimum){return Value::Null}
-    let(mut auto,mut mark)=(vec![],vec![]);
+// Only the bounded, validated source fields needed to merge the same
+// response again. No raw response or arbitrary nested JSON is retained.
+pub(crate) struct SourceRow {
+    start:f64,end:f64,duration:f64,mode:Mode,uuid:Option<Box<str>>,
+}
+pub(crate) fn valid_minimum(minimum:f64)->bool{
+    minimum.is_finite()&&(0.0..=604800.0).contains(&minimum)
+}
+pub(crate) fn source_rows(plan:&Plan,items:&[Value])->Vec<SourceRow>{
+    let mut rows=Vec::new();
     for row in items.iter().take(1024){
         let Some(c)=row["category"].as_str()else{continue};
+        let mode=plan.mode(c);if mode==Mode::Ignore{continue}
         if !row["actionType"].is_null()&&row["actionType"]!="skip"{continue}
         let(Some(start),Some(end))=(num(&row["segment"][0]),num(&row["segment"][1]))else{continue};
         if start<0.||end<=start||end>604800.{continue}
-        let item=(start,end,row["UUID"].clone());match plan.mode(c){Mode::Auto=>auto.push(item),Mode::Mark=>mark.push(item),Mode::Ignore=>{}}
+        // SponsorBlock duration 0 means unknown; missing or malformed
+        // is not positive mismatch evidence either.
+        let duration=num(&row["videoDuration"]).filter(|v|*v>0.).unwrap_or(0.);
+        // API UUID is a string (normally 64 hex chars). Preserve valid
+        // UUID text exactly, not arbitrary nested response data.
+        let uuid=row["UUID"].as_str().filter(|v|v.len()<=128).map(Box::<str>::from);
+        rows.push(SourceRow{start,end,duration,mode,uuid});
+    }
+    rows
+}
+pub(crate) fn duration_sensitive(rows:&[SourceRow])->bool{rows.iter().any(|r|r.duration>0.)}
+fn compatible(row:&SourceRow,duration:Option<f64>)->bool{
+    row.duration<=0.||duration.is_none_or(|d|(row.duration-d).abs()<=1.)
+}
+// Different receiver duration values need not allocate/merge if all
+// source rows retain the same eligibility.
+pub(crate) fn duration_filter_changed(rows:&[SourceRow],old:Option<f64>,new:f64)->bool{
+    rows.iter().any(|r|compatible(r,old)!=compatible(r,Some(new)))
+}
+pub(crate) fn merge_source(rows:&[SourceRow],minimum:f64,current_duration:Option<f64>)->Value{
+    if !valid_minimum(minimum){return Value::Null}
+    let current_duration=current_duration.filter(|v|v.is_finite()&&*v>0.);
+    let(mut auto,mut mark)=(vec![],vec![]);
+    for row in rows{
+        if !compatible(row,current_duration){continue}
+        let item=(row.start,row.end,json!(row.uuid.as_deref()));
+        match row.mode{Mode::Auto=>auto.push(item),Mode::Mark=>mark.push(item),Mode::Ignore=>{}}
     }
     let mut rows=merge(auto,minimum,false);rows.extend(merge(mark,minimum,true));
     // Auto rows precede marks on equal starts. Each lane is merged alone.
     rows.sort_by(|a,b|a["start"].as_f64().unwrap().total_cmp(&b["start"].as_f64().unwrap()));
     Value::Array(rows)
+}
+#[cfg(test)]
+fn merge_items(plan:&Plan,items:&[Value],minimum:f64)->Value{
+    merge_source(&source_rows(plan,items),minimum,None)
 }
 #[cfg(test)]mod tests{
     use super::*;
@@ -126,6 +164,28 @@ pub fn merge_items(plan:&Plan,items:&[Value],minimum:f64)->Value{
         let r=merge_items(&p,&[row("sponsor",10.,15.),row("intro",12.,30.)],0.);
         assert_eq!(r[0]["end"],15.);assert!(r[0]["mode"].is_null());
         assert_eq!(r[1]["end"],30.);assert_eq!(r[1]["mode"],"mark");
+    }
+    #[test]fn duration_filter_precedes_both_merge_lanes_and_minimum(){
+        let mut p=Plan::legacy("sponsor").unwrap();p.0[2]=Mode::Mark;
+        let mut a=row("sponsor",10.,14.);a["videoDuration"]=json!(90.);a["UUID"]=json!("auto");
+        let mut b=row("sponsor",13.,20.);b["videoDuration"]=json!(120.);b["UUID"]=json!("stale-auto");
+        let mut c=row("intro",10.,14.);c["videoDuration"]=json!(89.);c["UUID"]=json!("mark");
+        let mut d=row("intro",13.,20.);d["videoDuration"]=json!(120.);d["UUID"]=json!("stale-mark");
+        let rows=source_rows(&p,&[a,b,c,d]);
+        let r=merge_source(&rows,1.,Some(90.));
+        assert_eq!(r,json!([{"start":10.,"end":14.,"UUID":["auto"]},{"start":10.,"end":14.,"UUID":["mark"],"mode":"mark"}]));
+        assert_eq!(merge_source(&rows,5.,Some(90.)),json!([]));
+        assert_eq!(merge_source(&rows,5.,None).as_array().unwrap().len(),2);
+        assert!(!duration_filter_changed(&rows,Some(90.),89.5));
+        assert!(duration_filter_changed(&rows,Some(90.),90.1));
+    }
+    #[test]fn duration_source_retains_only_bounded_relevant_fields(){
+        let p=Plan::legacy("sponsor").unwrap();
+        let mut a=row("sponsor",10.,14.);a["videoDuration"]=json!("NaN");a["UUID"]=json!("x".repeat(129));a["raw"]=json!({"not":"retained"});
+        let rows=source_rows(&p,&vec![a;1025]);
+        assert_eq!(rows.len(),1024);assert!(!duration_sensitive(&rows));
+        assert!(rows.iter().all(|r|r.uuid.is_none()));
+        assert_eq!(merge_source(&rows,0.,Some(90.))[0]["UUID"].as_array().unwrap().len(),1024);
     }
     #[test]fn legacy_auto_merge_and_ignore(){
         let p=Plan::legacy("sponsor,intro").unwrap();

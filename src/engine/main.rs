@@ -375,8 +375,11 @@ fn rpc(devices: &[Device], mut req: Value, server: &mut ipc_v1::Server) -> Resul
         {
             return Err("TV unavailable or busy".into());
         }
-        player::command(&s, &req)?;
+        let validated=player::command(&s, &req)?;
         let action=req["action"].clone();
+        if action=="skip_segment"{
+            req["_segment_target"]=json!([s["video_id"],validated.1["newTime"]]);
+        }
         let ticket=server.next_ticket().ok_or("command sequence exhausted")?;
         req["_command_ticket"]=json!(ticket);
         d.tx.try_send(req).map_err(|_| "busy")?;

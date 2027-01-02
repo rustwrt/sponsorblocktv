@@ -549,7 +549,10 @@ impl Server {
                 if let Some(v)=p.get("value"){request["value"]=v.clone();}
                 if let Some(t)=p.get("text"){request["text"]=t.clone();}
                 // Existing command validation/semantics stay authoritative.
-                player::command(&s,&request).map_err(|_|ApiError::new("CONFLICT","Playback command unavailable in current device state",false))?;
+                let validated=player::command(&s,&request).map_err(|_|ApiError::new("CONFLICT","Playback command unavailable in current device state",false))?;
+                if action=="skip_segment"{
+                    request["_segment_target"]=json!([s["video_id"],validated.1["newTime"]]);
+                }
                 let command_id=self.next_ticket().ok_or_else(ApiError::limit)?;
                 request["_command_ticket"]=json!(command_id);
                 d.tx.try_send(request).map_err(|_|ApiError::new("BUSY","Device command unavailable",true))?;
@@ -1034,6 +1037,18 @@ mod tests {
         assert!(device["retry_in_ms"].is_null());
         // Auto Mute policy contract is untouched by the state change.
         assert_eq!(device["policy_overrides"]["controller_mode"],"standard");
+    }
+    #[test]
+    fn segment_index_admission_binds_internal_exact_seek_for_both_ipc_versions(){
+        let(d,rx)=fixture();let devices=[d];let mut srv=Server::with_epoch("epoch".into());
+        {let mut s=devices[0].state.lock().unwrap();
+            s["video_id"]=json!("abcdefghijk");s["position_known"]=json!(true);s["position"]=json!(12.);
+            s["seek_start"]=json!(0.);s["seek_end"]=json!(90.);s["segments"]=json!([{"start":10.,"end":20.}]);}
+        let accepted=srv.dispatch(&devices,request("seg","playback.control",json!({"id":"dev","action":"skip_segment","value":0})));
+        assert_eq!(accepted["ok"],true);assert_eq!(rx.try_recv().unwrap()["_segment_target"],json!(["abcdefghijk",20.]));
+        {let mut s=devices[0].state.lock().unwrap();s["command_pending"]=json!(false);s["command_status"]=json!("sent");}
+        let legacy=super::super::rpc(&devices,json!({"method":"control","id":"dev","action":"skip_segment","value":0}),&mut srv).unwrap();
+        assert_eq!(legacy,json!({"accepted":true}));assert_eq!(rx.try_recv().unwrap()["_segment_target"],json!(["abcdefghijk",20.]));
     }
     #[test]
     fn replay_conflict_command_history_and_v0_transition(){
