@@ -832,6 +832,8 @@ pub struct Player {
     undo_policy_epoch:u64,
     lookup: Option<mpsc::Receiver<LookupReply>>,
     title:super::title_metadata::Lane,
+    queue_context_diag:super::queue_context_diag::Diagnostics,
+    playlist_context:super::playlist_context::Context,
     title_confirmed_generation:Option<u64>,
     title_known_generation:Option<u64>,title_pending_generation:Option<u64>,
     title_up_next_hint:Option<(u64,String,Instant)>,
@@ -945,6 +947,7 @@ impl Player {
             undo_policy_epoch:0,
             lookup: None,
             title,
+            queue_context_diag:Default::default(),playlist_context:Default::default(),
             title_confirmed_generation:None,title_known_generation:None,title_pending_generation:None,title_up_next_hint:None,title_pending_hint:None,
             lookup_generation:0,
             lookup_request_generation:0,
@@ -1392,7 +1395,7 @@ impl Player {
         Self::clear_receiver_name(&mut s);
         super::current_channel::invalidate(&mut s);
         if self.title.prefetch_enabled(){
-            self.title.discard_hint();self.title_confirmed_generation=None;self.title_known_generation=None;self.title_pending_generation=None;self.title_up_next_hint=None;self.title_pending_hint=None;
+            self.playlist_context.clear();self.title.discard_hint();self.title_confirmed_generation=None;self.title_known_generation=None;self.title_pending_generation=None;self.title_up_next_hint=None;self.title_pending_hint=None;
         }
         s["connection"] = json!("disconnected");
         s["connection_reason"] = json!(reason);
@@ -1413,7 +1416,7 @@ impl Player {
         Self::clear_receiver_name(&mut s);
         super::current_channel::invalidate(&mut s);
         if self.title.prefetch_enabled(){
-            self.title.discard_hint();self.title_confirmed_generation=None;self.title_known_generation=None;self.title_pending_generation=None;self.title_up_next_hint=None;self.title_pending_hint=None;
+            self.playlist_context.clear();self.title.discard_hint();self.title_confirmed_generation=None;self.title_known_generation=None;self.title_pending_generation=None;self.title_up_next_hint=None;self.title_pending_hint=None;
         }
         s["connection"] = json!("disconnected");
         s["connection_reason"] = json!(reason);
@@ -1504,6 +1507,7 @@ impl Player {
         }
         let mut s = self.state.lock().unwrap();
         self.title.invalidate("",&mut s);
+        self.playlist_context.clear();
         self.title_confirmed_generation=None;self.title_known_generation=None;self.title_pending_generation=None;self.title_up_next_hint=None;self.title_pending_hint=None;
         Self::clear_receiver_name(&mut s);
         super::current_channel::invalidate(&mut s);
@@ -1556,6 +1560,9 @@ impl Player {
         // not changed. An old canceled writer may finish while disconnected.
         self.publish_settings_audio_busy(&mut s);
         self.title.publish_hint_diagnostics(&mut s);
+        let playlist_ready=self.playlist_context.ready(self.title.generation(),text(&s["video_id"]),&self.pending_video,
+            s["connection"]=="connected"&&s["ad_active"]==false&&matches!(s["playback"].as_i64(),Some(1|2)));
+        self.queue_context_diag.publish(self.title.prefetch_enabled(),playlist_ready,&mut s);
         let visible=s["policy_overrides"]["statistics"]=="1";
         let cal=statistics::Calendar::current();
         let day=self.stats.as_ref().and_then(|v|v.calendar_stamp(cal));
@@ -1598,11 +1605,21 @@ impl Player {
     }
     pub fn event(&mut self, name: &str, d: &Value){self.event_from_session(name,d,None)}
     pub fn event_from_session(&mut self,name:&str,d:&Value,controller:Option<&str>){
+        // Diagnostic only: an initial list-only notification is informative
+        // about field availability, not liveness/current-video proof.
+        if self.title.prefetch_enabled(){self.queue_context_diag.observe(name,d);}
         if !valid_receiver_event(name, d) {
+            if self.title.prefetch_enabled(){self.playlist_context.unproven(name,d);}
             if name=="onVolumeChanged" {self.veto_reconnect_grace();}
             return;
         }
         self.apply_event(name, d,controller);
+        if self.title.prefetch_enabled(){
+            let s=self.state.lock().unwrap();
+            let matched=self.playlist_context.observe(name,d,self.title.generation(),text(&s["video_id"]),
+                &self.pending_video,s["connection"]=="connected",s["ad_active"]==true);
+            if matched{self.queue_context_diag.matched_cpn();}
+        }
         self.confirm(name, d);
     }
     fn apply_event(&mut self, name: &str, d: &Value,controller:Option<&str>) {

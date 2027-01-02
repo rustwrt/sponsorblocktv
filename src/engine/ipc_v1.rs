@@ -621,7 +621,7 @@ const PUBLIC_SNAPSHOT_FIELDS:&[&str]=&[
     "reported_name_auth_fields","reported_name_availability_fields","reported_name_device_info_fields",
     "reported_name_device_info_status","reported_name_fields","reported_name_source","reported_name_status",
     "retry_count","retry_in_ms","seek_confirm_ms","seek_end","seek_start","segment_fetch_ms","segment_fetch_status",
-    "speed","title","title_fetch_ms","title_fetch_status","title_prefetch_diagnostics","title_queue_ms","title_ready_ms","undo_segment_available","up_next","video_id","volume",
+    "speed","title","title_fetch_ms","title_fetch_status","title_prefetch_diagnostics","title_queue_context_diagnostics","title_queue_ms","title_ready_ms","undo_segment_available","up_next","video_id","volume",
 ];
 fn public_snapshot_fields(s:&Value)->Map<String,Value>{
     let mut out=Map::new();

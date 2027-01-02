@@ -23,6 +23,8 @@ mod observability;
 mod policy_preview;
 mod control_writes;
 mod title_metadata;
+mod queue_context_diag;
+mod playlist_context;
 #[path="../segment_modes.rs"]
 mod segment_modes;
 mod settings;
