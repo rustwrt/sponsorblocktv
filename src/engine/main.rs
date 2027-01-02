@@ -23,6 +23,7 @@ mod observability;
 mod policy_preview;
 mod control_writes;
 mod title_metadata;
+mod standalone;
 #[path="../segment_modes.rs"]
 mod segment_modes;
 mod settings;
@@ -439,7 +440,8 @@ fn run() -> Result<()> {
         if args.len()!=2 { return Err("usage".into()); }
         return profile_offline::run();
     }
-    let socket = socket_path();
+    let (explicit,_standalone_owner)=match standalone::dispatch(&args[1..])?{standalone::Action::Done=>return Ok(()),standalone::Action::Legacy=>(None,None),standalone::Action::Run(dir,socket,cfg,owner)=>(Some((dir,socket,cfg)),Some(owner))};
+    let socket = explicit.as_ref().map(|(_,s,_)|s.clone()).unwrap_or_else(socket_path);
     if args.get(1).is_some_and(|a| a == "core-info") {
         if args.len()!=2 {println!("{{\"error\":\"usage\"}}");std::process::exit(2);}
         println!("{}",rustwrt_cast_core::identity::engine_info());return Ok(());
@@ -516,8 +518,7 @@ fn run() -> Result<()> {
         println!("{}",json!({"ok":true,"version":rustwrt_cast_core::identity::CORE_VERSION}));
         return Ok(());
     }
-    let dir = PathBuf::from(args.get(1).ok_or("data directory")?);
-    let cfg_bytes=fs::read(dir.join("config.json"))?;
+    let (dir, cfg_bytes)=match explicit{Some((dir,_,cfg))=>(dir,serde_json::to_vec(&cfg)?),None=>{let dir=PathBuf::from(args.get(1).ok_or("data directory")?);let bytes=fs::read(dir.join("config.json"))?;(dir,bytes)}};
     if env::var_os("SBTV_HANDOFF_OWNER").is_some()||env::var_os("SBTV_HANDOFF_CONFIG").is_some(){return Err("Backend-managed restart required".into())}
     let (listener,_daemon_lock)=ipc_socket::bind(&socket)?;
     let mut server=ipc_v1::Server::new()?;

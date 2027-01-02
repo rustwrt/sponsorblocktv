@@ -174,6 +174,19 @@ impl WhitelistCache {
         }
     }
 }
+// Standalone validation shares the exact runtime video parser; legacy
+// channel rows are projected into the canonical channel parser.
+pub(super) fn validate_standalone_whitelist(cfg:&Value)->Result<()>{
+    VideoWhitelist::from_config(cfg)?;
+    if let Some(raw)=cfg.get("channel_whitelist"){
+        let rows=raw.as_array().filter(|v|v.len()<=VideoWhitelist::MAX).ok_or("invalid channel whitelist")?;
+        let mut ids=Vec::with_capacity(rows.len());
+        for row in rows{ids.push(row["id"].as_str().ok_or("invalid channel whitelist ID")?);}
+        ids.sort_unstable();
+        WhitelistCache::channel_wire(&json!(ids))?;
+    }
+    Ok(())
+}
 // One bounded parser for incoming frames and cached queue snapshots.
 // Keep repeated IDs for display; individual mutations require unambiguous
 // targets, and confirmation compares the actual current frame.

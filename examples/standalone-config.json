@@ -1,0 +1,14 @@
+{
+  "devices": [],
+  "join_name": "SponsorBlockTV",
+  "sponsorblock_api_url": "https://sponsor.ajay.app/api/",
+  "controller_mode": "cooperative",
+  "auto_mute_mode": "normal",
+  "skip_ads": "1",
+  "skip_sponsorblock": "1",
+  "skip_categories": "sponsor",
+  "statistics": "0",
+  "auto_play": "1",
+  "channel_whitelist": [],
+  "video_whitelist": []
+}

@@ -21,6 +21,58 @@ core version, build revision, source SHA, build ID, protocol API and
 capabilities (including `auto_mute_modes` and `debug_events` limits on
 engine/CLI). The build ID is compiled in, not runtime environment data.
 
+## Standalone Linux installation
+
+The Core is a Linux program, not a Windows/macOS executable or an OpenWrt
+package. Choose the exact CPU/ABI from the signed release manifest. Verify
+the manifest signature with the independently trusted release public key,
+its channel, sequence and expiry, then verify the archive and all three
+role hashes before extracting. The archive contains only the three
+executables; do not add files to it or substitute unsigned CI artifacts.
+Install all three together in a user-owned bin directory or a system
+prefix. Keep the trusted public key separately from downloaded artifacts.
+The platform needs its CA certificate bundle. For the static build use
+`OPENSSL_CONF=/dev/null` as for OpenWrt.
+
+Example for an unprivileged Linux user, using an already verified build:
+
+```sh
+mkdir -p "$HOME/.local/share"
+sponsorblocktv-engine init --default
+sponsorblocktv-engine check-config --default
+OPENSSL_CONF=/dev/null sponsorblocktv-engine run --default
+# In another terminal:
+sponsorblocktvctl --socket "${XDG_DATA_HOME:-$HOME/.local/share}/sponsorblocktv/run/engine.sock" health
+```
+
+If using XDG_DATA_HOME, create that parent first. The explicit
+`--data-dir /absolute/path` alternative works with either a system or user
+deployment. Root must provide it explicitly. Paths must be canonical, with no symlink ancestors. The directory must not exist
+when running init; no existing file or directory is adopted or overwritten.
+Init writes a private 0700 directory and 0600 credential-free configuration
+from [the example](examples/standalone-config.json). Failed init is not
+silently retried or cleaned up. Review the directory before retrying.
+Add only actual, authorized paired screen IDs in the devices array;
+do not use placeholder IDs. Each device may specify a name, screen_id
+and integer offset in milliseconds. Edit while stopped. This standalone
+entry point does not implement Backend configuration management or pairing.
+Check-config checks structure, local ownership and policy without connecting
+to TVs, writing data, or claiming a screen is online. Run performs that check
+then starts the normal daemon. Its foreground socket defaults to
+DATA_DIR/run/engine.sock; override with --socket or SBTV_SOCKET and give
+the same path to sponsorblocktvctl. No system service is installed
+automatically. A data-directory lifetime lock prevents concurrent standalone runs even with different sockets. Do not mix standalone and legacy invocations for one directory. A service manager should run the checked foreground command
+as the same dedicated user, with absolute paths and a private data directory.
+
+For upgrading, verify the new signed manifest and all role hashes/identities
+before a planned service stop; preserve the private data directory and
+config, replace the three matching executables together, run check-config
+and check core-info/ctl health after start. Do not stop while an owned
+audio restoration or control is outstanding. The engine retains the legacy
+positional DATA_DIR invocation and SBTV_SOCKET behavior for Backend-managed
+deployments. Never run standalone init on a Backend-owned directory.
+The existing signed release format and OpenWrt updater remain unchanged.
+
 ## Local API v1
 
 One UTF-8 JSON request on a private Unix socket; the client half-closes its
