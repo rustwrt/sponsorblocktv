@@ -396,6 +396,9 @@ struct Ad {
     main_video_id: String,
     // Receiver-reported ad content identity; display corroboration only.
     content_hint: Option<String>,
+    // Independent early-identity qualification; never ad-end evidence.
+    early_positive_at: Option<Instant>,
+    early_hint_at: Option<Instant>,
     block_reason: &'static str,
     pos: f64,
     duration: f64,
@@ -789,6 +792,8 @@ pub struct Player {
     main_at: Option<Instant>,
     // Opt-in early restore requires a recent complete receiver buffering sample.
     early_at: Option<Instant>,
+    // Exact content identity retained only after existing explicit ad end.
+    early_identity: Option<(String,Instant)>,
     restore: Option<Restore>,
     restore_attempts_total: u8,
     volume_seq: u64,
@@ -911,6 +916,7 @@ impl Player {
             content_at: None,
             main_at: None,
             early_at: None,
+            early_identity: None,
             restore: None,
             restore_attempts_total: 0,
             volume_seq: 0,
@@ -1131,6 +1137,9 @@ impl Player {
             && self.ad.is_none() && s["playback"] == 3
             && video(text(&s["video_id"]))
             && self.early_at.is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+            && self.early_identity.as_ref().is_none_or(|(_,until)|Instant::now()<*until&&
+                s["command_pending"]==false&&s["auto_seek_pending"]==false&&self.pending.is_none()&&
+                self.pending_video.is_empty()&&self.seek.is_none()&&!self.seek_write_pending())
     }
     // Event and command traffic still uses the live Lounge channel.
     pub fn signal_timeout(&self, waiting: bool) -> u64 {
@@ -1387,6 +1396,7 @@ impl Player {
         s["undo_segment_available"]=json!(false);if let Some(o)=s.as_object_mut(){o.remove("_undo_segment_target");}
     }
     pub fn disconnect(&mut self, reason: &str) {
+        self.clear_early_identity();
         self.playback_nonce=None;self.retired_playback_nonces.clear();
         self.buffer_sample=None;self.buffer_nonce_ready=false;
         self.invalidate_speed_anchor();
@@ -1414,6 +1424,7 @@ impl Player {
     /// consecutive attempts since the last proven connection and the
     /// scheduled delay before the next attempt.
     pub fn set_retry(&mut self, count: u32, wait_ms: u64, reason: &str) {
+        self.clear_early_identity();
         self.playback_nonce=None;self.retired_playback_nonces.clear();
         self.buffer_sample=None;self.buffer_nonce_ready=false;
         self.invalidate_speed_anchor();
@@ -1444,6 +1455,7 @@ impl Player {
     /// can explain the disconnect; `retry_in_ms` 0 means an attempt
     /// is due now. Auto Mute ownership handling is unchanged.
     pub fn reset(&mut self) {
+        self.clear_early_identity();
         self.playback_nonce=None;self.retired_playback_nonces.clear();
         self.buffer_sample=None;self.buffer_nonce_ready=false;
         self.speed_anchor=None;self.speed_projection_invalid=false;
@@ -1588,10 +1600,26 @@ impl Player {
             s["period_stats"]=self.stats.as_ref().map(|v|v.calendar_periods(cal)).unwrap_or(Value::Null);
         }else{s["segment_stats"]=Value::Null;s["lifetime_stats"]=Value::Null;s["period_stats"]=Value::Null;}
     }
-    fn finish_ad(&mut self, s: &mut Value, skipped: bool) {
+    fn clear_early_identity(&mut self){
+        if self.early_identity.take().is_some(){self.early_at=None;}
+        if let Some(a)=self.ad.as_mut(){a.early_positive_at=None;a.early_hint_at=None;}
+    }
+    fn finish_ad(&mut self, s: &mut Value, skipped: bool, explicit_end:bool) {
         self.restore = None;
-        if let Some(a) = self.ad.take() {
+        self.early_identity=None;
+        if let Some(mut a) = self.ad.take() {
             self.title.finish_ad_content(a.epoch_started,a.content_hint.as_deref());
+            // A hint can cross only an independently accepted explicit ad
+            // end. It cannot cause that end, change the reorder guard, or
+            // renew from a stopped-only/orphan event.
+            if explicit_end&&s["policy_overrides"]["early_audio_restore"]=="1"&&
+                matches!(auto_mute_mode(&s["policy_overrides"]),"normal"|"aggressive"){
+                if let (Some(id),Some(positive),Some(observed))=(a.content_hint.take(),a.early_positive_at,a.early_hint_at){
+                    let now=Instant::now();
+                    let until=(positive+Duration::from_secs(15)).min(observed+Duration::from_secs(15)).min(now+Duration::from_secs(5));
+                    if video(&id)&&now<until{self.early_identity=Some((id,until));}
+                }
+            }
             if skipped && a.attempts > 0 {
                 if let Some(at)=a.skip_measure_at.filter(|t|t.elapsed()<Duration::from_secs(7)){s["ad_skip_confirm_ms"]=json!(at.elapsed().as_millis() as u64);}
                 self.record(
@@ -1786,7 +1814,22 @@ impl Player {
         let ad_code = num(&d["adState"]).unwrap_or(code as f64) as i32;
         if name == "onAdStateChange" && matches!(ad_code, 0 | 1082) || code == 1082 {
             self.early_at = None;
-            self.finish_ad(&mut s, ad_code == 1082 || code == 1082);
+            // Keep existing end handling, but an explicitly different
+            // ad identifier cannot carry the prior epoch's identity hint.
+            // The existing legacy finish path intentionally remains
+            // unchanged. Its integer casts or auxiliary event names must
+            // not qualify the NEW identity shortcut.
+            let end_value=|key:&str|matches!(num(&d[key]),Some(0.|1082.));
+            let compatible_end=|key:&str|d[key].is_null()||end_value(key);
+            let explicit_end=receiver_evidence(name,d)&&match name{
+                "onAdStateChange"=>(end_value("adState")||end_value("state"))&&
+                    compatible_end("adState")&&compatible_end("state"),
+                "nowPlaying"|"onStateChange"=>num(&d["state"])==Some(1082.)&&compatible_end("adState"),
+                _=>false,
+            };
+            let matching_end=explicit_end&&self.ad.as_ref().is_some_and(|a|
+                ["adVideoId","adId"].iter().all(|key|d[*key].is_null()||d[*key]==""||d[*key]==a.id.as_str()));
+            self.finish_ad(&mut s, ad_code == 1082 || code == 1082,matching_end);
             return;
         }
         let embedded = matches!(name, "nowPlaying" | "onStateChange")
@@ -1821,6 +1864,7 @@ impl Player {
                 .is_none_or(|a| !aid.is_empty() && !a.id.is_empty() && a.id != aid)
             {
                 super::current_channel::invalidate(&mut s);
+                self.clear_early_identity();
                 self.title.begin_ad_content();
                 // A new ad epoch cancels any pending restore; the
                 // owned mute itself is re-evaluated for this ad.
@@ -1857,6 +1901,7 @@ impl Player {
                     skip_measure_at: None,
                     main_video_id: text(&s["video_id"]).into(),
                     content_hint: None,
+                    early_positive_at: None,early_hint_at: None,
                     block_reason: "eligible",
                     pos: 0.,
                     duration: 0.,
@@ -1899,6 +1944,16 @@ impl Player {
             if !aid.is_empty() {
                 a.id = aid.into()
             }
+            // Positive identity evidence must explicitly identify this ad
+            // in the same reader/epoch. A subsequent stopped report may
+            // supply the content ID but cannot itself prove end or timing.
+            let coherent=!aid.is_empty()&&a.id==aid&&receiver_evidence(name,d)&&
+                [d["adVideoId"].as_str(),d["adId"].as_str()].into_iter().flatten().any(|v|v==aid);
+            let positive_identity=coherent&&!contradicts_positive&&matches!(explicit_ad_state,Some(1.|1081.));
+            let stopped_identity=coherent&&explicit_ad_state==Some(0.)&&
+                (d["state"].is_null()||reported_state==Some(0.));
+            if positive_identity{a.early_positive_at=Some(Instant::now());}
+            else if contradicts_positive&&!stopped_identity{a.early_positive_at=None;a.early_hint_at=None;}
             if let Some(v) = num(&d["adCurrentTime"]).or_else(|| {
                 if code != 1081 && !embedded {
                     num(&d["currentTime"])
@@ -1936,7 +1991,11 @@ impl Player {
             if name=="adPlaying"{
                 let hint=d["contentVideoId"].as_str().filter(|v|video(v)&&*v!=aid)
                     .filter(|v|!aid.is_empty()&&a.id==aid&&(self.pending_video.is_empty()||self.pending_video==*v));
+                let conflict=a.content_hint.is_some()&&hint!=a.content_hint.as_deref();
                 if hint!=a.content_hint.as_deref(){self.title.cancel_ad_content();a.content_hint=hint.map(str::to_owned);}
+                a.early_hint_at=if hint.is_some()&&!conflict&&(positive_identity||stopped_identity)&&
+                    a.early_positive_at.is_some_and(|t|t.elapsed()<Duration::from_secs(15))
+                    &&self.pending.is_none()&&s["command_pending"]==false{Some(Instant::now())}else{None};
                 let positive=receiver_evidence(name,d)&&!contradicts_positive&&
                     matches!(explicit_ad_state,Some(1.|1081.))&&a.positive_ad_at.is_some_and(|t|t.elapsed()<Duration::from_secs(15));
                 if let Some(hint)=hint.filter(|_|positive&&self.pending.is_none()&&s["command_pending"]==false){
@@ -1944,7 +2003,7 @@ impl Player {
                         #[cfg(any(test,feature="handoff-runtime"))] self.trial_metadata_group.as_ref());
                     self.title.poll_ad_content(&s,a.epoch_started,true);
                 }else{self.title.cancel_ad_content();}
-            }else if contradicts_positive{self.title.cancel_ad_content();a.content_hint=None;}
+            }else if contradicts_positive{self.title.cancel_ad_content();a.content_hint=None;a.early_hint_at=None;}
             self.credit_muted_ad(&mut s);
             s["playback"] = json!(1081);
             s["position_known"] = json!(false);
@@ -1971,7 +2030,7 @@ impl Player {
                     {
                         return;
                     }
-                    self.finish_ad(&mut s, false)
+                    self.finish_ad(&mut s, false,false)
                 }
                 self.title.reconcile_ad_current(id);
                 if video(id) && s["video_id"] == id && self.pending_video == id {
@@ -2058,15 +2117,41 @@ impl Player {
                 // Only an explicit same-frame main video identity, valid
                 // position and duration can qualify early restore. Never
                 // extrapolate from previous media, an idle state, a timer,
-                // incomplete state events, or any ad marker.
+                // incomplete state events. Exact previously observed
+                // content identity may replace stale marker negatives only
+                // after the existing explicit ad-end path.
                 if code != -99 || d["videoId"].is_string() {
+                    if self.early_identity.as_ref().is_some_and(|(_,until)|Instant::now()>=*until){
+                        self.clear_early_identity();
+                    }
+                    let exact_identity=self.early_identity.as_ref().is_some_and(|(expected,_)|expected==id);
+                    let identity_evidence=if exact_identity{
+                        // Actual active or contradictory ad state still
+                        // blocks early restore. Stale identifiers/position
+                        // can remain in an otherwise non-ad state3 report.
+                        self.ad.is_none()&&s["ad_active"]==false&&self.pending.is_none()&&
+                            self.pending_video.is_empty()&&s["command_pending"]==false&&s["auto_seek_pending"]==false&&
+                            self.seek.is_none()&&!self.seek_write_pending()&&
+                            (d["adState"].is_null()||matches!(num(&d["adState"]),Some(0.|1082.)))&&
+                            // Existing CPN parsing intentionally ignores
+                            // ad-marked frames. Do not use relaxed display
+                            // identity to revive a retired/contradictory CPN.
+                            (d["cpn"].is_null()||d["cpn"].as_str().is_some_and(|n|
+                                n.len()==16&&n.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_')&&
+                                !self.retired_playback_nonces.iter().any(|old|old==n)&&
+                                self.playback_nonce.as_ref().is_none_or(|(active,video_id)|active!=n||video_id==id)))
+                    }else{
+                        // Full unchanged fallback for absent, invalid,
+                        // expired or mismatching content identity.
+                        (d["adState"].is_null() || num(&d["adState"]) == Some(0.))
+                            && d["adCurrentTime"].is_null()
+                            && (d["adVideoId"].is_null() || d["adVideoId"] == "") && (d["adId"].is_null() || d["adId"] == "")
+                    };
                     let complete_buffer = name == "nowPlaying" && num(&d["state"]) == Some(3.) && receiver_evidence(name, d)
                         && video(id) && s["video_id"] == id
                         && matches!(auto_mute_mode(&s["policy_overrides"]), "normal" | "aggressive")
                         && s["policy_overrides"]["early_audio_restore"] == "1"
-                        && (d["adState"].is_null() || num(&d["adState"]) == Some(0.))
-                        && d["adCurrentTime"].is_null()
-                        && (d["adVideoId"].is_null() || d["adVideoId"] == "") && (d["adId"].is_null() || d["adId"] == "")
+                        && identity_evidence
                         && num(&d["currentTime"]).zip(num(&d["duration"]))
                             .is_some_and(|(pos,dur)| pos.is_finite() && dur.is_finite()
                                 && pos >= 0. && dur > 0. && pos <= dur)
@@ -2080,7 +2165,11 @@ impl Player {
                         self.early_at = None;
                     }
                 }
+                if self.early_identity.as_ref().is_some_and(|(expected,_)|video(id)&&expected!=id){
+                    self.early_identity=None;
+                }
                 if matches!(code, 1 | 2) {
+                    self.early_identity=None;
                     self.content_at = Some(Instant::now());
                     if code == 1 && video(text(&s["video_id"])) {
                         self.main_at = Some(Instant::now());
@@ -2429,7 +2518,7 @@ impl Player {
                     }
                     self.pending_video = id.into();
                     self.clear_buffer(&mut s);self.buffer_nonce_ready=false;
-                    self.title.cancel_ad_content();if let Some(a)=self.ad.as_mut(){a.content_hint=None;}
+                    self.clear_early_identity();self.title.cancel_ad_content();if let Some(a)=self.ad.as_mut(){a.content_hint=None;}
                     self.title.cancel_next(Some(id));
                     self.invalidate_speed_anchor_in(&mut s);
                     self.nav = d.clone();
@@ -2446,7 +2535,7 @@ impl Player {
             if self.pending_video!=id{super::current_channel::invalidate(&mut s);}
             self.pending_video = id.into();
             self.clear_buffer(&mut s);self.buffer_nonce_ready=false;
-            self.title.cancel_ad_content();if let Some(a)=self.ad.as_mut(){a.content_hint=None;}
+            self.clear_early_identity();self.title.cancel_ad_content();if let Some(a)=self.ad.as_mut(){a.content_hint=None;}
             self.title.cancel_next(Some(id));
             self.invalidate_speed_anchor_in(&mut s);
             self.nav = d.clone();
@@ -2536,7 +2625,7 @@ impl Player {
         // the display proof even if dispatch subsequently fails.
         self.clear_buffer(&mut s);self.buffer_nonce_ready=false;
         if matches!(text(&r["action"]),"next"|"previous"|"play_video"|"dpad"){
-            self.title.cancel_ad_content();if let Some(a)=self.ad.as_mut(){a.content_hint=None;}
+            self.clear_early_identity();self.title.cancel_ad_content();if let Some(a)=self.ad.as_mut(){a.content_hint=None;}
         }
         let mut failure="state_changed";
         if s["command_pending"] == true
@@ -2883,6 +2972,7 @@ impl Player {
             }
             self.mode_seen = mode;
         }
+        if self.early_identity.as_ref().is_some_and(|(_,until)|Instant::now()>=*until){self.clear_early_identity();}
         let main = self.main_playing(&s);
         let early_main = self.early_main(&s);
         if main && !self.was_main {
@@ -5556,6 +5646,113 @@ fn normal_early_audio_restore_only_restores_owned_ad_mute_after_end() {
     }
 }
 
+#[cfg(test)]
+fn early_content_fixture(hint:Option<&str>,stopped:bool)->Player{
+    let mut p=aggressive_tv();set_mode(&mut p,"normal");
+    p.state.lock().unwrap()["policy_overrides"]["early_audio_restore"]=json!("1");
+    p.event("adPlaying",&json!({"adState":1,"adVideoId":"12345678901","isSkipEnabled":false,
+        "contentVideoId":if stopped{None}else{hint}}));
+    assert_eq!(p.tick().unwrap().1["muted"],true);
+    p.event("onVolumeChanged",&json!({"volume":42,"muted":true}));
+    if stopped{p.event("adPlaying",&json!({"adState":0,"adVideoId":"12345678901","contentVideoId":hint}));}
+    p.event("onAdStateChange",&json!({"adState":0}));
+    p
+}
+#[cfg(test)]
+fn early_content_start(p:&mut Player,id:&str,marked:bool){
+    let mut frame=json!({"state":3,"videoId":id,"currentTime":0,"duration":120});
+    if marked{frame["adState"]=json!(0);frame["adCurrentTime"]=json!(12);frame["adVideoId"]=json!("12345678901");frame["adId"]=json!("old-ad");}
+    p.event("nowPlaying",&frame);
+}
+#[test]
+fn early_content_direct_identity_and_legacy_fallback_are_conditional(){
+    // Positive coherent hint or a stopped hint on an already positively
+    // identified ad, followed by independently accepted explicit end.
+    for stopped in [false,true]{
+        let mut p=early_content_fixture(Some("abcdefghijk"),stopped);
+        assert!(p.early_identity.is_some());
+        early_content_start(&mut p,"abcdefghijk",true);
+        assert!(p.early_at.is_some());
+        assert_eq!(p.tick().unwrap().1["muted"],false);
+    }
+    // Absent and mismatching hints run exactly the old marker guard.
+    for expected in [None,Some("ABCDEFGHIJK")]{
+        for marked in [false,true]{
+            let mut p=early_content_fixture(expected,false);
+            early_content_start(&mut p,"abcdefghijk",marked);
+            assert_eq!(p.early_at.is_some(),!marked);
+            if marked{assert!(p.tick().is_none());}
+            else{assert_eq!(p.tick().unwrap().1["muted"],false);}
+        }
+    }
+}
+#[test]
+fn early_content_hint_does_not_authorize_active_or_orphan_ad_or_manual_mute(){
+    let mut p=aggressive_tv();set_mode(&mut p,"normal");
+    p.state.lock().unwrap()["policy_overrides"]["early_audio_restore"]=json!("1");
+    // Stopped-only orphan may carry metadata but not early identity.
+    p.event("adPlaying",&json!({"adState":0,"adVideoId":"12345678901","contentVideoId":"abcdefghijk"}));
+    p.event("onAdStateChange",&json!({"adState":0}));
+    assert!(p.early_identity.is_none());early_content_start(&mut p,"abcdefghijk",true);assert!(p.early_at.is_none());
+    let mut p=early_content_fixture(Some("abcdefghijk"),false);
+    // Positive ad marker cannot be overridden, even after a prior end.
+    p.event("nowPlaying",&json!({"state":3,"videoId":"abcdefghijk","currentTime":0,"duration":120,"adState":1}));
+    assert!(p.early_at.is_none());assert!(p.tick().is_none());
+    let mut p=early_content_fixture(Some("abcdefghijk"),false);
+    p.owned=false; // pre-muted/manual mute remains outside Core ownership
+    early_content_start(&mut p,"abcdefghijk",true);
+    assert!(p.early_at.is_some());assert!(p.tick().is_none());
+}
+#[test]
+fn early_content_new_shortcut_requires_exact_explicit_end_not_legacy_cast(){
+    for (name,end) in [
+        ("onAdStateChange",json!({"adState":0.5,"adId":"12345678901"})),
+        ("onAdStateChange",json!({"adState":0,"state":1084})),
+        ("onAdStateChange",json!({"state":1082,"adState":"invalid"})),
+        ("nowPlaying",json!({"state":1082.5,"videoId":"abcdefghijk"})),
+        ("nowPlaying",json!({"state":1082,"adState":1})),
+        ("unknownEvent",json!({"state":1082})),
+    ]{
+        let mut p=aggressive_tv();set_mode(&mut p,"normal");
+        p.state.lock().unwrap()["policy_overrides"]["early_audio_restore"]=json!("1");
+        p.event("adPlaying",&json!({"adState":1,"adVideoId":"12345678901","contentVideoId":"abcdefghijk"}));
+        assert!(p.ad.as_ref().unwrap().early_hint_at.is_some());
+        p.event(name,&end);
+        // These inputs are accepted by the legacy parser/casts. Preserve
+        // its end behavior but never import a malformed end's hint.
+        assert!(p.ad.is_none());assert!(p.early_identity.is_none());
+        early_content_start(&mut p,"abcdefghijk",true);assert!(p.early_at.is_none());
+        early_content_start(&mut p,"abcdefghijk",false);assert!(p.early_at.is_some());
+    }
+    let mut p=aggressive_tv();set_mode(&mut p,"normal");
+    p.state.lock().unwrap()["policy_overrides"]["early_audio_restore"]=json!("1");
+    p.event("adPlaying",&json!({"adState":1,"adVideoId":"12345678901"}));
+    p.event("adPlaying",&json!({"adState":0,"state":1084,"adVideoId":"12345678901","contentVideoId":"abcdefghijk"}));
+    assert!(p.ad.as_ref().unwrap().early_hint_at.is_none());
+    p.event("onAdStateChange",&json!({"adState":0}));
+    assert!(p.early_identity.is_none());early_content_start(&mut p,"abcdefghijk",true);assert!(p.early_at.is_none());
+}
+#[test]
+fn early_content_hint_expires_and_clears_on_new_epoch_navigation_and_session(){
+    for how in 0..4{
+        let mut p=early_content_fixture(Some("abcdefghijk"),false);
+        match how{
+            0=>{p.early_identity.as_mut().unwrap().1=Instant::now()-Duration::from_secs(1);},
+            1=>{p.event("playlistModified",&json!({"videoId":"ABCDEFGHIJK"}));},
+            2=>{p.event("adPlaying",&json!({"adState":1,"adVideoId":"22222222222"}));p.event("onAdStateChange",&json!({"adState":0}));},
+            _=>{p.disconnect("network_error");p.reset();}
+        }
+        early_content_start(&mut p,"abcdefghijk",true);assert!(p.early_identity.is_none());assert!(p.early_at.is_none());
+    }
+    let mut p=early_content_fixture(Some("abcdefghijk"),false);
+    p.state.lock().unwrap()["command_pending"]=json!(true);
+    early_content_start(&mut p,"abcdefghijk",true);assert!(p.early_at.is_none());assert!(p.tick().is_none());
+    let mut p=early_content_fixture(Some("abcdefghijk"),false);
+    p.retired_playback_nonces.push_back("CPNfixture_A0001".into());
+    p.event("nowPlaying",&json!({"state":3,"videoId":"abcdefghijk","currentTime":0,"duration":120,
+        "adState":0,"adId":"old-ad","cpn":"CPNfixture_A0001"}));
+    assert!(p.early_at.is_none());assert!(p.tick().is_none());
+}
 #[test]
 fn early_audio_restore_never_overrides_observed_ad_or_incomplete_proof() {
     let mut p = aggressive_tv();
