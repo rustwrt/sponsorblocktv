@@ -2166,7 +2166,26 @@ impl Player {
                 let controllers=roster.iter().filter(|x|x["type"]=="REMOTE_CONTROL").map(|x|{
                     let is_self=matches==1&&own.is_some_and(|id|x["id"].as_str()==Some(id));
                     let n=x["name"].as_str().filter(|n|!n.is_empty()&&n.len()<=128&&!n.chars().any(char::is_control)&&own!=Some(*n)&&x["id"].as_str()!=Some(*n));
-                    json!({"name":n,"self":is_self})
+                    let mut row=json!({"name":n,"self":is_self});
+                    // Only a receiver-reported label in a uniquely identified
+                    // live session roster; never infer from name or app.
+                    if matches==1&&!is_self{
+                        let label=x["clientName"].as_str();
+                        let kind=label.and_then(|label|{
+                            if ["ios","ipados","android"].iter().any(|v|label.eq_ignore_ascii_case(v)){Some("mobile")}
+                            else if ["macos","windows","linux","desktop"].iter().any(|v|label.eq_ignore_ascii_case(v)){Some("desktop")}
+                            else if label.eq_ignore_ascii_case("web"){Some("web")}
+                            else{None}
+                        }).or_else(||{
+                            // A web app indicates a reported web client only,
+                            // not a desktop OS. Malformed clientName must not
+                            // be repaired by another field.
+                            let safe_label=x.get("clientName").is_none()||label.is_some_and(|v|!v.is_empty()&&v.len()<=40&&v.bytes().all(|b|b.is_ascii_alphanumeric()||b"-_".contains(&b)));
+                            if safe_label&&x["app"].as_str().is_some_and(|v|v.eq_ignore_ascii_case("web")){Some("web")}else{None}
+                        });
+                        if let Some(kind)=kind{row["client_kind"]=json!(kind);}
+                    }
+                    row
                 }).collect::<Vec<_>>();
                 self.recovery_roster_exact=roster.iter().filter(|x|x["type"]=="LOUNGE_SCREEN").count()==1
                     && roster.iter().all(|x|matches!(x["type"].as_str(),Some("LOUNGE_SCREEN"|"REMOTE_CONTROL")))
@@ -5875,6 +5894,51 @@ fn controller_self_requires_exact_unique_session_id(){
  p.event_from_session("loungeStatus",&json!({"devices":[{"type":"LOUNGE_SCREEN"},{"type":"REMOTE_CONTROL","id":own,"name":own},{"type":"REMOTE_CONTROL","id":own,"name":"Other"}]}),Some(own));
  assert!(p.state.lock().unwrap()["controllers"].as_array().unwrap().iter().all(|x|x["self"]==false));
  p.event("loungeStatus",&d);assert!(p.state.lock().unwrap()["controllers"].as_array().unwrap().iter().all(|x|x["self"]==false));
+}
+
+#[cfg(test)]
+#[test]
+fn external_controller_kind_is_reported_only_in_proven_roster(){
+ let mut p=auto_mute_player();let own="PRIVATE-LOCAL-CONTROLLER";
+ let d=json!({"devices":[{"type":"LOUNGE_SCREEN","clientName":"android"},
+  {"type":"REMOTE_CONTROL","id":own,"name":"SponsorBlockTV","clientName":"ios"},
+  {"type":"REMOTE_CONTROL","id":"PRIVATE-PHONE","name":"Controller","app":"web","clientName":"ios"},
+  {"type":"REMOTE_CONTROL","name":"Controller","clientName":"ANDROID"},
+  {"type":"REMOTE_CONTROL","name":"ios","clientName":"unknown","app":"web"},
+  {"type":"REMOTE_CONTROL","name":"ios","clientName":"web"},
+  {"type":"REMOTE_CONTROL","name":"Controller","clientName":"iPadOS"},
+  {"type":"REMOTE_CONTROL","name":"Controller","clientName":"desktop"},
+  {"type":"REMOTE_CONTROL","name":"Controller","clientName":"Windows","app":"web"},
+  {"type":"REMOTE_CONTROL","name":"Controller","clientName":"macOS"},
+  {"type":"REMOTE_CONTROL","name":"Controller","clientName":"linux"},
+  {"type":"REMOTE_CONTROL","name":"ios","clientName":"PRIVATE-TOKEN"},
+  {"type":"REMOTE_CONTROL","name":"ios","clientName":" ios"},
+  {"type":"REMOTE_CONTROL","name":"ios","clientName":{"os":"ios"}},
+  {"type":"REMOTE_CONTROL","name":"Android","app":"PRIVATE-APP"},
+  {"type":"REMOTE_CONTROL","name":"Controller","app":"WEB"},
+  {"type":"REMOTE_CONTROL","name":"Controller","clientName":"other","app":"web"},
+  {"type":"REMOTE_CONTROL","name":"web","clientName":{},"app":"web"},
+  {"type":"REMOTE_CONTROL","name":"web","clientName":"bad\nlabel","app":"web"},
+  {"type":"REMOTE_CONTROL","name":"web","app":"web "}]});
+ p.event_from_session("loungeStatus",&d,Some(own));
+ {
+  let s=p.state.lock().unwrap();let rows=s["controllers"].as_array().unwrap();
+  assert_eq!(s["controller_count"],19);assert_eq!(rows.len(),19);
+  assert_eq!(rows[0],json!({"name":"SponsorBlockTV","self":true}));
+  assert_eq!(rows[1],json!({"name":"Controller","self":false,"client_kind":"mobile"}));
+  assert_eq!(rows[2]["client_kind"],"mobile");
+  assert_eq!(rows[3]["client_kind"],"web");assert_eq!(rows[4]["client_kind"],"web");
+  assert_eq!(rows[5]["client_kind"],"mobile");
+  assert!(rows[6..10].iter().all(|r|r["client_kind"]=="desktop"));
+  assert!(rows[10..14].iter().all(|r|r.get("client_kind").is_none()));
+  assert_eq!(rows[14]["client_kind"],"web");assert_eq!(rows[15]["client_kind"],"web");
+  assert!(rows[16..].iter().all(|r|r.get("client_kind").is_none()));
+  assert!(!s["controllers"].to_string().contains("PRIVATE"));
+ }
+ p.event("loungeStatus",&d);
+ assert!(p.state.lock().unwrap()["controllers"].as_array().unwrap().iter().all(|r|r.get("client_kind").is_none()));
+ p.event_from_session("loungeStatus",&json!({"devices":[{"type":"LOUNGE_SCREEN"},{"type":"REMOTE_CONTROL","id":own,"clientName":"ios"},{"type":"REMOTE_CONTROL","id":own,"clientName":"android"}]}),Some(own));
+ assert!(p.state.lock().unwrap()["controllers"].as_array().unwrap().iter().all(|r|r.get("client_kind").is_none()));
 }
 
 // Reconnect grace regression: first successful receiver evidence at the

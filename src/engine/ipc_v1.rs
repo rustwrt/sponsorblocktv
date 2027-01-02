@@ -581,7 +581,12 @@ impl Server {
         if let Some(rows)=s["controllers"].as_array(){
             out.insert("controllers".into(),json!(rows.iter().take(32).map(|row|{
                 let name=row["name"].as_str().filter(|n|!n.is_empty()&&n.len()<=128&&!n.chars().any(char::is_control));
-                json!({"name":name,"self":row["self"]==true})
+                let is_self=row["self"]==true;
+                let mut out=json!({"name":name,"self":is_self});
+                if !is_self{
+                    if let Some(kind @ ("mobile"|"desktop"|"web"))=row["client_kind"].as_str(){out["client_kind"]=json!(kind);}
+                }
+                out
             }).collect::<Vec<_>>()));
         }
         for key in ["segment_stats","lifetime_stats"]{
@@ -779,6 +784,27 @@ mod tests {
         let result=srv.dispatch(&devices,request("h2","observability.get",json!({"id":"dev"})));
         assert_eq!(result["result"]["history"]["schema"],1);assert!(rx.try_recv().is_err());
         assert_eq!(srv.dispatch(&devices,request("h3","observability.get",json!({"id":"unknown"})))["error"]["code"],"NOT_FOUND");
+    }
+    #[test]
+    fn controller_kind_public_allowlist_preserves_old_rows(){
+        let(d,_rx)=fixture();let devices=[d];let mut srv=Server::with_epoch("epoch".into());
+        let mut rows=vec![json!({"name":"Self","self":true,"client_kind":"mobile"}),
+            json!({"name":"External","self":false,"client_kind":"mobile","clientName":"PRIVATE"}),
+            json!({"name":"External","self":false,"client_kind":"desktop"}),
+            json!({"name":"External","self":false,"client_kind":"web"}),
+            json!({"name":"External","self":false,"client_kind":"PRIVATE"}),
+            json!({"name":"External","self":false,"client_kind":true}),
+            json!({"name":"External","self":false})];
+        rows.extend((0..30).map(|_|json!({"name":"Extra","self":false})));
+        devices[0].state.lock().unwrap()["controllers"]=json!(rows);
+        let snap=srv.dispatch(&devices,request("h1","status",json!({})));
+        assert!(!snap.to_string().contains("PRIVATE"));
+        let out=snap["result"]["devices"][0]["controllers"].as_array().unwrap();
+        assert_eq!(out.len(),32);assert_eq!(out[0],json!({"name":"Self","self":true}));
+        assert_eq!(out[1],json!({"name":"External","self":false,"client_kind":"mobile"}));
+        assert_eq!(out[2],json!({"name":"External","self":false,"client_kind":"desktop"}));
+        assert_eq!(out[3],json!({"name":"External","self":false,"client_kind":"web"}));
+        assert_eq!(out[4],out[6]);assert_eq!(out[5],out[6]);assert!(out[6].get("client_kind").is_none());
     }
     #[test]
     fn snooze_is_ephemeral_replay_safe_and_manual_control_remains_available(){
