@@ -132,6 +132,7 @@ pub struct Server {
     replay:VecDeque<Replay>,
     debug:HashMap<String,rustwrt_cast_core::survey_diag::Handle>,
     resources:ProcessResources,
+    prefetch_video_metadata_active:bool,
     #[cfg(test)]
     profiles:Option<super::profile_runtime::Runtime>,
     managed:Option<super::managed_runtime::Managed>,
@@ -144,6 +145,9 @@ impl Server {
     pub(super) fn disable_config_writes(&mut self){#[cfg(test)] {self.config_writes=false;}}
     pub(super) fn config_writes(&self)->bool{#[cfg(test)] {self.config_writes} #[cfg(not(test))] {false}}
     pub(super) fn attach_managed(&mut self,m:super::managed_runtime::Managed){self.managed=Some(m);}
+    pub(super) fn set_prefetch_config(&mut self,cfg:&Value){
+        self.prefetch_video_metadata_active=super::title_metadata::configured_prefetch(cfg);
+    }
     pub(super) fn managed_policy(&self,id:&str)->super::Result<Option<Value>>{match &self.managed{Some(m)=>m.policy(id).map(Some).map_err(|_|"Invalid runtime policy".into()),None=>Ok(None)}}
     pub(super) fn initialize_managed_state(&self,s:&mut Value){if let Some(m)=&self.managed{m.initialize_state(s)}}
     pub(super) fn applied_runtime(&self)->Option<Value>{self.managed.as_ref().map(|m|m.status())}
@@ -155,7 +159,7 @@ impl Server {
         Ok(Self::with_epoch(bytes.iter().map(|b|format!("{b:02x}")).collect()))
     }
     fn with_epoch(epoch:String)->Self {
-        Self{epoch,sequence:0,active:HashMap::new(),commands:VecDeque::new(),replay:VecDeque::new(),debug:HashMap::new(),resources:Default::default(),#[cfg(test)] profiles:None,managed:None,#[cfg(test)] config_writes:true,
+        Self{epoch,sequence:0,active:HashMap::new(),commands:VecDeque::new(),replay:VecDeque::new(),debug:HashMap::new(),resources:Default::default(),prefetch_video_metadata_active:false,#[cfg(test)] profiles:None,managed:None,#[cfg(test)] config_writes:true,
             #[cfg(any(test, feature = "handoff-runtime"))] trial_gate: None,
         }
     }
@@ -464,7 +468,7 @@ impl Server {
                 let hint=self.trial_gate.as_ref().map(|g|json!(g.ready_hint())).unwrap_or(Value::Null);
                 #[cfg(not(any(test, feature = "handoff-runtime")))]
                 let hint=Value::Null;
-                let result=json!({"handoff_ready_hint":hint,"resources":resources,"service":"running","epoch":self.epoch,"pid":std::process::id(),"core":identity::engine_info(),"limits":{"request_bytes":MAX_REQUEST,"response_bytes":MAX_RESPONSE,"replay_seconds":RETENTION.as_secs(),"history_entries":MAX_HISTORY,"debug_window_seconds":60,"debug_max_events":256,"debug_retained_events":32}});
+                let result=json!({"handoff_ready_hint":hint,"resources":resources,"prefetch_video_metadata_active":self.prefetch_video_metadata_active,"service":"running","epoch":self.epoch,"pid":std::process::id(),"core":identity::engine_info(),"limits":{"request_bytes":MAX_REQUEST,"response_bytes":MAX_RESPONSE,"replay_seconds":RETENTION.as_secs(),"history_entries":MAX_HISTORY,"debug_window_seconds":60,"debug_max_events":256,"debug_retained_events":32}});
                 return Ok(result);
             } else {
             let mut snapshots=Vec::with_capacity(devices.len());
@@ -836,6 +840,12 @@ mod tests {
         assert_eq!(srv.dispatch(&devices,request("bad id","health",json!({})))["error"]["code"],"INVALID_ARGUMENT");
         assert_eq!(srv.dispatch(&devices,request("d","device.show",json!({"id":"unknown"})))["error"]["code"],"NOT_FOUND");
         let h=srv.dispatch(&devices,request("h","health",json!({})));assert_eq!(h["result"]["core"]["protocol_api"],identity::PROTOCOL_API);
+        assert_eq!(h["result"]["prefetch_video_metadata_active"],false);
+        assert_eq!(h["result"]["core"]["prefetch_video_metadata"],true);
+        srv.set_prefetch_config(&json!({"prefetch_video_metadata":true}));
+        assert_eq!(srv.dispatch(&devices,request("h-prefetch","health",json!({})))["result"]["prefetch_video_metadata_active"],true);
+        srv.set_prefetch_config(&json!({"prefetch_video_metadata":"1"}));
+        assert_eq!(srv.dispatch(&devices,request("h-prefetch-invalid","health",json!({})))["result"]["prefetch_video_metadata_active"],false);
         assert_eq!(h["result"]["core"]["connection_states"],json!(["connected","disconnected"]));
         assert_eq!(h["result"]["core"]["connection_reasons"],json!([null,"offline","auth_error","network_error"]));
         assert_eq!(h["result"]["core"]["connection_retry_fields"],json!(["connection_reason","retry_count","retry_in_ms"]));

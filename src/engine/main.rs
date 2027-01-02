@@ -530,6 +530,7 @@ fn run() -> Result<()> {
     let mut server=ipc_v1::Server::new()?;
     // The generated config must have a single unambiguous schema marker.
     let mut cfg:Value=ipc_v1::parse(&cfg_bytes)?;
+    server.set_prefetch_config(&cfg);
     let managed=managed_runtime::Managed::open(&dir,&mut cfg).map_err(|_|"Backend runtime configuration unavailable")?;
     server.disable_config_writes();
     if let Some(m)=managed{server.attach_managed(m);}

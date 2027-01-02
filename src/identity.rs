@@ -40,6 +40,7 @@ pub fn info(binary: &str, capabilities: &[&str]) -> Value {
         "capabilities":capabilities.iter().copied().filter(|m|!m.starts_with("profiles.")&&!matches!(*m,"policy.set"|"settings.mutate"|"handoff.apply")).collect::<Vec<_>>(),
         "auto_mute_modes":if engine_side{json!(AUTO_MUTE_MODES)}else{json!([])},
         "early_audio_restore":engine_side,
+        "prefetch_video_metadata":engine_side,
         "undo_segment":engine_side,
         "debug_events":if engine_side{json!({
             "methods":["debug.events.start","debug.events.read","debug.events.stop"],
@@ -71,4 +72,16 @@ pub fn engine_info() -> Value {
 }
 pub fn bridge_info() -> Value {
     info("sponsorblocktv-cast-bridge", &["self-test","interfaces","discover","query","query-lan","probe-lan"])
+}
+
+#[cfg(test)]
+mod prefetch_capability_tests{
+    #[test]
+    fn prefetch_video_metadata_capability_is_engine_and_ctl_only(){
+        let engine=super::engine_info();let bridge=super::bridge_info();
+        let ctl=super::info("sponsorblocktvctl",&[]);
+        assert_eq!(engine["prefetch_video_metadata"],true);assert_eq!(ctl["prefetch_video_metadata"],true);
+        assert_eq!(bridge["prefetch_video_metadata"],false);
+        assert_eq!(engine["runtime_snapshot_schema"],2);assert_eq!(engine["protocol_api"],2);
+    }
 }

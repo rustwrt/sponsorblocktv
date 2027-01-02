@@ -189,6 +189,19 @@ fn cached_queue(s: &Value) -> Option<Vec<&str>> {
     if s["queue_complete"] != true { return None; }
     queue_list(&s["queue"])
 }
+// Adjacent metadata candidates require a unique current ID and complete,
+// validated queue; booleans and unbound autoplay hints are not ID evidence.
+fn title_neighbors(s:&Value)->Vec<&str>{
+    if s["connection"]!="connected"||s["ad_active"]!=false||!matches!(s["playback"].as_i64(),Some(1|2))||
+        s["position_known"]!=true||s["command_pending"]!=false||s["auto_seek_pending"]!=false||s["ad_skip_pending"]!=false{return Vec::new();}
+    let current=text(&s["video_id"]);
+    let Some(q)=cached_queue(s)else{return Vec::new();};
+    if !video(current)||q.iter().filter(|id|**id==current).count()!=1{return Vec::new();}
+    let i=q.iter().position(|id|*id==current).unwrap();
+    [(s["has_next"]==true).then(||q.get(i+1).copied()).flatten(),
+        (s["has_previous"]==true).then(||i.checked_sub(1).and_then(|j|q.get(j).copied())).flatten()].into_iter().flatten()
+        .filter(|id|q.iter().filter(|q_id|**q_id==*id).count()==1).collect()
+}
 pub fn command(s: &Value, r: &Value) -> Result<(String, Value)> {
     let op = text(&r["action"]);
     let n = r["value"].as_i64().unwrap_or(i64::MIN);
@@ -833,6 +846,7 @@ impl Player {
         let whitelists={let s=state.lock().map_err(|_|"invalid whitelist state")?;WhitelistCache::new(&cfg,&s)?};
         let stats=statistics::Store::read(&path).map_err(|_|eprintln!("Unable to read statistics; preserving file")).ok();
         let now = Instant::now();
+        let title=super::title_metadata::Lane::from_config(&cfg);
         let journal=super::observability::Journal::default();
         if let Ok(mut s)=state.lock(){
             journal.publish(&mut s);
@@ -915,7 +929,7 @@ impl Player {
             selected_reason:None,
             undo_policy_epoch:0,
             lookup: None,
-            title:super::title_metadata::Lane::new(),
+            title,
             lookup_generation:0,
             lookup_request_generation:0,
             lookup_diag_key:String::new(),
@@ -2484,7 +2498,12 @@ impl Player {
         if self.pending_video.is_empty(){
             self.title.tick(id,s,
                 #[cfg(any(test,feature="handoff-runtime"))] self.trial_metadata_group.as_ref());
-        }
+            if self.title.prefetch_enabled(){
+                let targets=title_neighbors(s);
+                self.title.prefetch_tick(&targets,s,
+                    #[cfg(any(test,feature="handoff-runtime"))] self.trial_metadata_group.as_ref());
+            }
+        }else if self.title.prefetch_enabled(){self.title.cancel_prefetch();}
     }
     pub fn select_action(&mut self, urgent_only: bool) -> Option<(String, Value)> {
         use super::observability::Reason;
@@ -2501,6 +2520,10 @@ impl Player {
         let state = self.state.clone();
         let mut s = state.lock().unwrap();
         self.publish_settings_audio_busy(&mut s);
+        if self.title.prefetch_enabled()&&(!self.pending_video.is_empty()||s["connection"]!="connected"||s["ad_active"]!=false||
+            s["command_pending"]!=false||s["auto_seek_pending"]!=false||s["ad_skip_pending"]!=false){
+            self.title.cancel_prefetch();
+        }
         // With grace armed, any conflicting local command, policy change,
         // or known ambiguous roster cancels it without renewing ownership.
         // Before the original deadline existing behavior is unchanged.
@@ -3916,6 +3939,27 @@ mod tests {
         p.event("nowPlaying",&json!({"state":1,"videoIds":["abcdefghijk","01234567890"]}));
         assert_eq!(p.state.lock().unwrap()["command_pending"],true);
         assert!(p.state.lock().unwrap()["command_confirm_ms"].is_null());
+    }
+    #[test]
+    fn title_prefetch_neighbors_need_complete_unique_confirmed_queue(){
+        let mut s=json!({"connection":"connected","ad_active":false,"playback":1,"position_known":true,
+            "command_pending":false,"auto_seek_pending":false,"ad_skip_pending":false,"queue_complete":true,
+            "has_next":true,"has_previous":true,"video_id":"abcdefghijk","queue":["01234567890","abcdefghijk","ABCDEFGHIJK"]});
+        assert_eq!(title_neighbors(&s),vec!["ABCDEFGHIJK","01234567890"]);
+        s["queue_complete"]=json!(false);s["up_next"]=json!("ABCDEFGHIJK");s["has_next"]=json!(true);
+        assert!(title_neighbors(&s).is_empty());s["queue_complete"]=json!(true);
+        s["queue"]=json!(["01234567890","abcdefghijk","abcdefghijk","ABCDEFGHIJK"]);
+        assert!(title_neighbors(&s).is_empty());
+        s["queue"]=json!(["01234567890","abcdefghijk","ABCDEFGHIJK","ABCDEFGHIJK"]);
+        assert_eq!(title_neighbors(&s),vec!["01234567890"]);
+        s["queue"]=json!(["01234567890","abcdefghijk","bad"]);
+        assert!(title_neighbors(&s).is_empty());
+        s["queue"]=json!(["01234567890","abcdefghijk","ABCDEFGHIJK"]);
+        for (key,value) in [("connection",json!("disconnected")),("ad_active",json!(true)),("playback",json!(0)),
+            ("position_known",json!(false)),("command_pending",json!(true)),("auto_seek_pending",json!(true)),
+            ("ad_skip_pending",json!(true))]{
+            let old=s[key].clone();s[key]=value;assert!(title_neighbors(&s).is_empty(),"{key}");s[key]=old;
+        }
     }
     #[test]
     fn segment_result_is_usable_before_optional_metadata_and_survives_its_failure() {
