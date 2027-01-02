@@ -804,6 +804,9 @@ pub struct Player {
     mute_at: Option<Instant>,
     sample: Instant,
     pos: f64,
+    // Local rate-boundary projection, never receiver freshness/position proof.
+    speed_anchor: Option<(Instant,f64)>,
+    speed_projection_invalid: bool,
     offset: f64,
     pending_video: String,
     nav: Value,
@@ -911,6 +914,8 @@ impl Player {
             mute_at: None,
             sample: now,
             pos: 0.,
+            speed_anchor: None,
+            speed_projection_invalid: false,
             offset,
             pending_video: String::new(),
             nav: json!({}),
@@ -1365,6 +1370,7 @@ impl Player {
         s["undo_segment_available"]=json!(false);if let Some(o)=s.as_object_mut(){o.remove("_undo_segment_target");}
     }
     pub fn disconnect(&mut self, reason: &str) {
+        self.invalidate_speed_anchor();
         self.recovery_volume_matching=false;
         self.recovery_grace_until=None;
         self.recovery_roster_exact=false;
@@ -1377,6 +1383,7 @@ impl Player {
         Self::clear_receiver_name(&mut s);
         super::current_channel::invalidate(&mut s);
         self.title.invalidate("",&mut s);
+        if self.speed_projection_invalid{s["position_known"]=json!(false);}
         s["connection"] = json!("disconnected");
         s["connection_reason"] = json!(reason);
         if self.journal.connection(false,reason,0){self.journal.publish(&mut s);}
@@ -1385,6 +1392,7 @@ impl Player {
     /// consecutive attempts since the last proven connection and the
     /// scheduled delay before the next attempt.
     pub fn set_retry(&mut self, count: u32, wait_ms: u64, reason: &str) {
+        self.invalidate_speed_anchor();
         self.recovery_volume_matching=false;
         self.recovery_grace_until=None;
         self.recovery_roster_exact=false;
@@ -1396,6 +1404,7 @@ impl Player {
         Self::clear_receiver_name(&mut s);
         super::current_channel::invalidate(&mut s);
         self.title.invalidate("",&mut s);
+        if self.speed_projection_invalid{s["position_known"]=json!(false);}
         s["connection"] = json!("disconnected");
         s["connection_reason"] = json!(reason);
         s["retry_count"] = json!(count);
@@ -1408,6 +1417,7 @@ impl Player {
     /// can explain the disconnect; `retry_in_ms` 0 means an attempt
     /// is due now. Auto Mute ownership handling is unchanged.
     pub fn reset(&mut self) {
+        self.speed_anchor=None;self.speed_projection_invalid=false;
         // A command outstanding at session replacement may have reached
         // the screen. Never erase that uncertainty by subsequently clearing
         // the public pending flags, then admitting a reconnect extension.
@@ -1573,6 +1583,7 @@ impl Player {
         s["ad_can_skip"] = json!(false);
         s["ad_skippable"] = Value::Null;
         s["position_known"] = json!(false);
+        self.invalidate_speed_anchor_in(s);
         s["playback"] = json!(0);
     }
     pub fn event(&mut self, name: &str, d: &Value){self.event_from_session(name,d,None)}
@@ -1766,6 +1777,7 @@ impl Player {
             self.credit_muted_ad(&mut s);
             s["playback"] = json!(1081);
             s["position_known"] = json!(false);
+            self.invalidate_speed_anchor_in(&mut s);
             self.seek = None; self.seek_measure_at=None;
             return;
         }
@@ -1807,6 +1819,7 @@ impl Player {
                     s["seek_end"] = json!(0);
                     s["seek_start"] = json!(0);
                     self.pos = 0.;
+                    self.invalidate_speed_anchor_in(&mut s);
                     self.seek = None; self.seek_measure_at=None;
                     for (k, key) in [("has_next", "hasNext"), ("has_previous", "hasPrevious")] {
                         s[k] =
@@ -1825,7 +1838,8 @@ impl Player {
                 if receiver_evidence(name,d)&&video(id)&&self.ad.is_none()&&s["ad_active"]==false{
                     self.title.observe_current(id,&mut s);
                 }
-                if let Some(pos) = num(&d["currentTime"]) {
+                if let Some(pos) = num(&d["currentTime"]).filter(|pos|!self.speed_projection_invalid||
+                    (*pos>=0.&&receiver_evidence(name,d)&&video(id)&&s["video_id"]==id&&self.pending_video.is_empty())) {
                     // Explicit same-video non-ad receiver report, independent
                     // of transport result arrival order.
                     let explicit=video(id)&&s["video_id"]==id&&matches!(code,1|2)&&self.ad.is_none()&&s["ad_active"]==false;
@@ -1842,9 +1856,11 @@ impl Player {
                     }
                     self.pos = pos;
                     self.sample = Instant::now();
+                    self.speed_anchor=None;self.speed_projection_invalid=false;
                     s["position_known"] = json!(true);
                 }
                 if code != -99 {
+                    if code!=1{self.invalidate_speed_anchor_in(&mut s);}
                     s["playback"] = json!(code);
                 }
                 // Current-channel proof must be tied to an explicit, positive
@@ -2134,7 +2150,7 @@ impl Player {
                     }
                 }
             }
-            "onPlaybackSpeedChanged" => s["speed"] = json!(num(&d["playbackSpeed"]).unwrap_or(1.)),
+            "onPlaybackSpeedChanged" => self.observe_speed(&mut s,&d["playbackSpeed"],Instant::now()),
             "onVideoQualityChanged" => s["quality"] = d["qualityLevel"].clone(),
             "autoplayUpNext" => s["up_next"]=json!(id),
             "onAutoplayModeChanged" => s["autoplay"] = d["autoplayMode"].clone(),
@@ -2215,6 +2231,7 @@ impl Player {
                         super::current_channel::invalidate(&mut s);
                     }
                     self.pending_video = id.into();
+                    self.invalidate_speed_anchor_in(&mut s);
                     self.nav = d.clone();
                 }
                 s["queue_complete"] = json!(false);
@@ -2228,6 +2245,7 @@ impl Player {
         {
             if self.pending_video!=id{super::current_channel::invalidate(&mut s);}
             self.pending_video = id.into();
+            self.invalidate_speed_anchor_in(&mut s);
             self.nav = d.clone();
         }
         if let Some(list) = queue_list(&d["videoIds"]) {
@@ -2524,6 +2542,50 @@ impl Player {
                 #[cfg(any(test,feature="handoff-runtime"))] self.trial_metadata_group.as_ref());
         }
     }
+    fn invalidate_speed_anchor(&mut self){
+        if self.speed_anchor.take().is_some(){self.speed_projection_invalid=true;}
+    }
+    fn invalidate_speed_anchor_in(&mut self,s:&mut Value){
+        self.invalidate_speed_anchor();
+        if self.speed_projection_invalid{
+            if s["position_known"]==true{super::current_channel::invalidate(s);}
+            s["position_known"]=json!(false);
+        }
+    }
+    fn projected_position(&self,s:&Value,now:Instant)->Option<f64>{
+        if self.speed_projection_invalid{return None;}
+        if s["playback"]!=1||now.saturating_duration_since(self.sample)>=Duration::from_secs(15){return self.pos.is_finite().then_some(self.pos);}
+        let (at,base)=self.speed_anchor.unwrap_or((self.sample,self.pos));
+        let rate=num(&s["speed"]).filter(|v|*v>0.).unwrap_or(1.);
+        let projected=base+now.saturating_duration_since(at).as_secs_f64()*rate;
+        if !projected.is_finite(){return None;}
+        // Preserve baseline projection for ordinary receiver samples. Clamp
+        // only a locally rebased projection to a consistent known duration.
+        if self.speed_anchor.is_some(){
+            if let Some(duration)=num(&s["duration"]).filter(|d|*d>0.&&base<=*d){return Some(projected.min(duration));}
+        }
+        Some(projected)
+    }
+    fn speed_projection_safe(&self,s:&Value,now:Instant)->bool{
+        s["connection"]=="connected"&&s["playback"]==1&&s["position_known"]==true
+            &&now.saturating_duration_since(self.sample)<Duration::from_secs(15)
+            &&self.ad.is_none()&&s["ad_active"]==false&&self.pending_video.is_empty()
+            &&self.pending.is_none()&&s["command_pending"]!=true&&self.seek.is_none()&&!self.seek_write_pending()
+    }
+    fn observe_speed(&mut self,s:&mut Value,value:&Value,now:Instant){
+        let Some(new)=num(value).filter(|v|*v>0.)else{return;};
+        let old=num(&s["speed"]).filter(|v|*v>0.).unwrap_or(1.);
+        if new==old{return;}
+        let boundary=if self.speed_projection_safe(s,now){self.projected_position(s,now)}else{None};
+        if let Some(at)=boundary{
+            self.speed_anchor=Some((now,at));
+        }else{
+            self.speed_anchor=None;self.speed_projection_invalid=true;
+            if s["position_known"]==true{super::current_channel::invalidate(s);}
+            s["position_known"]=json!(false);
+        }
+        s["speed"]=json!(new);
+    }
     pub fn select_action(&mut self, urgent_only: bool) -> Option<(String, Value)> {
         use super::observability::Reason;
         self.selected_reason=None;
@@ -2601,17 +2663,23 @@ impl Player {
         let enabled = !snoozed && p_audio && s["command_pending"] != true;
         let shared =
             p["controller_mode"] == "cooperative" && num(&s["controller_count"]).unwrap_or(0.) > 1.;
-        let fresh = self.sample.elapsed().as_secs() < 15;
+        let now=Instant::now();
+        let fresh = now.saturating_duration_since(self.sample)<Duration::from_secs(15);
         if !fresh {
             if s["position_known"]==true{super::current_channel::invalidate(&mut s);}
-            s["position_known"] = json!(false)
+            s["position_known"] = json!(false);
+            self.invalidate_speed_anchor_in(&mut s);
         }
-        let pos = self.pos
-            + if s["playback"] == 1 && fresh {
-                self.sample.elapsed().as_secs_f64() * num(&s["speed"]).unwrap_or(1.)
-            } else {
-                0.
-            };
+        if self.speed_anchor.is_some()&&!self.speed_projection_safe(&s,now){self.invalidate_speed_anchor_in(&mut s);}
+        let pos=match self.projected_position(&s,now){
+            Some(pos)=>pos,
+            None=>{
+                self.speed_projection_invalid=true;self.speed_anchor=None;
+                if s["position_known"]==true{super::current_channel::invalidate(&mut s);}
+                s["position_known"]=json!(false);
+                self.pos
+            }
+        };
         if s["position_known"] == true {
             s["position"] = json!(pos)
         }
@@ -4414,6 +4482,99 @@ pub(super) fn autoplay_fixture()->Player {
     p.lookup_key=key.clone();p.lookup_diag_key=key;
     p.sample=Instant::now();
     p
+}
+#[test]
+fn observed_speed_change_does_not_retroactively_scale_confirmed_sample(){
+    for (old,new,expected) in [(1.,2.,14.),(2.,0.5,18.)]{
+        let mut p=autoplay_fixture();
+        p.pos=10.;
+        {let mut s=p.state.lock().unwrap();s["position_known"]=json!(true);s["speed"]=json!(old);s["duration"]=json!(60);}
+        p.sample=Instant::now()-Duration::from_secs(4);let confirmed=p.sample;
+        p.event("onPlaybackSpeedChanged",&json!({"playbackSpeed":new}));
+        p.tick();
+        let s=p.state.lock().unwrap();let observed=s["position"].as_f64().unwrap();
+        assert!(observed>=expected-0.01&&observed<expected+1., "rate {old} -> {new}: observed {observed}, expected boundary {expected}");
+        assert_eq!(p.sample,confirmed,"speed notification is not a receiver position sample");
+        assert_eq!(p.pos,10.);
+    }
+}
+#[test]
+fn rate_boundary_projection_keeps_sample_age_and_rebases_only_valid_playing(){
+    let mut p=autoplay_fixture();let t=Instant::now()-Duration::from_secs(20);p.sample=t;p.pos=10.;
+    let state=p.state.clone();let mut s=state.lock().unwrap();
+    s["position_known"]=json!(true);s["speed"]=json!(1.);s["duration"]=json!(60);
+    p.observe_speed(&mut s,&json!(2.),t+Duration::from_secs(4));
+    assert_eq!(p.projected_position(&s,t+Duration::from_secs(4)),Some(14.));
+    assert_eq!(p.projected_position(&s,t+Duration::from_secs(6)),Some(18.));
+    p.observe_speed(&mut s,&json!(0.5),t+Duration::from_secs(6));
+    assert_eq!(p.projected_position(&s,t+Duration::from_secs(8)),Some(19.));
+    let saved=p.speed_anchor;
+    for invalid in [Value::Null,json!("NaN"),json!(0),json!(-1),json!({})]{
+        p.observe_speed(&mut s,&invalid,t+Duration::from_secs(9));
+        assert_eq!(s["speed"],0.5);assert_eq!(p.speed_anchor,saved);
+    }
+    assert_eq!(p.sample,t);assert_eq!(p.pos,10.);
+    assert_eq!(p.projected_position(&s,t+Duration::from_secs(15)),Some(10.));
+    p.observe_speed(&mut s,&json!(1.5),t+Duration::from_secs(16));
+    assert!(p.speed_anchor.is_none());assert_eq!(p.sample,t);
+    s["playback"]=json!(2);p.observe_speed(&mut s,&json!(1.),t+Duration::from_secs(3));
+    assert!(p.speed_anchor.is_none());assert_eq!(p.projected_position(&s,t+Duration::from_secs(4)),None);
+    s["playback"]=json!(1);s["position_known"]=json!(false);
+    p.observe_speed(&mut s,&json!(2.),t+Duration::from_secs(4));assert!(p.speed_anchor.is_none());
+    s["position_known"]=json!(true);p.pending_video="other".into();
+    p.observe_speed(&mut s,&json!(0.5),t+Duration::from_secs(4));assert!(p.speed_anchor.is_none());
+    assert!(p.speed_projection_invalid);assert!(!s["position_known"].as_bool().unwrap());
+}
+#[test]
+fn rate_projection_baseline_overflow_and_discontinuity(){
+    let mut p=autoplay_fixture();let t=Instant::now()-Duration::from_secs(5);p.sample=t;p.pos=58.;
+    let state=p.state.clone();let mut s=state.lock().unwrap();
+    s["position_known"]=json!(true);s["speed"]=json!(1.);s["duration"]=json!(60);
+    assert_eq!(p.projected_position(&s,t+Duration::from_secs(4)),Some(62.)); // baseline not clamped
+    p.observe_speed(&mut s,&json!(1e308),t+Duration::from_secs(1));
+    assert_eq!(p.projected_position(&s,t+Duration::from_secs(4)),None); // overflow is not end-of-video
+    p.pending_video="other".into();
+    p.observe_speed(&mut s,&json!(1.),t+Duration::from_secs(4));
+    assert_eq!(p.projected_position(&s,t+Duration::from_secs(4)),None);
+    assert_eq!(p.sample,t);assert_eq!(p.pos,58.);
+    drop(s);
+    p.pending_video.clear();
+    p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1,"currentTime":20.,"duration":60}));
+    assert!(!p.speed_projection_invalid&&p.speed_anchor.is_none());assert_eq!(p.pos,20.);
+    let confirmed=p.sample;
+    {let state=p.state.clone();let mut s=state.lock().unwrap();
+     p.observe_speed(&mut s,&json!(2.),confirmed+Duration::from_secs(1));assert!(p.speed_anchor.is_some());}
+    p.event("onStateChange",&json!({"state":2}));
+    assert!(p.speed_projection_invalid&&p.speed_anchor.is_none());assert_eq!(p.sample,confirmed);
+    assert_eq!(p.state.lock().unwrap()["position_known"],false); // before tick/manual commands
+    p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":2,"currentTime":-1.,"duration":60}));
+    assert!(p.speed_projection_invalid);assert_eq!(p.sample,confirmed);assert_eq!(p.pos,20.);
+    assert_eq!(p.state.lock().unwrap()["position_known"],false);
+    p.event("onStateChange",&json!({"state":2,"currentTime":23.}));
+    assert!(p.speed_projection_invalid);assert_eq!(p.sample,confirmed);
+    p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":2,"currentTime":23.,"duration":60}));
+    assert!(!p.speed_projection_invalid&&p.speed_anchor.is_none());assert_eq!(p.pos,23.);
+}
+#[test]
+fn rate_pending_navigation_disables_position_before_tick(){
+    let mut p=autoplay_fixture();p.pos=10.;let t=Instant::now()-Duration::from_secs(1);p.sample=t;
+    {let state=p.state.clone();let mut s=state.lock().unwrap();s["position_known"]=json!(true);s["speed"]=json!(1.);
+     p.observe_speed(&mut s,&json!(2.),t+Duration::from_millis(500));assert!(p.speed_anchor.is_some());}
+    p.event("playlistModified",&json!({"videoId":"01234567890"}));
+    assert!(p.speed_projection_invalid&&p.speed_anchor.is_none());
+    assert_eq!(p.state.lock().unwrap()["position_known"],false);
+    assert_eq!(p.sample,t);assert_eq!(p.pos,10.);
+    p.event("nowPlaying",&json!({"videoId":"01234567890","state":1,"currentTime":-1.,"duration":60}));
+    assert!(p.speed_projection_invalid);assert_eq!(p.state.lock().unwrap()["position_known"],false);
+    assert_eq!(p.sample,t);
+    p.event("nowPlaying",&json!({"videoId":"01234567890","state":1,"currentTime":3.,"duration":60}));
+    assert!(!p.speed_projection_invalid&&p.speed_anchor.is_none());
+    assert_eq!(p.state.lock().unwrap()["position_known"],true);assert_eq!(p.pos,3.);
+    // Reconnect heartbeat cannot resurrect an invalid projection.
+    {let state=p.state.clone();let mut s=state.lock().unwrap();p.observe_speed(&mut s,&json!(1.),Instant::now());assert!(p.speed_anchor.is_some());}
+    p.disconnect("network_error");assert_eq!(p.state.lock().unwrap()["position_known"],false);
+    p.event("onVolumeChanged",&json!({"volume":42,"muted":false}));
+    assert!(p.speed_projection_invalid);assert_eq!(p.state.lock().unwrap()["position_known"],false);
 }
 #[test]
 fn autoplay_is_independent_of_stale_segment_lookup_and_retry(){
