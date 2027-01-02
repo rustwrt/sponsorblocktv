@@ -42,6 +42,7 @@ pub(super) struct Lane {
     prefetch_enabled:bool,cache:Vec<Cached>,previous_id:String,
     targets:Vec<String>,attempted:Vec<String>,recent:Vec<(String,Instant)>,next_prefetch:Instant,
     hint_only:bool,hint_admitted:bool,hint_until:Option<Instant>,
+    hint_diag:[u32;6],
     prefetch:Option<Request>,prefetch_in_flight:Option<Arc<AtomicBool>>,
     #[cfg(any(test,feature="handoff-runtime"))] prefetch_task:Option<super::teardown_trial::Cancel>,
     #[cfg(any(test,feature="handoff-runtime"))] task:Option<super::teardown_trial::Cancel>,
@@ -76,7 +77,7 @@ impl Lane {
         let now=Instant::now();
         Self{generation:0,id:String::new(),since:now,retry:now,complete:false,request:None,in_flight:None,
             prefetch_enabled:false,cache:Vec::new(),previous_id:String::new(),targets:Vec::new(),attempted:Vec::new(),recent:Vec::new(),next_prefetch:now,
-            hint_only:false,hint_admitted:false,hint_until:None,prefetch:None,prefetch_in_flight:None,
+            hint_only:false,hint_admitted:false,hint_until:None,hint_diag:[0;6],prefetch:None,prefetch_in_flight:None,
             #[cfg(any(test,feature="handoff-runtime"))] prefetch_task:None,
             #[cfg(any(test,feature="handoff-runtime"))] task:None}
     }
@@ -88,6 +89,20 @@ impl Lane {
     }
     pub(super) fn prefetch_enabled(&self)->bool{self.prefetch_enabled}
     pub(super) fn generation(&self)->u64{self.generation}
+    fn bump_hint(&mut self,index:usize){self.hint_diag[index]=self.hint_diag[index].saturating_add(1);}
+    pub(super) fn observe_hint(&mut self,bound:bool){
+        if self.prefetch_enabled{self.bump_hint(0);if bound{self.bump_hint(1);}}
+    }
+    /// Fixed-size per-worker aggregates; no IDs, titles or extra network work.
+    pub(super) fn publish_hint_diagnostics(&self,s:&mut Value){
+        if !self.prefetch_enabled{
+            if let Some(o)=s.as_object_mut(){o.remove("title_prefetch_diagnostics");}
+            return;
+        }
+        let keys=["seen","bound","dispatched","completed","promoted","cancelled"];
+        if keys.iter().enumerate().all(|(i,k)|s["title_prefetch_diagnostics"][*k].as_u64()==Some(self.hint_diag[i] as u64)){return;}
+        s["title_prefetch_diagnostics"]=json!({"seen":self.hint_diag[0],"bound":self.hint_diag[1],"dispatched":self.hint_diag[2],"completed":self.hint_diag[3],"promoted":self.hint_diag[4],"cancelled":self.hint_diag[5]});
+    }
     // Current runtime config is immutable for a Player, and ordinary config
     // reload replaces the worker. Keep disable semantics explicit in the lane.
     fn set_prefetch_enabled(&mut self,enabled:bool){
@@ -143,7 +158,7 @@ impl Lane {
             self.request=None;
             #[cfg(any(test,feature="handoff-runtime"))]
             if let Some(task)=self.task.as_ref(){task.stop();}
-            self.apply_ready(s,&meta);self.remember(id,Some(meta));
+            self.apply_ready(s,&meta);self.remember(id,Some(meta));self.bump_hint(4);
         }
     }
     fn apply_ready(&mut self,s:&mut Value,meta:&Value){
@@ -155,7 +170,7 @@ impl Lane {
         }
     }
     pub(super) fn cancel_prefetch(&mut self){
-        self.prefetch=None;
+        if self.prefetch.take().is_some_and(|r|r.hint_until.is_some()){self.bump_hint(5);}
         #[cfg(any(test,feature="handoff-runtime"))]
         if let Some(task)=self.prefetch_task.as_ref(){task.stop();}
         // Drop the reply, but retain active/join tokens until the real worker exits.
@@ -284,6 +299,7 @@ impl Lane {
         let req=self.prefetch.take().unwrap();
         if req.generation!=self.generation||!self.targets.contains(&req.id){return;}
         let meta=result.and_then(|Reply(v,_)|bounded(&v["title"],2048).map(|_|display_meta(&v)));
+        if req.hint_until.is_some_and(|until|Instant::now()<until)&&meta.is_some(){self.bump_hint(3);}
         self.remember_until(&req.id,meta,req.hint_until);
     }
     fn set_targets(&mut self,ids:&[&str]){self.set_targets_mode(ids,None);}
@@ -337,6 +353,19 @@ impl Lane {
         // hinted request is still running; withdrawal revokes the origin.
         if self.prefetch.as_ref().is_some_and(|r|r.hint_until.is_some()){self.cancel_prefetch();}
     }
+    /// A new valid raw hint for known partial/pending B may be its Next C,
+    /// not a withdrawal of already-completed B from the previous generation.
+    /// Keep ONLY a fresh completed provisional entry with exact B identity.
+    /// In-flight hinted requests are always revoked; independent queue work
+    /// retains its original verified behavior.
+    pub(super) fn discard_hint_except_completed(&mut self,current:&str){
+        if !self.unconfirmed_hint(current){self.discard_hint();return;}
+        if self.hint_only{
+            self.cancel_prefetch();self.targets.clear();self.hint_only=false;self.hint_until=None;
+        }
+        if self.prefetch.as_ref().is_some_and(|r|r.hint_until.is_some()){self.cancel_prefetch();}
+        self.cache.retain(|e|e.hint_until.is_none()||(e.id==current&&e.fresh()&&e.meta.is_some()));
+    }
     /// A temporary loss of main proof is not authorization to fetch. Retain
     /// only an already completed fresh hint across the transition; expiry
     /// and explicit withdrawal still discard it, with no new admission.
@@ -389,13 +418,13 @@ impl Lane {
         }else{thread::Builder::new().name("title-prefetch".into()).spawn(move ||fetch(None)).is_ok()};
         // Failed admission is not a network failure; defer without hot polling.
         self.next_prefetch=Instant::now()+PREFETCH_INTERVAL;
-        if admitted{if hint_until.is_some(){self.hint_admitted=true;}self.recent_admission(&id);self.attempted.push(id);}else{self.prefetch=None;}
+        if admitted{if hint_until.is_some(){self.hint_admitted=true;self.bump_hint(2);}self.recent_admission(&id);self.attempted.push(id);}else{self.prefetch=None;}
     }
     #[cfg(test)]
     pub(super) fn test_prefetch_pending(&mut self,id:&str)->mpsc::Sender<Reply>{
         let(tx,rx)=mpsc::channel();self.prefetch=Some(Request{generation:self.generation,id:id.into(),rx,hint_until:self.hint_until});
         if !self.attempted.iter().any(|v|v==id){self.attempted.push(id.into());}
-        if self.hint_only{self.hint_admitted=true;}
+        if self.hint_only{self.hint_admitted=true;self.bump_hint(2);}
         self.recent_admission(id);tx
     }
     #[cfg(test)]
@@ -539,6 +568,21 @@ mod tests{
         let tx=lane.test_prefetch_pending("ABCDEFGHIJK"); // independent complete queue origin
         lane.discard_hint();assert!(tx.send(Reply(json!({"title":"Verified"}),1)).is_ok());
         lane.poll_prefetch();assert_eq!(lane.cache_hit("ABCDEFGHIJK").unwrap()["title"],"Verified");
+    }
+    #[test]fn hint_diagnostics_saturate_and_are_fixed_numeric_no_ids(){
+        let mut lane=Lane::new();let mut s=state("abcdefghijk");
+        lane.observe_hint(true);lane.publish_hint_diagnostics(&mut s);
+        assert!(s.get("title_prefetch_diagnostics").is_none());
+        ready(&mut lane,&mut s,"abcdefghijk","Current");
+        lane.hint_diag[0]=u32::MAX;lane.hint_diag[1]=u32::MAX;
+        lane.observe_hint(true);s["ad_active"]=json!(false);
+        lane.prefetch_hint("01234567890",Instant::now(),&s,None);
+        let tx=lane.test_prefetch_pending("01234567890");
+        tx.send(Reply(json!({"title":"Next"}),1)).map_err(|_|()).unwrap();lane.poll_prefetch();
+        s=state("01234567890");lane.invalidate("01234567890",&mut s);lane.confirm_current_hint("01234567890",&mut s);
+        lane.publish_hint_diagnostics(&mut s);
+        assert_eq!(s["title_prefetch_diagnostics"],json!({"seen":u32::MAX,"bound":u32::MAX,"dispatched":1,"completed":1,"promoted":1,"cancelled":0}));
+        lane.set_prefetch_enabled(false);lane.publish_hint_diagnostics(&mut s);assert!(s.get("title_prefetch_diagnostics").is_none());
     }
     #[test]fn invalid_and_disabled_hint_never_admit(){
         let mut lane=Lane::new();let mut s=state("abcdefghijk");s["ad_active"]=json!(false);

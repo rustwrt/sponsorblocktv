@@ -833,7 +833,11 @@ pub struct Player {
     lookup: Option<mpsc::Receiver<LookupReply>>,
     title:super::title_metadata::Lane,
     title_confirmed_generation:Option<u64>,
+    title_known_generation:Option<u64>,title_pending_generation:Option<u64>,
     title_up_next_hint:Option<(u64,String,Instant)>,
+    // A raw hint received after a receiver-reported pending current ID
+    // may cross one generation only if that exact pending ID becomes current.
+    title_pending_hint:Option<(u64,String,String,Instant)>,
     lookup_generation:u64,
     lookup_request_generation:u64,
     lookup_diag_key:String,
@@ -941,7 +945,7 @@ impl Player {
             undo_policy_epoch:0,
             lookup: None,
             title,
-            title_confirmed_generation:None,title_up_next_hint:None,
+            title_confirmed_generation:None,title_known_generation:None,title_pending_generation:None,title_up_next_hint:None,title_pending_hint:None,
             lookup_generation:0,
             lookup_request_generation:0,
             lookup_diag_key:String::new(),
@@ -1387,6 +1391,9 @@ impl Player {
         let mut s = self.state.lock().unwrap();
         Self::clear_receiver_name(&mut s);
         super::current_channel::invalidate(&mut s);
+        if self.title.prefetch_enabled(){
+            self.title.discard_hint();self.title_confirmed_generation=None;self.title_known_generation=None;self.title_pending_generation=None;self.title_up_next_hint=None;self.title_pending_hint=None;
+        }
         s["connection"] = json!("disconnected");
         s["connection_reason"] = json!(reason);
         if self.journal.connection(false,reason,0){self.journal.publish(&mut s);}
@@ -1405,6 +1412,9 @@ impl Player {
         let mut s = self.state.lock().unwrap();
         Self::clear_receiver_name(&mut s);
         super::current_channel::invalidate(&mut s);
+        if self.title.prefetch_enabled(){
+            self.title.discard_hint();self.title_confirmed_generation=None;self.title_known_generation=None;self.title_pending_generation=None;self.title_up_next_hint=None;self.title_pending_hint=None;
+        }
         s["connection"] = json!("disconnected");
         s["connection_reason"] = json!(reason);
         s["retry_count"] = json!(count);
@@ -1494,7 +1504,7 @@ impl Player {
         }
         let mut s = self.state.lock().unwrap();
         self.title.invalidate("",&mut s);
-        self.title_confirmed_generation=None;self.title_up_next_hint=None;
+        self.title_confirmed_generation=None;self.title_known_generation=None;self.title_pending_generation=None;self.title_up_next_hint=None;self.title_pending_hint=None;
         Self::clear_receiver_name(&mut s);
         super::current_channel::invalidate(&mut s);
         let reset_action=if s["command_pending"] == true {
@@ -1545,6 +1555,7 @@ impl Player {
         // Refresh private reservation even when statistics/visibility have
         // not changed. An old canceled writer may finish while disconnected.
         self.publish_settings_audio_busy(&mut s);
+        self.title.publish_hint_diagnostics(&mut s);
         let visible=s["policy_overrides"]["statistics"]=="1";
         let cal=statistics::Calendar::current();
         let day=self.stats.as_ref().and_then(|v|v.calendar_stamp(cal));
@@ -1773,7 +1784,7 @@ impl Player {
             }
             Self::ad_snapshot(&mut s, a);
             s["ad_active"] = json!(true);
-            if self.title.prefetch_enabled(){self.title.cancel_prefetch();self.title_confirmed_generation=None;self.title_up_next_hint=None;}
+            if self.title.prefetch_enabled(){self.title.cancel_prefetch();self.title_confirmed_generation=None;}
             self.credit_muted_ad(&mut s);
             s["playback"] = json!(1081);
             s["position_known"] = json!(false);
@@ -1812,8 +1823,17 @@ impl Player {
                     s["title"] = json!("");
                     s["author"] = json!("");
                     if self.title_up_next_hint.as_ref().is_some_and(|(_,_,at)|at.elapsed()>=Duration::from_secs(300)){self.title.discard_hint();}
+                    let old_generation=self.title.generation();
+                    let pending_hint=self.title_pending_hint.take();
                     self.title.invalidate(id,&mut s);
-                    self.title_confirmed_generation=None;self.title_up_next_hint=None;
+                    self.title_confirmed_generation=None;self.title_known_generation=None;self.title_pending_generation=None;self.title_up_next_hint=None;
+                    if self.title.prefetch_enabled(){
+                        if let Some((_epoch,_current,next,observed))=pending_hint.filter(|(epoch,current,next,observed)|
+                            *epoch==old_generation&&current==id&&self.pending_video==id&&video(next)&&next!=id&&
+                            s["up_next"]==next.as_str()&&observed.elapsed()<Duration::from_secs(300)){
+                            self.title_up_next_hint=Some((self.title.generation(),next,observed));
+                        }
+                    }
                     s["segments"] = json!([]);
                     s["position_known"] = json!(false);
                     s["duration"] = json!(0);
@@ -1855,8 +1875,14 @@ impl Player {
                 if code != -99 {
                     s["playback"] = json!(code);
                     if !matches!(code,1|2)&&self.title.prefetch_enabled(){
-                        self.title.cancel_prefetch();self.title_confirmed_generation=None;self.title_up_next_hint=None;
+                        self.title.cancel_prefetch();self.title_confirmed_generation=None;
                     }
+                }
+                // Know the current context from an actual current-video
+                // receiver frame in this connection, even if still buffering.
+                // A stale public video_id after disconnect is not evidence.
+                if self.title.prefetch_enabled()&&video(id)&&s["video_id"]==id&&receiver_evidence(name,d)&&s["connection"]=="connected"{
+                    self.title_known_generation=Some(self.title.generation());
                 }
                 // Current-channel proof must be tied to an explicit, positive
                 // non-ad receiver frame, not title/author or position alone.
@@ -2151,13 +2177,27 @@ impl Player {
                 s["up_next"]=json!(id);
                 if self.title.prefetch_enabled(){
                     let generation=self.title.generation();
-                    // This auxiliary event never proves liveness/current media.
-                    // Bind only an exact raw videoId to prior positive same-generation main evidence.
-                    let valid=d.is_object()&&video(id)&&video(text(&s["video_id"]))&&s["video_id"]!=id&&
-                        self.title_confirmed_generation==Some(generation)&&title_neighbor_safe(&s)&&self.pending_video.is_empty();
-                    let same=self.title_up_next_hint.as_ref().is_some_and(|(epoch,old,_)|*epoch==generation&&old==id);
-                    if !valid || !same{self.title.discard_hint();}
-                    self.title_up_next_hint=valid.then(||(generation,id.to_owned(),Instant::now()));
+                    // This auxiliary event has no current-media field and
+                    // never proves liveness. Keep only the exact receiver ID
+                    // with a known current/pending context. Later positive
+                    // same-generation main proof and safe state admit work.
+                    let current=text(&s["video_id"]);
+                    let pending=video(&self.pending_video)&&self.pending_video!=current&&self.title_pending_generation==Some(generation);
+                    let context=if pending{self.pending_video.as_str()}else if self.pending_video.is_empty()&&self.title_known_generation==Some(generation){current}else{""};
+                    let valid=d.is_object()&&video(id)&&video(context)&&id!=context&&s["connection"]=="connected";
+                    self.title.observe_hint(valid);
+                    if pending{
+                        let same=self.title_pending_hint.as_ref().is_some_and(|(epoch,old_current,old,_)|
+                            *epoch==generation&&old_current==context&&old==id);
+                        if !valid{self.title.discard_hint();}else if !same{self.title.discard_hint_except_completed(context);}
+                        self.title_up_next_hint=None;
+                        self.title_pending_hint=valid.then(||(generation,context.to_owned(),id.to_owned(),Instant::now()));
+                    }else{
+                        let same=self.title_up_next_hint.as_ref().is_some_and(|(epoch,old,_)|*epoch==generation&&old==id);
+                        if !valid{self.title.discard_hint();}else if !same{self.title.discard_hint_except_completed(context);}
+                        self.title_pending_hint=None;
+                        self.title_up_next_hint=valid.then(||(generation,id.to_owned(),Instant::now()));
+                    }
                 }
             },
             "onAutoplayModeChanged" => s["autoplay"] = d["autoplayMode"].clone(),
@@ -2210,6 +2250,7 @@ impl Player {
                 // block Aggressive audio indefinitely.
                 if video(id) && s["video_id"] == id {
                     self.pending_video.clear();
+                    self.title_pending_hint=None;self.title_pending_generation=None;
                     self.nav = json!({});
                 } else {
                     if video(id)&&self.pending_video!=id{
@@ -2218,8 +2259,12 @@ impl Player {
                         // only once the new playback frame arrives.
                         super::current_channel::invalidate(&mut s);
                     }
+                    if self.pending_video!=id{self.title_pending_hint=None;}
                     self.pending_video = id.into();
-                    if self.title.prefetch_enabled(){self.title_confirmed_generation=None;self.title_up_next_hint=None;self.title.cancel_prefetch();}
+                    if self.title.prefetch_enabled(){
+                        self.title_pending_generation=(video(id)&&s["connection"]=="connected").then_some(self.title.generation());
+                        self.title_confirmed_generation=None;self.title_up_next_hint=None;self.title.cancel_prefetch();
+                    }
                     self.nav = d.clone();
                 }
                 s["queue_complete"] = json!(false);
@@ -2232,8 +2277,12 @@ impl Player {
             && s["video_id"] != id
         {
             if self.pending_video!=id{super::current_channel::invalidate(&mut s);}
+            if self.pending_video!=id{self.title_pending_hint=None;}
             self.pending_video = id.into();
-            if self.title.prefetch_enabled(){self.title_confirmed_generation=None;self.title_up_next_hint=None;self.title.cancel_prefetch();}
+            if self.title.prefetch_enabled(){
+                self.title_pending_generation=(s["connection"]=="connected").then_some(self.title.generation());
+                self.title_confirmed_generation=None;self.title_up_next_hint=None;self.title.cancel_prefetch();
+            }
             self.nav = d.clone();
         }
         if let Some(list) = queue_list(&d["videoIds"]) {
@@ -2533,7 +2582,7 @@ impl Player {
                 if let Some((id,observed))=hinted_title_neighbor(s,self.title.generation(),self.title_confirmed_generation,&self.title_up_next_hint){
                     self.title.prefetch_hint(id,observed,s,
                         #[cfg(any(test,feature="handoff-runtime"))] self.trial_metadata_group.as_ref());
-                }else if !(s["queue_complete"]!=true&&self.title_up_next_hint.is_none()&&self.title.hold_completed_hint()){
+                }else if !(s["queue_complete"]!=true&&(!title_neighbor_safe(s)||self.title_confirmed_generation!=Some(self.title.generation()))&&self.title.hold_completed_hint()){
                     self.title.prefetch_tick(&targets,s,
                         #[cfg(any(test,feature="handoff-runtime"))] self.trial_metadata_group.as_ref());
                 }
@@ -4003,6 +4052,59 @@ mod tests {
         assert_eq!(hint_target(&p),None);p.reset();assert_eq!(hint_target(&p),None);
     }
     #[test]
+    fn early_raw_hint_on_known_buffering_current_rechecks_only_after_positive_proof(){
+        let mut p=hint_player(true);
+        p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":3,"currentTime":0,"duration":60}));
+        p.event("autoplayUpNext",&json!({"videoId":"01234567890"}));
+        assert!(p.title_up_next_hint.is_some());assert_eq!(hint_target(&p),None);
+        p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":3,"currentTime":0,"duration":60}));
+        assert_eq!(hint_target(&p),None);
+        p.event("nowPlaying",&json!({"videoId":"abcdefghijk","state":1,"currentTime":1,"duration":60}));
+        assert_eq!(hint_target(&p).as_deref(),Some("01234567890"));
+        let tx=p.title.test_pending();tx.send(super::super::title_metadata::Reply(json!({"title":"Current"}),1)).unwrap_or_else(|_|panic!("title fixture"));
+        {let state=p.state.clone();let mut s=state.lock().unwrap();p.refresh_display_title("abcdefghijk",&mut s);}
+        assert_eq!(p.title.test_candidate().as_deref(),Some("01234567890"));
+        let tx=p.title.test_prefetch_pending("01234567890");
+        tx.send(super::super::title_metadata::Reply(json!({"title":"Next"}),1)).unwrap_or_else(|_|panic!("hint fixture"));
+        {let state=p.state.clone();let mut s=state.lock().unwrap();p.refresh_display_title("abcdefghijk",&mut s);}
+        p.event("nowPlaying",&json!({"videoId":"01234567890","state":1,"currentTime":1,"duration":60}));
+        assert_eq!(p.state.lock().unwrap()["title"],"Next");
+        assert!(p.state.lock().unwrap()["title_fetch_ms"].is_null());
+    }
+    #[test]
+    fn pending_raw_hint_crosses_only_exact_pending_id_one_generation(){
+        let mut p=hint_player(true);ready_playback(&mut p);
+        p.event("playlistModified",&json!({"videoId":"01234567890"}));
+        p.event("autoplayUpNext",&json!({"videoId":"ABCDEFGHIJK"}));
+        assert!(p.title_pending_hint.is_some());assert_eq!(hint_target(&p),None);
+        p.event("nowPlaying",&json!({"videoId":"01234567890","state":3,"currentTime":0,"duration":60}));
+        assert_eq!(hint_target(&p),None);
+        p.event("nowPlaying",&json!({"videoId":"01234567890","state":1,"currentTime":1,"duration":60}));
+        assert_eq!(hint_target(&p).as_deref(),Some("ABCDEFGHIJK"));
+        let mut p=hint_player(true);ready_playback(&mut p);
+        p.event("playlistModified",&json!({"videoId":"01234567890"}));
+        p.event("autoplayUpNext",&json!({"videoId":"ABCDEFGHIJK"}));
+        p.event("playlistModified",&json!({"videoId":"ZYXWVUTSRQP"}));
+        p.event("nowPlaying",&json!({"videoId":"01234567890","state":1,"currentTime":1,"duration":60}));
+        assert_eq!(hint_target(&p),None);
+        p.event("autoplayUpNext",&json!({"videoId":"ABCDEFGHIJK"}));p.disconnect("network_error");
+        p.event("onVolumeChanged",&json!({"volume":42,"muted":false})); // heartbeat alone is not current context
+        p.event("autoplayUpNext",&json!({"videoId":"ZYXWVUTSRQP"}));assert!(p.title_up_next_hint.is_none());
+        p.event("nowPlaying",&json!({"videoId":"01234567890","state":1,"currentTime":1,"duration":60}));
+        assert_eq!(hint_target(&p),None);
+        p.event("autoplayUpNext",&json!({"videoId":"ABCDEFGHIJK"}));p.reset();
+        ready_playback(&mut p);assert_eq!(hint_target(&p),None);
+    }
+    #[test]
+    fn early_raw_hint_unsafe_command_state_does_not_admit_until_safe(){
+        let mut p=hint_player(true);ready_playback(&mut p);
+        p.state.lock().unwrap()["command_pending"]=json!(true);
+        p.event("autoplayUpNext",&json!({"videoId":"01234567890"}));assert_eq!(hint_target(&p),None);
+        p.state.lock().unwrap()["command_pending"]=json!(false);
+        assert_eq!(hint_target(&p).as_deref(),Some("01234567890"));
+        p.event("autoplayUpNext",&json!({"videoId":""}));assert_eq!(hint_target(&p),None);
+    }
+    #[test]
     fn incomplete_queue_hint_reaches_lane_and_changed_hint_cannot_paint_wrong_video(){
         let mut p=hint_player(true);ready_playback(&mut p);
         let tx=p.title.test_pending();
@@ -4055,6 +4157,28 @@ mod tests {
             let s=p.state.lock().unwrap();
             assert_eq!(s["title"],"Next","{interrupt}");assert_eq!(s["author"],"Next Author");assert!(s["title_fetch_ms"].is_null());assert!(s["title_queue_ms"].is_null());
         }
+    }
+    #[test]
+    fn new_valid_hint_for_partial_or_pending_b_preserves_completed_b_then_admits_c(){
+        for pending in [false,true]{
+            let mut p=warm_hint_fixture();
+            if pending{p.event("playlistModified",&json!({"videoId":"01234567890"}));}
+            else{p.event("nowPlaying",&json!({"videoId":"01234567890","state":3,"currentTime":0,"duration":60}));}
+            p.event("autoplayUpNext",&json!({"videoId":"ABCDEFGHIJK"}));assert_eq!(hint_target(&p),None);
+            if pending{p.event("nowPlaying",&json!({"videoId":"01234567890","state":3,"currentTime":0,"duration":60}));}
+            assert_eq!(p.state.lock().unwrap()["title"],"");
+            p.event("nowPlaying",&json!({"videoId":"01234567890","state":1,"currentTime":1,"duration":60}));
+            assert_eq!(p.state.lock().unwrap()["title"],"Next");assert!(p.state.lock().unwrap()["title_fetch_ms"].is_null());
+            assert_eq!(hint_target(&p).as_deref(),Some("ABCDEFGHIJK"));
+            {let state=p.state.clone();let mut s=state.lock().unwrap();p.refresh_display_title("01234567890",&mut s);}
+            assert_eq!(p.title.test_candidate().as_deref(),Some("ABCDEFGHIJK"));
+        }
+        let mut p=warm_hint_fixture();
+        p.event("nowPlaying",&json!({"videoId":"01234567890","state":3,"currentTime":0,"duration":60}));
+        p.event("autoplayUpNext",&json!({"videoId":"ABCDEFGHIJK"}));
+        p.event("autoplayUpNext",&json!({"videoId":""}));
+        p.event("nowPlaying",&json!({"videoId":"01234567890","state":1,"currentTime":1,"duration":60}));
+        assert_eq!(p.state.lock().unwrap()["title"],"");assert_eq!(hint_target(&p),None);
     }
     #[test]
     fn hinted_cache_explicit_withdrawal_and_different_next_do_not_reuse(){
