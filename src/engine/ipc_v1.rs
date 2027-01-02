@@ -563,6 +563,7 @@ impl Server {
                 s["command_confirm_ms"]=Value::Null;
                 if matches!(action,"seek"|"back10"|"forward10"|"skip_segment"){s["seek_confirm_ms"]=Value::Null;}
                 s["command_action"]=json!(action);s["command_status"]=json!("pending");s["command_pending"]=json!(true);
+                if let Some(o)=s.as_object_mut(){o.remove("buffered_fraction");}
                 Ok(json!({"accepted":true,"command_id":command_id}))
             }
             "command.status"=>{
@@ -618,7 +619,7 @@ const PUBLIC_SNAPSHOT_FIELDS:&[&str]=&[
     "ad_mute_blocked_count","ad_mute_eligible_ms","ad_mute_ms","ad_mute_reason","ad_playback_age_ms","ad_position",
     "ad_restore_ms","ad_skip_at","ad_skip_confirm_ms","ad_skip_dispatch_ms","ad_skip_estimated","ad_skip_in",
     "ad_skip_pending","ad_skippable","ad_volume_age_ms","audio_recovery_status","author","auto_mute_confirm_ms","auto_mute_confirm_scope",
-    "auto_seek_pending","autoplay","command_action","command_confirm_ms","command_pending","command_status",
+    "auto_seek_pending","autoplay","buffered_fraction","command_action","command_confirm_ms","command_pending","command_status",
     "config_section","connection","connection_reason","controller_count","debug_capture_offline_supported","duration",
     "has_next","has_previous","id","last_reported_name","last_reported_name_source","mute_known","muted","name",
     "observability_summary","playback","policy_ready","position","position_known","quality","queue","queue_complete","reported_name",
@@ -887,6 +888,25 @@ mod tests {
         let snapshot=srv.snapshot(&state);
         assert_eq!(snapshot["audio_recovery_status"],"unresolved_after_reconnect");
         assert!(snapshot.get("private_internal").is_none());
+    }
+    #[test]
+    fn optional_buffer_status_is_normalized_in_both_projections(){
+        let mut s=json!({"connection":"connected","playback":1,"position_known":true,"ad_active":false,
+            "command_pending":false,"auto_seek_pending":false,"buffered_fraction":0.5});
+        assert_eq!(public_snapshot_fields(&s)["buffered_fraction"],0.5);
+        let mut legacy=s.clone();normalize_connection(&mut legacy);assert_eq!(legacy["buffered_fraction"],0.5);
+        for value in [Value::Null,json!("0.5"),json!(-0.1),json!(1.1)] {
+            s["buffered_fraction"]=value;
+            assert!(!public_snapshot_fields(&s).contains_key("buffered_fraction"));
+        }
+        s["buffered_fraction"]=json!(0.5);
+        for (key,bad) in [("connection",json!("disconnected")),("playback",json!(2)),("position_known",json!(false)),
+            ("ad_active",json!(true)),("command_pending",json!(true)),("auto_seek_pending",json!(true)),
+            ("command_pending",Value::Null),("auto_seek_pending",Value::Null)]{
+            let mut v=s.clone();v[key]=bad;
+            assert!(!public_snapshot_fields(&v).contains_key("buffered_fraction"));
+            normalize_connection(&mut v);assert!(v.get("buffered_fraction").is_none());
+        }
     }
     #[test]
     fn filtered_snapshot_is_equivalent_to_legacy_projection(){
