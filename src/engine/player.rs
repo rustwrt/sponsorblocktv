@@ -4416,6 +4416,21 @@ pub(super) fn autoplay_fixture()->Player {
     p
 }
 #[test]
+fn observed_speed_change_does_not_retroactively_scale_confirmed_sample(){
+    for (old,new,expected) in [(1.,2.,14.),(2.,0.5,18.)]{
+        let mut p=autoplay_fixture();
+        p.pos=10.;
+        {let mut s=p.state.lock().unwrap();s["position_known"]=json!(true);s["speed"]=json!(old);s["duration"]=json!(60);}
+        p.sample=Instant::now()-Duration::from_secs(4);let confirmed=p.sample;
+        p.event("onPlaybackSpeedChanged",&json!({"playbackSpeed":new}));
+        p.tick();
+        let s=p.state.lock().unwrap();let observed=s["position"].as_f64().unwrap();
+        assert!(observed>=expected-0.01&&observed<expected+1., "rate {old} -> {new}: observed {observed}, expected boundary {expected}");
+        assert_eq!(p.sample,confirmed,"speed notification is not a receiver position sample");
+        assert_eq!(p.pos,10.);
+    }
+}
+#[test]
 fn autoplay_is_independent_of_stale_segment_lookup_and_retry(){
     for (setting,observed,want) in [("1","DISABLED","ENABLED"),("0","ENABLED","DISABLED")] {
         let mut p=autoplay_fixture();
